@@ -180,7 +180,43 @@ class KeyTable : public KeyIndex,
         schema_.get(), probeKeyLookup_->hits[0], hashes[0], maxParallelism_);
   }
 
-  exec::RowContainer* keyRows() override {
+  void extractKeyColumn(
+      folly::Range<const RowContainerStateKey*> keys,
+      folly::Range<const vector_size_t*> rowNumbers,
+      column_index_t keyColumn,
+      vector_size_t resultOffset,
+      const VectorPtr& result) override {
+    // The container extracts over an array of row pointers; the key views
+    // hand out this table's own rows, so the array is the keys, in order.
+    // The container indexes rows[rowNumber] without a bounds check (a
+    // negative position it turns into null itself), so a position past the
+    // end would read a foreign pointer and crash: checked here, once per
+    // call, against the key count.
+    for (auto rowNumber : rowNumbers) {
+      VELOX_CHECK(
+          rowNumber < static_cast<vector_size_t>(keys.size()),
+          "extractKeyColumn position {} is past the end of the keys ({})",
+          rowNumber,
+          keys.size());
+    }
+    extractRows_.resize(keys.size());
+    for (size_t i = 0; i < keys.size(); ++i) {
+      extractRows_[i] = keys[i].row();
+    }
+    hashTable_->rows()->extractColumn(
+        extractRows_.data(),
+        rowNumbers,
+        static_cast<int32_t>(keyColumn),
+        resultOffset,
+        result);
+  }
+
+  /// The key RowContainer holding one row per distinct key seen so far,
+  /// with the user key columns only (plus the trailing refcount column of
+  /// the class comment). Not part of KeyIndex: operators read key values
+  /// through extractKeyColumn(); the container is reachable for the heap
+  /// storage's own bookkeeping (tests read its row count).
+  exec::RowContainer* keyRows() {
     return hashTable_->rows();
   }
 
@@ -318,6 +354,11 @@ class KeyTable : public KeyIndex,
   std::unique_ptr<RowContainerKeySchema> schema_;
   std::shared_ptr<RowContainerStateKeySerializer> keySerializer_;
   std::unique_ptr<exec::HashLookup> probeKeyLookup_;
+
+  // Scratch for extractKeyColumn: the row pointer of every key, in key
+  // order, rebuilt per call. A raw_vector so the per-batch call does not
+  // allocate (it keeps its capacity across calls).
+  raw_vector<const char*> extractRows_;
 
   // Key-row reclamation state: the offset of the trailing refcount column
   // and the rows that may be unreferenced at the next advance() (born rows

@@ -19,6 +19,8 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 #include "velox/exec/RowContainer.h"
 #include "velox/exec/VectorHasher.h"
@@ -161,6 +163,41 @@ TEST_F(StateKeyTest, equalValuesInDifferentRowsAreEqual) {
   EXPECT_TRUE(keyB.equals(keyA));
   EXPECT_EQ(keyA.hash(), keyB.hash());
   EXPECT_EQ(keyA.keyGroup(), keyB.keyGroup());
+}
+
+// Standard containers work over the StateKey contract: == and std::hash
+// follow equals()/hash(), so an equal value in another row is the same
+// element, and StateKeyHasher serves any K without its own std::hash.
+TEST_F(StateKeyTest, standardContainersUseTheContract) {
+  auto container = newContainer({BIGINT()});
+  RowContainerKeySchema schema(container.get(), {BIGINT()});
+  constexpr uint32_t kMaxParallelism = 128;
+  auto* rowA = storeRow(container.get(), {bigintValue(42)});
+  auto* rowB = storeRow(container.get(), {bigintValue(42)});
+  auto* rowC = storeRow(container.get(), {bigintValue(43)});
+  RowContainerStateKey keyA(
+      &schema, rowA, expectedHash(schema, rowA), kMaxParallelism);
+  RowContainerStateKey keyB(
+      &schema, rowB, expectedHash(schema, rowB), kMaxParallelism);
+  RowContainerStateKey keyC(
+      &schema, rowC, expectedHash(schema, rowC), kMaxParallelism);
+
+  EXPECT_TRUE(keyA == keyB);
+  EXPECT_FALSE(keyA != keyB);
+  EXPECT_TRUE(keyA != keyC);
+  EXPECT_FALSE(keyA == keyC);
+
+  std::unordered_map<RowContainerStateKey, int> map;
+  map[keyA] = 1;
+  map[keyC] = 3;
+  EXPECT_EQ(2, map.size());
+  EXPECT_EQ(1, map.at(keyB));
+
+  std::unordered_set<RowContainerStateKey, StateKeyHasher> set{
+      keyA, keyB, keyC};
+  EXPECT_EQ(2, set.size());
+  EXPECT_EQ(1, set.count(keyB));
+  EXPECT_EQ(StateKeyHasher{}(keyA), std::hash<RowContainerStateKey>{}(keyB));
 }
 
 TEST_F(StateKeyTest, keyGroupDerivationAndStability) {
