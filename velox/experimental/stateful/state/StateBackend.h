@@ -30,8 +30,6 @@ class StateBackend : public ISerializable {
       : parameters_(parameters) {}
   virtual std::string getName() const = 0;
 
-  virtual std::shared_ptr<KeyedStateBackend> createKeyedStateBackend() = 0;
-
   /// The parameters this state backend was built from. The keyed
   /// operators' initializeStateBackend reads the key-group configuration
   /// (maxParallelism and this backend's key-group sub-range) from here

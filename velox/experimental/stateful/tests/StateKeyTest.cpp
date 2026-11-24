@@ -332,10 +332,14 @@ struct WindowNamespaceForTest : Namespace {
   }
 
   uint32_t kind() const override {
-    return kWindowNamespaceKindForTest;
+    return kKind;
   }
 
-  static constexpr uint32_t kWindowNamespaceKindForTest = 2;
+  std::shared_ptr<const Namespace> clone() const override {
+    return std::make_shared<WindowNamespaceForTest>(window);
+  }
+
+  static constexpr uint32_t kKind = 2;
   int64_t window;
 };
 } // namespace

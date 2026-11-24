@@ -37,8 +37,6 @@ class RocksDBStateBackend : public StateBackend {
   std::string getName() const override;
 
   folly::dynamic serialize() const override;
-
-  std::shared_ptr<KeyedStateBackend> createKeyedStateBackend() override;
 };
 
 class RocksDBKeyedStateBackendParameters : public KeyedStateBackendParameters {
