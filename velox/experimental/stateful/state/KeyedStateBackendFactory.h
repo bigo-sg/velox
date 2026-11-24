@@ -41,6 +41,16 @@ std::unique_ptr<TypedKeyedStateBackend<K>> createKeyedStateBackend(
     const StateBackend& taskBackend,
     const KeyedStateSpec& spec,
     memory::MemoryPool* pool) {
+  // Global state (an empty key set) lives on key group 0, which only the
+  // subtask owning that group may host. Checked here, where the plan's key
+  // schema and the task's key-group range are both in view: a backend built
+  // elsewhere would land every probe outside its own range and fail at the
+  // first state access, far from the cause.
+  VELOX_CHECK(
+      !spec.keyTypes().empty() ||
+          taskBackend.parameters()->getStartKeyGroup() == 0,
+      "Global keyed state (an empty key set) must run on the subtask owning key group 0; this subtask starts at key group {}",
+      taskBackend.parameters()->getStartKeyGroup());
   switch (taskBackend.parameters()->getBackendType()) {
     case StateBackendType::HEAP:
       return std::make_unique<HeapKeyedStateBackend<K>>(
