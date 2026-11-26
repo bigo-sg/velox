@@ -46,11 +46,14 @@
 
 namespace facebook::velox::stateful {
 
-/// Streaming window TVF aggregation (TUMBLE) over the keyed state
-/// backend, the counterpart of Flink's WindowAggOperator +
-/// SliceWindowAggProcessor. HOP / SESSION / CUMULATE and the two-stage
-/// local-global split are planned follow-up PRs; the plan translation
-/// rejects them (see StatefulPlanner).
+/// Streaming window TVF aggregation (TUMBLE / SESSION) over the keyed
+/// state backend, the counterpart of Flink's WindowAggOperator +
+/// SliceWindowAggProcessor / UnsliceWindowAggProcessor. SESSION windows
+/// merge per-row [ts, ts+gap) covers through the persistent
+/// actual-window -> state-window mapping (Flink MergingWindowSet); the
+/// merged window's start rides the TimeWindowNs timer namespace. HOP /
+/// CUMULATE and the two-stage local-global split are planned follow-up
+/// PRs; the plan translation rejects them (see StatefulPlanner).
 ///
 /// State model: AggregatingState<RowContainerStateKey, SliceEndNs> -
 /// the grouping key row is the key, the window slice end (Flink's Long
@@ -81,8 +84,10 @@ namespace facebook::velox::stateful {
 /// (L1); keyless windows (empty grouping) are rejected at initialize
 /// (the keyed state backend requires at least one key channel; empty-key
 /// support is a planned follow-up).
-class WindowAggregator : public StatefulOperator,
-                         public Triggerable<RowContainerStateKey, SliceEndNs> {
+class WindowAggregator
+    : public StatefulOperator,
+      public Triggerable<RowContainerStateKey, SliceEndNs>,
+      public Triggerable<RowContainerStateKey, TimeWindowNs> {
  public:
   WindowAggregator(
       std::vector<StatefulOperatorPtr> targets,
@@ -123,6 +128,12 @@ class WindowAggregator : public StatefulOperator,
   void onEventTime(
       std::shared_ptr<TimerHeapInternalTimer<RowContainerStateKey, SliceEndNs>>
           timer) override;
+
+  /// SESSION event-time dispatch: the timer namespace carries the merged
+  /// window's [start, end).
+  void onEventTime(std::shared_ptr<
+                   TimerHeapInternalTimer<RowContainerStateKey, TimeWindowNs>>
+                       timer) override;
 
   /// Processing-time trigger: fires all proc-time windows whose dueTs <=
   /// timestamp, deduplicated by lastTriggeredProcessingTime_. Called
@@ -185,6 +196,39 @@ class WindowAggregator : public StatefulOperator,
       int64_t windowStart,
       int64_t windowEnd);
 
+  /// SESSION advance: per row opens [ts, ts+gap), merges intersecting
+  /// in-flight windows (accumulators pinned to the surviving state
+  /// window, Flink MergingWindowSet), accumulates into that state
+  /// window and re-hangs the window timer to the merged window end
+  /// (Flink UnsliceWindowAggProcessor#processElement).
+  void advanceSession();
+
+  /// Fires one merged session window [windowStart, windowEnd): resolves
+  /// the state window through the persistent mapping (a miss is a stale
+  /// registration - merged-away or retired - and fires nothing), emits
+  /// from the state window's accumulator, then clears the accumulator
+  /// and retires the mapping entry (Flink cleanWindowIfNeeded).
+  void fireSessionWindow(
+      const RowContainerStateKey& key,
+      int64_t windowStart,
+      int64_t windowEnd);
+
+  /// Merges one source accumulator row into a target accumulator row via
+  /// the intermediate (extractAccumulators -> addSingleGroupIntermediate
+  /// Results) path; the source row is left untouched. Reuses
+  /// mergeScratchColumns_ across calls (see the .cpp for the reuse
+  /// safety argument).
+  void mergeAccumulatorRows(char* targetRow, char* sourceRow);
+
+  /// Removes the (key, [start, end)) SESSION window timer - the merge
+  /// path's timer re-hang (Flink clears the merged-away windows'
+  /// triggers in the merge callback,
+  /// MergingWindowProcessFunction.java:178-182).
+  void unregisterSessionFire(
+      const RowContainerStateKey& key,
+      int64_t windowStart,
+      int64_t windowEnd);
+
   /// Emits the result row: [key columns, window_start, window_end, agg
   /// values] extracted from 'row'.
   void emitWindowResult(
@@ -239,6 +283,9 @@ class WindowAggregator : public StatefulOperator,
       stateHandle_;
   std::unique_ptr<InternalTimerService<RowContainerStateKey, SliceEndNs>>
       timerService_;
+  /// SESSION only: timers over the merged-window namespace.
+  std::unique_ptr<InternalTimerService<RowContainerStateKey, TimeWindowNs>>
+      sessionTimerService_;
 
   /// Proc-time fire index (wake-up + task-thread firing only; see the
   /// class comment for why proc timers stay out of the framework's
@@ -305,6 +352,27 @@ class WindowAggregator : public StatefulOperator,
   /// (see mergeRow; the restore path consumes the input
   /// synchronously).
   std::vector<VectorPtr> singleIntermediateArg_{1};
+
+  /// SESSION only: accumulators keyed by the pinned state-window
+  /// namespace (Flink MergingWindowSet's "state window"); null for the
+  /// aligned types, which use state_.
+  HeapAggregatingState<RowContainerStateKey, TimeWindowNs>* sessionState_ =
+      nullptr;
+  /// Ownership of sessionState_.
+  std::shared_ptr<AggregatingState<RowContainerStateKey, TimeWindowNs>>
+      sessionStateHandle_;
+
+  /// SESSION only: the persistent actual-window -> state-window mapping
+  /// (Flink's "session-window-mapping" MapState; the in-flight window
+  /// set is rebuilt from it per key per batch). Null for the aligned
+  /// types.
+  std::shared_ptr<
+      MapState<RowContainerStateKey, SliceEndNs, TimeWindowNs, TimeWindowNs>>
+      mappingState_;
+
+  /// Lazily-built single-row intermediate columns backing
+  /// mergeAccumulatorRows (SESSION merge); one column per aggregate.
+  std::vector<VectorPtr> mergeScratchColumns_;
 
   static constexpr vector_size_t kZeroIndex = 0;
 };
