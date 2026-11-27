@@ -15,6 +15,8 @@
  */
 #pragma once
 #include <cstdint>
+#include <memory>
+#include <vector>
 
 #include "velox/exec/NestedLoopJoinProbe.h"
 #include "velox/experimental/stateful/InternalTimerService.h"
@@ -24,78 +26,134 @@
 #include "velox/experimental/stateful/StreamElement.h"
 #include "velox/experimental/stateful/TimerHeapInternalTimer.h"
 #include "velox/experimental/stateful/Triggerable.h"
-#include "velox/experimental/stateful/join/JoinRecordStateView.h"
+#include "velox/experimental/stateful/TypeSerializer.h"
+#include "velox/experimental/stateful/state/HeapKeyedStateBackend.h"
+#include "velox/experimental/stateful/state/KeyedStateBackend.h"
+#include "velox/experimental/stateful/state/KeyedStateBackendFactory.h"
+#include "velox/experimental/stateful/state/Namespace.h"
+#include "velox/experimental/stateful/state/State.h"
+#include "velox/experimental/stateful/state/StateDescriptor.h"
+#include "velox/experimental/stateful/state/StateKey.h"
+#include "velox/experimental/stateful/window/TimeWindowUtil.h"
 
 namespace facebook::velox::stateful {
 
+// The velox counterpart of Flink\'s WindowJoinOperator: rows pair only
+// inside their window; a window fires once when the combined watermark
+// passes window end - 1, emits its matches and clears both sides\' state.
+// The state key is the composite (equi-join key..., window end): the
+// window end rides the key row, so the upstream exchange, the state
+// bucketing and the timer key all agree on one key. The state lives in
+// the operator-owned keyed backend (the framework checkpoint walk
+// snapshots and restores it); timers run on InternalTimerService.
 class WindowJoin : public StatefulOperator,
-                   public Triggerable<int64_t, int64_t> {
+                   public Triggerable<RowContainerStateKey, int64_t> {
  public:
   WindowJoin(
       std::unique_ptr<exec::Operator> leftInput,
       std::unique_ptr<exec::Operator> rightInput,
-      std::unique_ptr<KeySelector<RowContainerStateKey>> leftKeySelector,
-      std::unique_ptr<KeySelector<RowContainerStateKey>> rightKeySelector,
       std::unique_ptr<exec::Operator> probe,
       std::vector<std::unique_ptr<StatefulOperator>> targets,
-      int leftWindowEndIndex,
-      int rightWindowEndIndex);
+      std::shared_ptr<const StreamWindowJoinNode> node);
 
   void initialize() override;
 
-  void initializeState() override;
-
   bool isFinished() override;
-
-  void addInput(StreamElementPtr input) override;
 
   void advance() override;
 
   void close() override;
+
+  // Creates the operator-owned keyed backend, binds both key selectors to
+  // its key table and takes the two list states and the timer service.
+  void initializeStateBackend(StateBackend* stateBackend) override;
 
   std::string name() const override {
     return "WindowJoin";
   }
 
   void onEventTime(
-      std::shared_ptr<TimerHeapInternalTimer<int64_t, int64_t>> timer) override;
+      std::shared_ptr<TimerHeapInternalTimer<RowContainerStateKey, int64_t>>
+          timer) override;
+
+  uint64_t leftLateRecordsDropped() const {
+    return leftLateRecordsDropped_;
+  }
+
+  uint64_t rightLateRecordsDropped() const {
+    return rightLateRecordsDropped_;
+  }
+
+  // Fire due windows before the base propagates the combined watermark:
+  // fired records must reach downstream ahead of the watermark.
+  void processWatermark(int64_t timestamp, int32_t index) override;
+
+  // End of input fires every window still pending under the last advanced
+  // watermark, so a bounded source ending before the watermark reaches the
+  // last windows' ends loses no rows.
+  void finish() override;
 
  protected:
   int numInputs() const override {
     return 2;
   }
 
-  bool needsFinishDrain() const override {
-    return false;
-  }
-
  private:
-  void join(uint32_t key, int64_t windowEnd);
+  using JoinListState =
+      ListState<RowContainerStateKey, VoidNamespace, RowVectorPtr>;
 
-  void processWatermarkInternal(int64_t timestamp);
-
-  void processData(
-      exec::Operator* input,
+  void fileRecord(
+      const StreamRecord& record,
       KeySelector<RowContainerStateKey>* keySelector,
       int windowEndIndex,
-      ListState<uint32_t, int64_t, RowVectorPtr>* state);
+      JoinListState* state,
+      uint64_t* lateRecordsDropped);
 
-  RowVectorPtr filterWindowFiredRows(RowVectorPtr& input);
+  void join(const RowContainerStateKey& key, int64_t window);
 
-  std::map<int64_t, RowVectorPtr> partitionWindowData(
-      RowVectorPtr& input,
-      int windowEndIndex);
+  // Fills the reusable per-batch window-end buffer (BIGINT millis or
+  // TIMESTAMP-to-millis) for the given window-end column.
+  void fillWindowEnds(const RowVectorPtr& rows, int windowEndIndex);
+
+  // Fast path: INNER join whose probe carries no residual condition emits
+  // the window\'s cross product as dictionary-wrapped vectors, zero copy.
+  void emitCrossProduct(
+      const std::vector<RowVectorPtr>& leftRows,
+      const std::vector<RowVectorPtr>& rightRows);
+
+  void flushCrossOutputs();
 
   const std::unique_ptr<exec::Operator> leftInput_;
   const std::unique_ptr<exec::Operator> rightInput_;
-  const std::unique_ptr<KeySelector<RowContainerStateKey>> leftKeySelector_;
-  const std::unique_ptr<KeySelector<RowContainerStateKey>> rightKeySelector_;
+  const std::shared_ptr<const StreamWindowJoinNode> node_;
+  std::unique_ptr<KeySelector<RowContainerStateKey>> leftKeySelector_;
+  std::unique_ptr<KeySelector<RowContainerStateKey>> rightKeySelector_;
   exec::NestedLoopJoinProbe* probe_;
-  std::shared_ptr<ListState<uint32_t, int64_t, RowVectorPtr>> leftWindowState_;
-  std::shared_ptr<ListState<uint32_t, int64_t, RowVectorPtr>> rightWindowState_;
-  const int leftWindowEndIndex_;
-  const int rightWindowEndIndex_;
-  std::shared_ptr<InternalTimerService<int64_t, int64_t>> timerService_;
+  // The typed face of the backend stored in the base class slot
+  // (StatefulOperator::keyedBackend_), which the checkpoint walk reads
+  // through ownedKeyedStateBackend(). The list-state template factory sits
+  // on the engine class (the framework's own migration note), so one checked
+  // downcast covers it.
+  TypedKeyedStateBackend<RowContainerStateKey>* keyedBackend_ = nullptr;
+  HeapKeyedStateBackend<RowContainerStateKey>* engine_ = nullptr;
+  std::shared_ptr<JoinListState> leftState_;
+  std::shared_ptr<JoinListState> rightState_;
+  std::unique_ptr<InternalTimerService<RowContainerStateKey, int64_t>>
+      timerService_;
+  bool fastPath_ = false;
+  int64_t leftMinWatermark_ = INT64_MIN;
+  int64_t rightMinWatermark_ = INT64_MIN;
+  int64_t combinedWatermark_ = INT64_MIN;
+  uint64_t leftLateRecordsDropped_ = 0;
+  uint64_t rightLateRecordsDropped_ = 0;
+  // Per-batch scratch buffers, reused across batches: the window-end
+  // millis, the row indices sorted by key row address, and the current
+  // key group's indices.
+  std::vector<int64_t> windowEnds_;
+  std::vector<vector_size_t> keyOrder_;
+  std::vector<vector_size_t> keyGroup_;
+  std::vector<RowVectorPtr> crossOutputs_;
+  vector_size_t crossOutputRows_ = 0;
 };
 
 } // namespace facebook::velox::stateful

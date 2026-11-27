@@ -147,11 +147,24 @@ class RowContainerStateKey : public StateKey {
   }
 
  private:
+  // Non-const for copy assignability: the timer heap stores keys by value
+  // and reorders them, which needs the assignment operator. The class has
+  // no mutators, so instances remain semantically immutable after
+  // construction.
   const RowContainerKeySchema* schema_;
   const char* row_;
-  const uint64_t hash_;
-  const uint32_t keyGroup_;
+  uint64_t hash_;
+  uint32_t keyGroup_;
 };
+
+inline bool operator==(
+    const RowContainerStateKey& a,
+    const RowContainerStateKey& b) {
+  // Value comparison, same semantics as equals(): equal schemas and equal
+  // column values. Interned keys (same row address) trivially satisfy this;
+  // deserialized keys that compare equal by value also do.
+  return a.schema() == b.schema() && a.schema()->rowsEqual(a.row(), b.row());
+}
 
 inline bool RowContainerStateKey::equals(const StateKey& other) const {
   auto* otherKey = dynamic_cast<const RowContainerStateKey*>(&other);
