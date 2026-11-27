@@ -88,6 +88,7 @@ class WindowAggregator : public StatefulOperator,
                          public Triggerable<RowContainerStateKey, SliceEndNs> {
  public:
   WindowAggregator(
+      std::unique_ptr<exec::Operator> localAggregator,
       std::vector<StatefulOperatorPtr> targets,
       std::shared_ptr<const StreamWindowAggregationNode> node,
       exec::DriverCtx* driverCtx);
@@ -226,6 +227,13 @@ class WindowAggregator : public StatefulOperator,
   /// head the same way).
   void flushPendingTimers(int64_t watermark);
 
+  /// The two-stage global advance: input is the local partials
+  /// [keys, intermediates, windowEnd]; the slice end comes from the
+  /// attached column and intermediates merge via
+  /// addIntermediateResults. Separate from the single-stage advance()
+  /// so the raw accumulation path keeps its codegen (W1 lesson).
+  void advancePartialInput();
+
   /// Processing-time mode only: (re-)arms the one-shot background wake-up
   /// timer at the proc-time fire-index head so the Java mailbox drains
   /// the task and checkWatermarkStatus fires due windows on time even
@@ -245,6 +253,7 @@ class WindowAggregator : public StatefulOperator,
   void checkInputRowKinds(const StreamRecord& record) const;
 
   const std::shared_ptr<const StreamWindowAggregationNode> node_;
+  std::unique_ptr<exec::Operator> localAggregator_;
   std::vector<exec::AggregateInfo> aggregates_;
   std::unique_ptr<HeapKeyedStateBackend<RowContainerStateKey>> keyedBackend_;
   std::unique_ptr<KeySelector> keySelector_;
@@ -326,6 +335,12 @@ class WindowAggregator : public StatefulOperator,
   std::vector<char*> stateRows_;
   std::vector<char*> rowGroups_;
   std::unordered_map<const char*, vector_size_t> rowToDistinct_;
+
+  /// The two-stage global side: the input is the partial row [keys,
+  /// intermediates, windowEnd] and the accumulation merges intermediate
+  /// columns into the state rows (kFinal step) instead of accumulating
+  /// raw input (kSingle).
+  bool isPartialInput_ = false;
 
   /// The zero-argument COUNT call in the aggregate list (Flink's
   /// "count star"), used for empty-window suppression: a window whose
