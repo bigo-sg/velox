@@ -246,20 +246,27 @@ core::PlanNodePtr EmptyNode::create(const folly::dynamic& obj, void* context) {
 }
 
 void StreamWindowJoinNode::addDetails(std::stringstream& stream) const {
-  stream << "leftPartFuncSpec: " << leftPartFuncSpec_->toString();
-  stream << ", rightPartFuncSpec: " << rightPartFuncSpec_->toString();
-  stream << ", probe: " << probe_->toString();
+  stream << "probe: " << probe_->toString();
 }
 
 folly::dynamic StreamWindowJoinNode::serialize() const {
   auto obj = core::PlanNode::serialize();
-  obj["leftPartFuncSpec"] = leftPartFuncSpec_->serialize();
-  obj["rightPartFuncSpec"] = rightPartFuncSpec_->serialize();
   obj["probe"] = probe_->serialize();
   obj["outputType"] = outputType_->serialize();
-  obj["numPartitions"] = numPartitions_;
   obj["leftWindowEndIndex"] = leftWindowEndIndex_;
   obj["rightWindowEndIndex"] = rightWindowEndIndex_;
+  folly::dynamic leftKeyChannels = folly::dynamic::array();
+  for (auto channel : leftKeyChannels_) {
+    leftKeyChannels.push_back(static_cast<int64_t>(channel));
+  }
+  folly::dynamic rightKeyChannels = folly::dynamic::array();
+  for (auto channel : rightKeyChannels_) {
+    rightKeyChannels.push_back(static_cast<int64_t>(channel));
+  }
+  obj["leftKeyChannels"] = std::move(leftKeyChannels);
+  obj["rightKeyChannels"] = std::move(rightKeyChannels);
+  obj["shiftTimeZone"] = shiftTimeZone_;
+  obj["joinType"] = core::joinTypeName(joinType_);
   return obj;
 }
 
@@ -272,27 +279,44 @@ core::PlanNodePtr StreamWindowJoinNode::create(
       obj["sources"], context);
   VELOX_CHECK_EQ(2, sources.size());
 
-  auto leftPartFuncSpec =
-      ISerializable::deserialize<core::PartitionFunctionSpec>(
-          obj["leftPartFuncSpec"], context);
-  auto rightPartFuncSpec =
-      ISerializable::deserialize<core::PartitionFunctionSpec>(
-          obj["rightPartFuncSpec"], context);
   auto probe = ISerializable::deserialize<core::NestedLoopJoinNode>(
       obj["probe"], context);
 
   auto outputType = ISerializable::deserialize<RowType>(obj["outputType"]);
 
+  std::vector<column_index_t> leftKeyChannels;
+  if (obj.count("leftKeyChannels") > 0) {
+    const auto& arr = obj["leftKeyChannels"];
+    if (arr.isArray()) {
+      for (const auto& channel : arr) {
+        leftKeyChannels.push_back(channel.asInt());
+      }
+    }
+  } else {
+  }
+  std::vector<column_index_t> rightKeyChannels;
+  if (obj.count("rightKeyChannels") > 0) {
+    for (const auto& channel : obj["rightKeyChannels"]) {
+      rightKeyChannels.push_back(channel.asInt());
+    }
+  }
+  int shiftTimeZone =
+      obj.count("shiftTimeZone") ? obj["shiftTimeZone"].asInt() : 0;
+  core::JoinType joinType = obj.count("joinType")
+      ? core::joinTypeFromName(obj["joinType"].asString())
+      : core::JoinType::kInner;
+
   return std::make_shared<StreamWindowJoinNode>(
       planNodeId,
       std::move(sources),
-      std::move(leftPartFuncSpec),
-      std::move(rightPartFuncSpec),
       std::move(probe),
       outputType,
-      obj["numPartitions"].asInt(),
       obj["leftWindowEndIndex"].asInt(),
-      obj["rightWindowEndIndex"].asInt());
+      obj["rightWindowEndIndex"].asInt(),
+      std::move(leftKeyChannels),
+      std::move(rightKeyChannels),
+      shiftTimeZone,
+      joinType);
 }
 
 const std::vector<core::PlanNodePtr>& StreamWindowAggregationNode::sources()
