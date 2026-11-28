@@ -344,6 +344,14 @@ class ByteEntries {
     entries_.erase(idOf(nsSerializer_->serialize(ns), key));
   }
 
+  /// Visits every committed entry together with its id, in the map's order.
+  template <typename F>
+  void forEach(F&& fn) const {
+    for (const auto& [id, entry] : entries_) {
+      fn(id, entry);
+    }
+  }
+
   void clear() {
     entries_.clear();
   }
@@ -800,6 +808,23 @@ class ByteAggregatingState : public AggregatingState {
     checkNamespace(ns);
     entries_.erase(ns, key);
     dropStaged(ByteEntries::idOf(nsSerializer_->serialize(ns), key));
+  }
+
+  /// AggregatingState::forEachEntry - the staged rows first (a staged row
+  /// shadows the committed entry it re-stages), then every committed entry
+  /// that is not staged. The void namespace is this state's only kind, so
+  /// a staged row needs no namespace of its own.
+  void forEachEntry(
+      const std::function<void(const LogicalKey&, const Namespace&)>& fn)
+      override {
+    for (const auto& [id, staged] : staged_) {
+      fn(staged.key, VoidNamespace{});
+    }
+    entries_.forEach([&](const std::string& id, const ByteEntry& entry) {
+      if (staged_.count(id) == 0) {
+        fn(entry.key, *nsSerializer_->deserialize(entry.ns));
+      }
+    });
   }
 
   void clear() override {

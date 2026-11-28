@@ -13,323 +13,502 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+
 #include "velox/experimental/stateful/WindowAggregator.h"
-#include <experimental/stateful/InternalTimerService.h>
-#include <list>
-#include <memory>
-#include <mutex>
-#include "velox/experimental/stateful/TimerHeapInternalTimer.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdlib>
+
+#include "velox/exec/Aggregate.h"
+#include "velox/exec/AggregationMasks.h"
+#include "velox/experimental/stateful/StreamElement.h"
+#include "velox/experimental/stateful/agg/AggregateInfos.h"
 #include "velox/experimental/stateful/window/TimeWindowUtil.h"
-#include "velox/type/Type.h"
+#include "velox/experimental/stateful/window/Window.h"
+#include "velox/experimental/stateful/window/WindowTimezoneUtil.h"
+#include "velox/type/Timestamp.h"
 #include "velox/vector/ComplexVector.h"
+#include "velox/vector/FlatVector.h"
 
 namespace facebook::velox::stateful {
 
 WindowAggregator::WindowAggregator(
-    std::unique_ptr<exec::Operator> localAggregator,
-    std::unique_ptr<exec::Operator> globalAggregator,
-    std::vector<std::unique_ptr<StatefulOperator>> targets,
-    std::unique_ptr<KeySelector> keySelector,
-    std::unique_ptr<SliceAssigner> sliceAssigner,
-    const long windowInterval,
-    const bool useDayLightSaving,
-    const bool isEventTime,
-    const int windowStartIndex,
-    const int windowEndIndex)
-    : StatefulOperator(std::move(globalAggregator), std::move(targets)),
-      Triggerable<int64_t, long>(),
-      localAggregator_(std::move(localAggregator)),
-      keySelector_(std::move(keySelector)),
-      sliceAssigner_(std::move(sliceAssigner)),
-      windowInterval_(windowInterval),
-      useDayLightSaving_(useDayLightSaving),
-      isEventTime_(isEventTime),
-      windowStartIndex_(windowStartIndex),
-      windowEndIndex_(windowEndIndex) {
-  windowBuffer_ = std::make_shared<RecordsWindowBuffer>();
-}
+    std::vector<StatefulOperatorPtr> targets,
+    std::shared_ptr<const StreamWindowAggregationNode> node,
+    exec::DriverCtx* driverCtx)
+    : StatefulOperator(
+          std::make_unique<EmptyOperator>(0, driverCtx, node),
+          std::move(targets)),
+      node_(std::move(node)) {}
 
 void WindowAggregator::initialize() {
   StatefulOperator::initialize();
-  if (localAggregator_) {
-    localAggregator_->initialize();
+  // Every window type but TUMBLE accumulates per window instead of per
+  // slice.
+  VELOX_CHECK_EQ(
+      node_->windowType(),
+      static_cast<int>(WindowType::TUMBLE),
+      "WindowAggregator supports only TUMBLE windows");
+  const auto* aggNode = std::dynamic_pointer_cast<const core::AggregationNode>(
+                            node_->aggregation())
+                            .get();
+  auto inputType = std::dynamic_pointer_cast<const RowType>(
+      aggNode->sources()[0]->outputType());
+  // The grouping key channels lead the output projection (a keyless
+  // window - an empty grouping - is rejected at plan translation).
+  outputKeyCount_ =
+      static_cast<int32_t>(node_->keyedStateSpec()->keyChannels().size());
+  // Window columns carry windowStartIndex/windowEndIndex; -1 falls back
+  // to the positions right after the key columns.
+  windowStartIdx_ = node_->windowStartIndex() >= 0 ? node_->windowStartIndex()
+                                                   : outputKeyCount_;
+  windowEndIdx_ = node_->windowEndIndex() >= 0 ? node_->windowEndIndex()
+                                               : outputKeyCount_ + 1;
+  // The aggregate output columns sit where the plan's projection puts
+  // them: the first output column that is neither a key nor a window
+  // column starts them.
+  const auto& outputType = node_->outputType();
+  std::vector<bool> taken(outputType->size(), false);
+  for (int32_t k = 0; k < outputKeyCount_; ++k) {
+    taken[k] = true;
   }
+  taken[windowStartIdx_] = true;
+  taken[windowEndIdx_] = true;
+  const int32_t freeColumns =
+      static_cast<int32_t>(outputType->size()) - outputKeyCount_ - 2;
+  VELOX_CHECK_EQ(
+      freeColumns,
+      static_cast<int32_t>(aggNode->aggregates().size()),
+      "Output schema must be keys + aggregates + window_start/end in some "
+      "order, got {}",
+      outputType->toString());
+  numLeadingColumns_ = -1;
+  for (int32_t c = 0; c < static_cast<int32_t>(outputType->size()); ++c) {
+    if (!taken[c]) {
+      numLeadingColumns_ = c;
+      break;
+    }
+  }
+  // A zero-aggregate window TVF (GROUP BY key, window_start, window_end
+  // with no aggregate calls) has no such column; any other query needs
+  // one.
+  VELOX_CHECK(
+      numLeadingColumns_ >= 0 || aggNode->aggregates().empty(),
+      "No output column left for aggregates in {}",
+      outputType->toString());
+  // Count star detection (Flink indexOfCountStar).
+  countStarIndex_ = findCountStarIndex(aggNode->aggregates());
+  aggregates_ = makeAggregateInfos(
+      aggNode->aggregates(),
+      inputType,
+      node_->outputType(),
+      numLeadingColumns_,
+      op()->operatorCtx()->driverCtx()->queryConfig(),
+      memoryPool());
 }
 
-void WindowAggregator::initializeState() {
-  // TODO: migrate this operator to operator-owned keyed state (cf.
-  // GroupAggregator::initializeStateBackend) and remove this guard.
-  VELOX_NYI(
-      "WindowAggregator is not yet migrated to operator-owned keyed state; "
-      "there is no state handler to initialize");
-  StateDescriptor stateDesc("window-aggs", "", memoryPool());
-  windowState_ = stateHandler()->getValueState(stateDesc);
-  windowTimerService_ = stateHandler()->createTimerService(this);
+void WindowAggregator::completeRestore() {
+  StatefulOperator::completeRestore();
+  // The backend is running once the base call returns, so every restored
+  // entry is in place and the window timers can be rebuilt from them.
+  rebuildFireIndex();
+}
+
+void WindowAggregator::initializeStateBackend(StateBackend* stateBackend) {
+  StatefulOperator::initializeStateBackend(stateBackend);
+  tz_ = WindowTimezoneUtil::locateTimeZone(node_->shiftTimeZone());
+  const auto& spec = *node_->keyedStateSpec();
+  keyedBackend_ = stateBackend->createKeyedStateBackend(spec, memoryPool());
+  keySelector_ = std::make_unique<KeySelector>(
+      keyedBackend_->keyIndex(), spec.keyChannels());
+
+  sliceAssigner_ = std::make_unique<WindowSliceAssigner>(
+      node_->size(), node_->offset(), node_->rowtimeIndex(), tz_);
+
+  // One accumulator per aggregate function in the state row. The state
+  // wires each function to its accumulator column (allocator and row
+  // offsets) when it is created.
+  std::vector<exec::Accumulator> accumulators;
+  accumulators.reserve(aggregates_.size());
+  for (const auto& aggregate : aggregates_) {
+    accumulators.emplace_back(
+        aggregate.function.get(), aggregate.intermediateType);
+  }
+  std::vector<exec::Aggregate*> aggregateFunctions;
+  aggregateFunctions.reserve(aggregates_.size());
+  for (auto& aggregate : aggregates_) {
+    aggregateFunctions.push_back(aggregate.function.get());
+  }
+  AggregatingStateDescriptor descriptor(
+      "window-agg-accumulators",
+      std::move(aggregateFunctions),
+      std::move(accumulators),
+      [this](char** rows, size_t numRows) { initializeRows(rows, numRows); },
+      [this](char* row, const std::vector<VectorPtr>& columns) {
+        mergeRow(row, columns);
+      },
+      memoryPool());
+  stateHandle_ =
+      keyedBackend_->getOrCreateAggregatingState<SliceEndNs>(descriptor);
+  state_ = stateHandle_.get();
+  VELOX_CHECK_NOT_NULL(state_, "the keyed state backend must produce a state");
+
+  // The timer service keeps the pending window timers of both time
+  // semantics: event-time timers in its event-time queue, processing-time
+  // timers in its processing-time queue. Its processing-time scheduler is
+  // the task-thread deferring one: the service calls back on the task
+  // thread, never on a scheduler thread.
+  wakeUpScheduler_ =
+      new TaskThreadProcessingTimeScheduler([this](int64_t timestamp) {
+        auto bridge = nativeCallbackBridge();
+        if (bridge) {
+          bridge->onProcessingTime(timestamp);
+        }
+      });
+  timerService_ = std::make_unique<InternalTimerService<PinnedKey, SliceEndNs>>(
+      static_cast<Triggerable<PinnedKey, SliceEndNs>*>(this),
+      std::unique_ptr<ProcessingTimeScheduler>(wakeUpScheduler_));
 }
 
 void WindowAggregator::addInput(StreamElementPtr input) {
-  VELOX_CHECK(!input_, "Last input has not been processed");
   auto record = std::static_pointer_cast<StreamRecord>(input);
-  // TODO: preserve rowKind across this operator.
+  VELOX_CHECK(!input_, "Last input has not been processed");
   input_ = record->record();
 }
 
 void WindowAggregator::advance() {
   if (!input_) {
+    if (keyedBackend_) {
+      keyedBackend_->reclaim();
+    }
     return;
   }
 
-  std::map<int64_t, RowVectorPtr> keyToData = keySelector_->partition(input_);
-  for (const auto& [key, data] : keyToData) {
-    std::map<int64_t, RowVectorPtr> sliceEndToData =
-        sliceAssigner_->assignSliceEnd(data);
-    for (const auto& [sliceEnd, data] : sliceEndToData) {
-      auto windowData = data;
-      if (!isEventTime_) {
-        windowTimerService_->registerProcessingTimeTimer(
-            key, sliceEnd, sliceEnd);
-      }
-      if (isEventTime_ &&
-          TimeWindowUtil::isWindowFired(
-              sliceEnd, currentProgress_, shiftTimeZone_)) {
-        // the assigned slice has been triggered, which means current element is
-        // late, but maybe not need to drop
-        int64_t lastWindowEnd = sliceAssigner_->getLastWindowEnd(sliceEnd);
-        if (TimeWindowUtil::isWindowFired(
-                lastWindowEnd, currentProgress_, shiftTimeZone_)) {
-          // the last window has been triggered, so the element can be dropped
-          // now
-          // TODO: record dropped counter.
-          continue;
+  const auto numRows = input_->size();
+  if (numRows == 0) {
+    input_.reset();
+    keyedBackend_->reclaim();
+    return;
+  }
+
+  // Group rows by sliceEnd using the batch-level SliceAssigner.
+  auto sliceEndToData = sliceAssigner_->assignSliceEnd(input_);
+  for (const auto& [sliceEnd, sliceData] : sliceEndToData) {
+    // Every row of the slice accumulates into the slice's own accumulator
+    // (a TUMBLE window is one slice).
+    SliceEndNs ns(sliceEnd);
+
+    // Late check (Flink isWindowFired): a row of a window that already
+    // fired is dropped and counted.
+    if (node_->isEventTime() &&
+        WindowTimezoneUtil::isWindowFired(sliceEnd, currentProgress_, tz_)) {
+      lateDroppedRows_ += sliceData->size();
+      continue;
+    }
+
+    // Probe keys for this slice's data.
+    keySelector_->probe(sliceData);
+    const auto distinctKeys = keySelector_->distinctKeys();
+    const auto sliceNumDistinct =
+        static_cast<vector_size_t>(distinctKeys.size());
+    const auto sliceNumRows = sliceData->size();
+
+    // Batch state rows for the distinct keys under this namespace.
+    stateRows_.resize(sliceNumDistinct);
+    state_->rows(
+        folly::Range<const LogicalKey*>(
+            distinctKeys.data(), static_cast<size_t>(sliceNumDistinct)),
+        ns,
+        stateRows_.data(),
+        nullptr);
+
+    // Accumulate raw input (same pattern as GroupAggregator::accumulateInput).
+    const SelectivityVector allRows(sliceNumRows);
+    std::vector<std::optional<column_index_t>> maskChannels;
+    maskChannels.reserve(aggregates_.size());
+    for (const auto& aggregate : aggregates_) {
+      maskChannels.push_back(aggregate.mask);
+    }
+    exec::AggregationMasks masks(std::move(maskChannels));
+    masks.addInput(sliceData, allRows);
+
+    // Map each row to its distinct key index, then to its state row.
+    rowToDistinct_.clear();
+    for (vector_size_t d = 0; d < sliceNumDistinct; ++d) {
+      rowToDistinct_[distinctKeys[d].handle()] = d;
+    }
+    rowGroups_.resize(sliceNumRows);
+    const auto perRowKeys = keySelector_->keys();
+    for (vector_size_t row = 0; row < sliceNumRows; ++row) {
+      rowGroups_[row] = stateRows_[rowToDistinct_[perRowKeys[row].handle()]];
+    }
+
+    for (size_t i = 0; i < aggregates_.size(); ++i) {
+      auto& aggregate = aggregates_[i];
+      std::vector<VectorPtr> args;
+      args.reserve(aggregate.inputs.size());
+      for (size_t j = 0; j < aggregate.inputs.size(); ++j) {
+        if (aggregate.constantInputs[j] != nullptr) {
+          args.push_back(aggregate.constantInputs[j]);
         } else {
-          // TODO: addElement may have data output.
-          windowBuffer_->addElement(
-              key, sliceStateMergeTarget(sliceEnd), windowData);
-          int64_t unfiredFirstWindow = sliceEnd;
-          while (TimeWindowUtil::isWindowFired(
-              unfiredFirstWindow, currentProgress_, shiftTimeZone_)) {
-            unfiredFirstWindow += windowInterval_;
-          }
-          windowTimerService_->registerEventTimeTimer(
-              key, unfiredFirstWindow, unfiredFirstWindow - 1);
+          args.push_back(sliceData->childAt(aggregate.inputs[j]));
         }
-      } else {
-        // the assigned slice hasn't been triggered, accumulate into the
-        // assigned slice
-        std::lock_guard<std::mutex> lock(*mtx_);
-        windowBuffer_->addElement(key, sliceEnd, windowData);
       }
+      const auto* activeRows = masks.activeRows(i);
+      aggregate.function->addRawInput(
+          rowGroups_.data(),
+          activeRows != nullptr ? *activeRows : allRows,
+          args,
+          false /* mayPushdown */);
+    }
+
+    // Register the fire of the slice window for every key that received
+    // data.
+    for (vector_size_t d = 0; d < sliceNumDistinct; ++d) {
+      registerFire(distinctKeys[d], sliceEnd);
     }
   }
+
   input_.reset();
+  keyedBackend_->reclaim();
+  // Processing-time windows whose due time has already passed fire right
+  // after the batch; the rest fire from the task-thread tick
+  // (checkWatermarkStatus).
+  if (!node_->isEventTime()) {
+    wakeUpScheduler_->runDue(WindowTimezoneUtil::getCurrentProcessingTime());
+  }
 }
 
-void WindowAggregator::processWatermarkInternal(int64_t timestamp) {
-  if (isEventTime_ && timestamp > currentProgress_) {
+void WindowAggregator::processWatermark(int64_t timestamp) {
+  // Event-time windows advance on watermarks only; a processing-time
+  // window is never fired by a watermark. Only a watermark ahead of the
+  // current progress advances (Flink ignores outdated watermarks).
+  if (node_->isEventTime() && timestamp > currentProgress_) {
+    // Dispatches every due event-time timer to onEventTime (fire
+    // first, Flink WindowAggOperator.processWatermark order).
+    timerService_->advanceWatermark(timestamp);
     currentProgress_ = timestamp;
-    if (currentProgress_ >= nextTriggerWatermark_) {
-      // we only need to call advanceProgress() when current watermark may
-      // trigger window
-      auto windowKeyToData = windowBuffer_->advanceProgress(currentProgress_);
-      for (const auto& [windowKey, datas] : windowKeyToData) {
-        if (datas.empty()) {
-          continue;
-        }
-        // TODO: agg should output no matter how many rows in data.
-        VELOX_CHECK(localAggregator_, "Local aggregator not set");
-        localAggregator_->addInput(
-            TimeWindowUtil::mergeVectors(datas, op()->pool()));
-        RowVectorPtr localAcc = localAggregator_->getOutput();
-        auto stateAcc =
-            windowState_->value(windowKey.key(), windowKey.window());
-        std::list<RowVectorPtr> allDatas;
-        if (!localAcc && !stateAcc) {
-          continue;
-        } else {
-          if (localAcc) {
-            allDatas.push_back(localAcc);
-          }
-          if (stateAcc) {
-            allDatas.push_back(stateAcc);
-          }
-          op()->addInput(TimeWindowUtil::mergeVectors(allDatas, op()->pool()));
-          auto newAcc = op()->getOutput();
-          if (newAcc) {
-            windowState_->update(windowKey.key(), windowKey.window(), newAcc);
-          }
-        }
-      }
-      windowTimerService_->advanceWatermark(currentProgress_);
-      nextTriggerWatermark_ = TimeWindowUtil::getNextTriggerWatermark(
-          currentProgress_,
-          windowInterval_,
-          shiftTimeZone_,
-          useDayLightSaving_);
-    }
   }
+  // Propagate watermark downstream (after fire, matching Flink order).
+  StatefulOperator::processWatermark(timestamp);
 }
 
 void WindowAggregator::onEventTime(
-    std::shared_ptr<TimerHeapInternalTimer<int64_t, int64_t>> timer) {
-  onTimer(timer);
-}
-
-int64_t WindowAggregator::sliceStateMergeTarget(int64_t sliceToMerge) {
-  // TODO: implement it
-  return sliceToMerge;
-}
-
-/// Add window_start / window_end timestamp to output
-RowVectorPtr addWindowTimestampToOutput(
-    const RowVectorPtr& output,
-    const std::string& fieldName,
-    const int64_t fieldValue,
-    const int32_t fieldIndex) {
-  auto createTimestampVector =
-      [&](const Timestamp& val,
-          const size_t size,
-          velox::memory::MemoryPool* pool) -> VectorPtr {
-    const TypePtr windowStartType = std::make_shared<const TimestampType>();
-    VectorPtr windowStartVec =
-        BaseVector::create(windowStartType, output->size(), output->pool());
-    FlatVector<Timestamp>* timestampVector =
-        windowStartVec->asFlatVector<Timestamp>();
-    for (size_t i = 0; i < size; ++i) {
-      timestampVector->set(i, val);
-    }
-    return windowStartVec;
-  };
-  const TypePtr& outputType = output->type();
-  const RowTypePtr& outputRowType =
-      std::dynamic_pointer_cast<const RowType>(outputType);
-  const std::vector<std::string>& outputFieldNames = outputRowType->names();
-  const std::vector<TypePtr>& outputFieldTypes = outputRowType->children();
-  const std::vector<VectorPtr>& outputFields = output->children();
-  std::vector<std::string> newOutputFieldNames;
-  std::vector<TypePtr> newOutputFieldTypes;
-  std::vector<VectorPtr> newOutputFields;
-  VectorPtr windowStartVec = createTimestampVector(
-      Timestamp::fromMillis(fieldValue), output->size(), output->pool());
-  for (int i = 0; i < fieldIndex; ++i) {
-    newOutputFieldTypes.emplace_back(outputFieldTypes[i]);
-    newOutputFieldNames.emplace_back(outputFieldNames[i]);
-    newOutputFields.emplace_back(outputFields[i]);
-  }
-  newOutputFieldTypes.emplace_back(std::make_shared<const TimestampType>());
-  newOutputFieldNames.emplace_back(fieldName);
-  newOutputFields.emplace_back(windowStartVec);
-  for (int i = fieldIndex + 1; i < output->childrenSize() + 1; ++i) {
-    newOutputFieldTypes.emplace_back(outputFieldTypes[i - 1]);
-    newOutputFieldNames.emplace_back(outputFieldNames[i - 1]);
-    newOutputFields.emplace_back(outputFields[i - 1]);
-  }
-  auto newOutputRowType = std::make_shared<const RowType>(
-      std::move(newOutputFieldNames), std::move(newOutputFieldTypes));
-  return std::make_shared<RowVector>(
-      output->pool(),
-      newOutputRowType,
-      output->nulls(),
-      output->size(),
-      newOutputFields,
-      output->getNullCount());
-}
-
-void WindowAggregator::onTimer(
-    std::shared_ptr<TimerHeapInternalTimer<int64_t, int64_t>> timer) {
-  fireWindow(timer->key(), timer->timestamp(), timer->ns());
-  clearWindow(timer->key(), timer->timestamp(), timer->ns());
-}
-
-template <typename K>
-void WindowAggregator::fireWindow(
-    const K& key,
-    int64_t timerTimestamp,
-    int64_t windowEnd) {
-  RowVectorPtr output = windowState_->value(key, windowEnd);
-  if (!output) {
-    LOG(INFO) << "No output found for key: " << key
-              << ", window end: " << windowEnd;
-    return;
-  } else {
-    if (windowStartIndex_ >= 0) {
-      output = addWindowTimestampToOutput(
-          output,
-          "window_start",
-          windowEnd - windowInterval_,
-          windowStartIndex_);
-    }
-    if (windowEndIndex_ >= 0) {
-      output = addWindowTimestampToOutput(
-          output, "window_end", windowEnd, windowEndIndex_);
-    }
-  }
-  if (output) {
-    pushOutput(
-        std::make_shared<StreamRecord>(getPlanNodeId(), std::move(output)));
-  }
-}
-
-template <typename K>
-void WindowAggregator::clearWindow(
-    const K& key,
-    int64_t timerTimestamp,
-    int64_t windowEnd) {
-  windowState_->remove(key, windowEnd);
+    std::shared_ptr<TimerHeapInternalTimer<PinnedKey, SliceEndNs>> timer) {
+  fireWindow(timer->key(), timer->ns().sliceEnd());
 }
 
 void WindowAggregator::onProcessingTime(
-    std::shared_ptr<TimerHeapInternalTimer<int64_t, int64_t>> timer) {
-  if (timer->timestamp() > lastTriggeredProcessingTime_) {
-    lastTriggeredProcessingTime_ = timer->timestamp();
-    auto windowKeyToData = windowBuffer_->advanceProgress(timer->timestamp());
-    for (auto& [windowKey, datas] : windowKeyToData) {
-      if (datas.empty()) {
-        continue;
-      }
-      auto stateAcc = windowState_->value(windowKey.key(), windowKey.window());
-      if (stateAcc) {
-        datas.push_back(stateAcc);
-      }
-      RowVectorPtr opInput = TimeWindowUtil::mergeVectors(datas, op()->pool());
-      op()->addInput(opInput);
-      auto newAcc = op()->getOutput();
-      if (newAcc) {
-        windowState_->update(windowKey.key(), windowKey.window(), newAcc);
-      }
-    }
-    if (!windowKeyToData.empty()) {
-      windowBuffer_->clear();
-    }
-  }
-  onTimer(timer);
+    std::shared_ptr<TimerHeapInternalTimer<PinnedKey, SliceEndNs>> timer) {
+  fireWindow(timer->key(), timer->ns().sliceEnd());
 }
 
-void WindowAggregator::onProcessingTime(int64_t timestamp) {
-  auto callbackBridge = nativeCallbackBridge();
-  VELOX_CHECK_NOT_NULL(
-      callbackBridge,
-      "Native callback bridge is not bound for processing-time callback");
-  callbackBridge->onProcessingTime(timestamp);
+void WindowAggregator::checkWatermarkStatus(int64_t now) {
+  // Processing-time tick on the task thread: StatefulTask::next invokes
+  // checkWatermarkStatus(now) on idle drains. This is where proc-time
+  // windows actually fire: the wake-up only asked Java to drain the task,
+  // and the timer service is pumped here, on the thread that owns the
+  // operator state.
+  if (!node_->isEventTime() && wakeUpScheduler_) {
+    wakeUpScheduler_->runDue(now);
+  }
+  StatefulOperator::checkWatermarkStatus(now);
 }
 
 void WindowAggregator::close() {
-  // processWatermarkInternal(std::numeric_limits<int64_t>::max());
+  if (timerService_) {
+    // A finished Flink source emits the MAX watermark, which fires the
+    // trailing event-time windows of a bounded input. Processing-time
+    // windows that have not reached their end are not flushed (Flink
+    // WindowAggOperator.close() does not flush them either).
+    timerService_->advanceWatermark(std::numeric_limits<int64_t>::max());
+    timerService_->close(); // closes the deferring scheduler as well
+    timerService_.reset();
+    wakeUpScheduler_ = nullptr;
+  }
   StatefulOperator::close();
-  if (localAggregator_) {
-    localAggregator_->close();
-  }
   input_.reset();
-  // State members are created in initializeState(), which fails fast when the
-  // operator has no state handler; they can be null at close time.
-  if (windowTimerService_) {
-    windowTimerService_->close();
+  state_ = nullptr;
+  stateHandle_.reset();
+  keySelector_.reset();
+  pendingFires_.clear();
+  currentProgress_ = std::numeric_limits<int64_t>::min();
+  lateDroppedRows_ = 0;
+}
+
+void WindowAggregator::fireWindow(const PinnedKey& key, int64_t windowEnd) {
+  const FireKey fireKey{key, windowEnd};
+  // A window without a pending fire has no state entry to emit.
+  if (pendingFires_.find(fireKey) == pendingFires_.end()) {
+    return;
   }
-  windowBuffer_->clear();
-  if (windowState_) {
-    windowState_->clear();
+  // The accumulator row is looked up again: a row handle is not kept
+  // across batches.
+  char* row = state_->row(key.key(), SliceEndNs(windowEnd));
+  // Empty-window suppression (Flink WindowIsEmptySupplier): a window
+  // whose count star reads 0 emits nothing. Cleanup still runs (Flink
+  // clearWindow).
+  if (countStarIndex_ < 0 ||
+      !countStarIsZero(
+          *aggregates_[countStarIndex_].function, row, memoryPool())) {
+    emitWindowResult(key.key(), windowStart(windowEnd), windowEnd, row);
   }
-  currentProgress_ = 0;
-  nextTriggerWatermark_ = 0;
+  state_->remove(key.key(), SliceEndNs(windowEnd));
+  pendingFires_.erase(fireKey);
+}
+
+namespace {
+
+// Flink's AVG over an integer type keeps the integer type: the value is
+// the integer quotient of sum and count (truncated toward zero). velox's
+// avg yields DOUBLE, so the quotient is truncated into the declared column.
+VectorPtr truncateToInteger(
+    const VectorPtr& input,
+    const TypePtr& type,
+    memory::MemoryPool* pool) {
+  const auto& values = *input->as<SimpleVector<double>>();
+  auto result = BaseVector::create(type, 1, pool);
+  result->setNull(0, values.isNullAt(0));
+  if (!values.isNullAt(0)) {
+    const double quotient = std::trunc(values.valueAt(0));
+    switch (type->kind()) {
+      case TypeKind::TINYINT:
+        result->asFlatVector<int8_t>()->set(
+            0, static_cast<int8_t>(std::clamp<double>(quotient, -128, 127)));
+        break;
+      case TypeKind::SMALLINT:
+        result->asFlatVector<int16_t>()->set(
+            0,
+            static_cast<int16_t>(std::clamp<double>(quotient, -32768, 32767)));
+        break;
+      case TypeKind::INTEGER:
+        result->asFlatVector<int32_t>()->set(
+            0,
+            static_cast<int32_t>(
+                std::clamp<double>(quotient, -2147483648.0, 2147483647.0)));
+        break;
+      case TypeKind::BIGINT:
+        result->asFlatVector<int64_t>()->set(
+            0,
+            static_cast<int64_t>(std::clamp<double>(
+                quotient, -9223372036854775808.0, 9223372036854775807.0)));
+        break;
+      default:
+        VELOX_FAIL("Not an integer AVG output type: {}", type->toString());
+    }
+  }
+  return result;
+}
+
+} // namespace
+
+void WindowAggregator::emitWindowResult(
+    const LogicalKey& key,
+    int64_t windowStartMs,
+    int64_t windowEndMs,
+    char* row) {
+  const auto& outputType = node_->outputType();
+  const auto numOutputCols = static_cast<int32_t>(outputType->size());
+  std::vector<VectorPtr> children(numOutputCols);
+
+  // Key columns extracted from the key row, one output column per
+  // grouping key.
+  const folly::Range<const vector_size_t*> oneRow(&kZeroIndex, 1);
+  for (int32_t k = 0; k < outputKeyCount_; ++k) {
+    children[k] = BaseVector::create(outputType->childAt(k), 1, memoryPool());
+    keySelector_->extractKeyColumn(
+        folly::Range<const LogicalKey*>(&key, 1),
+        oneRow,
+        static_cast<column_index_t>(k),
+        0,
+        children[k]);
+  }
+
+  // Window columns as TIMESTAMP, at the positions the projection gives
+  // them.
+  auto windowColumn = [&](int32_t index, int64_t millis) {
+    auto vector =
+        BaseVector::create(outputType->childAt(index), 1, memoryPool());
+    auto* timestamps = vector->asFlatVector<Timestamp>();
+    VELOX_CHECK(
+        timestamps != nullptr,
+        "Window columns must be TIMESTAMP, got {}",
+        vector->type()->toString());
+    timestamps->set(0, Timestamp::fromMillis(millis));
+    return vector;
+  };
+  children[windowStartIdx_] = windowColumn(windowStartIdx_, windowStartMs);
+  children[windowEndIdx_] = windowColumn(windowEndIdx_, windowEndMs);
+
+  // Extract final aggregate values from the accumulator row. Values come
+  // out at the function's result type; an integer AVG (the one case where
+  // that differs from the declared column) is truncated into it.
+  for (size_t i = 0; i < aggregates_.size(); ++i) {
+    const auto& declared = outputType->childAt(numLeadingColumns_ + i);
+    const auto& functionType = aggregates_[i].function->resultType();
+    auto result = BaseVector::create(functionType, 1, memoryPool());
+    aggregates_[i].function->extractValues(&row, 1, &result);
+    if (functionType->kind() != declared->kind()) {
+      result = truncateToInteger(result, declared, memoryPool());
+    }
+    children[numLeadingColumns_ + i] = result;
+  }
+
+  auto output = std::make_shared<RowVector>(
+      memoryPool(), outputType, nullptr, 1, std::move(children));
+  pushOutput(
+      std::make_shared<StreamRecord>(getPlanNodeId(), std::move(output)));
+}
+
+int64_t WindowAggregator::windowStart(int64_t windowEnd) const {
+  return windowEnd - node_->size();
+}
+
+void WindowAggregator::registerFire(const LogicalKey& key, int64_t windowEnd) {
+  // Due timestamp = window_end - 1 (matching Flink's maxTimestamp).
+  const int64_t dueTs =
+      WindowTimezoneUtil::toEpochMillsForTimer(windowEnd - 1, tz_);
+  const PinnedKey pinned(key);
+  pendingFires_.insert(FireKey{pinned, windowEnd});
+  if (node_->isEventTime()) {
+    timerService_->registerEventTimeTimer(pinned, SliceEndNs(windowEnd), dueTs);
+  } else {
+    timerService_->registerProcessingTimeTimer(
+        pinned, SliceEndNs(windowEnd), dueTs);
+  }
+}
+
+void WindowAggregator::initializeRows(char** rows, size_t numRows) {
+  std::vector<vector_size_t> indices(numRows);
+  for (size_t i = 0; i < numRows; ++i) {
+    indices[i] = static_cast<vector_size_t>(i);
+  }
+  for (auto& aggregate : aggregates_) {
+    aggregate.function->initializeNewGroups(
+        rows,
+        folly::Range<const vector_size_t*>(indices.data(), indices.size()));
+  }
+}
+
+void WindowAggregator::mergeRow(
+    char* row,
+    const std::vector<VectorPtr>& columns) {
+  for (size_t i = 0; i < aggregates_.size(); ++i) {
+    // Reused single-argument vector: the merge consumes the input
+    singleIntermediateArg_[0] = columns[i];
+    aggregates_[i].function->addSingleGroupIntermediateResults(
+        row, SelectivityVector(1), singleIntermediateArg_, false);
+  }
+}
+
+void WindowAggregator::rebuildFireIndex() {
+  // One timer per live (key, window) state entry. The timers are not
+  // persisted, and the first watermark after the restore fires every
+  // window whose due time it passes.
+  state_->forEachEntry([this](const LogicalKey& key, const SliceEndNs& ns) {
+    registerFire(key, ns.sliceEnd());
+  });
 }
 
 } // namespace facebook::velox::stateful

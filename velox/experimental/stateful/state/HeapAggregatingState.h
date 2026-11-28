@@ -175,6 +175,25 @@ class HeapAggregatingState : public AggregatingState {
     return newRow;
   }
 
+  /// AggregatingState::forEachEntry - walks the state table of every key
+  /// group under a per-table snapshot, so an entry visited is a live
+  /// (key, namespace) pair; the snapshot releases itself on scope exit.
+  void forEachEntry(
+      const std::function<void(const LogicalKey&, const Namespace&)>& fn)
+      override {
+    const auto numKeyGroups = stateTable_->numKeyGroups();
+    for (uint32_t i = 0; i < numKeyGroups; ++i) {
+      auto& map =
+          stateTable_->stateMapForKeyGroup(stateTable_->startKeyGroup() + i);
+      auto snapshot = map.createSnapshot();
+      for (const auto& head : snapshot.heads) {
+        for (auto entry = head; entry != nullptr; entry = entry->next_) {
+          fn(entry->key_, *entry->namespace_);
+        }
+      }
+    }
+  }
+
   /// The value RowContainer holding the accumulator rows. Not part of the
   /// state interface: operators treat the rows() handles as opaque, and the
   /// container is reachable for the heap storage's own bookkeeping (tests

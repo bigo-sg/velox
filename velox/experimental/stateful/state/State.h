@@ -18,6 +18,7 @@
 #include <folly/Range.h>
 
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
@@ -297,6 +298,15 @@ class AggregatingState : public StateStorage {
   /// flag is not needed: an operator column is never null.
   virtual void
   writeOperatorColumn(char* row, int32_t column, int64_t value) = 0;
+
+  /// Visits every live (key, namespace) entry (read-only). Operators that
+  /// rebuild a derived in-memory index after a backend restore (for example
+  /// window timers, which are not persisted) walk the restored entries
+  /// through this. The visit is synchronous; the callback must not mutate
+  /// the state. The namespace is the runtime object the entry was written
+  /// with; a visitor that serves one namespace kind checks it first.
+  virtual void forEachEntry(
+      const std::function<void(const LogicalKey&, const Namespace&)>& fn) = 0;
 };
 
 // This class is relevant to Flink org.apache.flink.api.common.MapState.
