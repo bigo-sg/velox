@@ -400,6 +400,49 @@ TYPED_TEST(KeyedStateBackendContractTest, rowsHandsOutWiredHandles) {
   EXPECT_EQ(rows[0], again->row(keys[0], this->ns));
 }
 
+// forEachEntry visits exactly the entries that are live - before a commit
+// and after one, with a removed key left out - and hands out the state's
+// own keys.
+TYPED_TEST(KeyedStateBackendContractTest, forEachEntryVisitsLiveEntries) {
+  SumAggregate sum;
+  auto backend = this->makeBackend();
+  KeySelector selector(backend->keyIndex(), {0});
+  const auto keys = this->probeKeys(selector, {kCollisionKeyA, kCollisionKeyB});
+  auto state = this->aggState(*backend, sum.descriptor(this->pool()));
+  const auto rows = this->handles(state, keys);
+  sum.add(rows[0], this->one(7));
+  sum.add(rows[1], this->one(9));
+
+  const auto visited = [&] {
+    std::vector<LogicalKey> out;
+    state->forEachEntry(
+        [&](const LogicalKey& key, const VoidNamespace& /* ns */) {
+          out.push_back(key);
+        });
+    return out;
+  }();
+
+  ASSERT_EQ(2, visited.size());
+  EXPECT_TRUE(
+      (visited[0].equals(keys[0]) && visited[1].equals(keys[1])) ||
+      (visited[0].equals(keys[1]) && visited[1].equals(keys[0])));
+
+  backend->commit();
+  state->remove(keys[1], this->ns);
+
+  const auto remaining = [&] {
+    std::vector<LogicalKey> out;
+    state->forEachEntry(
+        [&](const LogicalKey& key, const VoidNamespace& /* ns */) {
+          out.push_back(key);
+        });
+    return out;
+  }();
+
+  ASSERT_EQ(1, remaining.size());
+  EXPECT_TRUE(remaining[0].equals(keys[0]));
+}
+
 // commit() hands the state to storage, and the operator re-fetches its
 // handles afterwards instead of holding the old ones across it (a
 // write-back backend drops them). reclaim() then keeps every key an entry
