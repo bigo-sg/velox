@@ -123,11 +123,21 @@ class RowContainerStateKey : public StateKey {
     return schema_;
   }
 
+  /// Value equality, consistent with equals() and hash(): two keys are equal
+  /// when they share the schema and their key rows have the same content.
+  bool operator==(const RowContainerStateKey& other) const {
+    return other.schema_ == schema_ && schema_->rowsEqual(row_, other.row_);
+  }
+
+  // The members are not const: the timer queues store keys by value and
+  // assign them when a timer priority is updated (IndexedPriorityQueue::
+  // replaceTop), which requires the key to be assignable. The identity
+  // fields are still meant to be set only at construction.
  private:
   const RowContainerKeySchema* schema_;
   const char* row_;
-  const uint64_t hash_;
-  const uint32_t keyGroup_;
+  uint64_t hash_;
+  uint32_t keyGroup_;
 };
 
 inline bool RowContainerStateKey::equals(const StateKey& other) const {
