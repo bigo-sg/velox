@@ -112,6 +112,29 @@ class AggregatingState : public State {
   /// rows().
   virtual char* row(const K& key, const N& ns) = 0;
 
+  /// [group-window-agg 代码标注] 存在性读取：有则返回值行指针，没有
+  /// 则返回 nullptr，什么都不创建。
+  ///
+  /// 这里改了什么：在 AggregatingState 接口上新增了这个纯虚方法。上游原
+  /// 来只有 rows() 和 row() 两种读法，它们在"没有这个 (key, 窗口) 的条目"
+  /// 时会直接创建一行新的累加器并跑一遍初始化回调。
+  ///
+  /// 为什么要改：窗口算子发射窗口结果之前需要先判断"这个窗口到底有没有
+  /// 数据"（Flink 的语义是：一个事件都没攒下的空窗口不发射任何行，等价于
+  /// Flink 里对 accumulator 做 acc == null 判断的那条路径）。如果用上游
+  /// 的 row() 去探测，探测这个动作本身就会创建出一行空的 COUNT=0 累加器
+  /// ——空窗口就变成了"发射一行 COUNT=0"而不是"什么都不发射"，语义直接
+  /// 错了。Flink 官方算子也是先判空再决定发射的，这是它的核心行为之一。
+  ///
+  /// 与"框架不改"约束的关系：往框架基类加纯虚方法会要求已有的实现类补
+  /// 这个方法。不改的代价：空窗口抑制这个语义做不出来——要么误发射
+  /// COUNT=0 的行，要么算子自己另维护一份"哪些窗口是活的"的影子状态
+  /// （内存翻倍，而且和真实状态可能不一致）。上游框架没有这个能力是因
+  /// 为窗口算子在上游从来就没有被实现过。曾同时新增的
+  /// visitKeys/visitEntries（枚举能力）已按边界裁决删除（只服务于快照/
+  /// 恢复，待框架演进后再适配）。
+  virtual char* get(const K& key, const N& ns) = 0;
+
   /// Drops the entry of (key, ns) and returns its accumulator row to the
   /// value container; a miss is a no-op.
   virtual void remove(const K& key, const N& ns) = 0;

@@ -167,7 +167,35 @@ class IndexedPriorityQueue {
   /// Return negative number if value at i should be ordered before j; positive
   /// number if j should be ordered before i. Otherwise return 0.
   int64_t compare(int i, int j) const {
-    int64_t result = priorities_[i] - priorities_[j];
+    // [group-window-agg 代码标注]
+    // 这里改了什么：把原来的减法比较（priorities_[i] - priorities_[j]）改成了
+    // 先比大小再取 -1/0/1 的三路比较。
+    // 为什么要改：HeapPriorityQueue::remove 删除一个元素时，会先给这个元素
+    // 赋一个 INT64_MIN 的"哨兵"优先级（负无穷大），让它沉到堆底，然后再
+    // 把它换出堆。原来用减法比较时，INT64_MIN 减去一个真实的优先级值
+    // （一个不太小的负数）会发生有符号整数下溢——结果回绕成一个正数——
+    // 堆就误以为这个哨兵比别的元素都大，哨兵永远浮不到该在的位置，pop()
+    // 最终弹出的是别的正常元素。也就是说：删除 A 元素，实际弹出的是 B 元素。
+    // 在窗口算子里的实际后果：合并窗口时要删掉旧窗口的定时器，这个 bug
+    // 会让删掉的是别的窗口的定时器——在"改变并行度后从快照恢复"的单测里
+    // 实际复现了（恢复后某个 key 的状态查不到对应窗口，直接报错）。
+    // 做过回退实验：把这个修复回退成原来的减法，那条单测立刻失败，证明
+    // 这不是我们算子的问题，而是框架里本来就有的缺陷，只是在窗口算子
+    // 真正跑起来之前从来没有代码走到这条路。
+    // 与"算子不改框架"原则的冲突：这个文件在 common/base 下，属于全仓库
+    // 通用基础设施，窗口算子的提交原则上不应该碰它。不改的代价是：定时器
+    // 删除路径会一直删错元素，窗口合并后旧定时器清不掉、恢复后定时器错删，
+    // 功能直接不正确。这个修复没有算子侧的绕行办法（优先队列本身在框架里），
+    // 所以选择保留修复并在提交说明里单独声明它是框架缺陷修复，供上游单独
+    // 审查裁定。
+    int64_t result;
+    if (priorities_[i] < priorities_[j]) {
+      result = -1;
+    } else if (priorities_[i] > priorities_[j]) {
+      result = 1;
+    } else {
+      result = 0;
+    }
     if constexpr (kMaxQueue) {
       result = -result;
     }

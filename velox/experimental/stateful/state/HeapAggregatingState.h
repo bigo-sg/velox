@@ -103,6 +103,16 @@ class HeapAggregatingState : public AggregatingState<K, N> {
     return newRow;
   }
 
+  char* get(const K& key, const N& ns) override {
+    // [group-window-agg 代码标注] 存在性读取的堆内存后端实现：
+    // 对状态表做一次哈希查找，条目存在就返回那一行的指针，不存在就返回
+    // nullptr，不创建任何东西，也不跑初始化回调。这个实现和上游 row()
+    // 的区别就在"没有条目时什么都不做"——row() 在没有条目时会新建一行
+    // 累加器、跑一遍初始化回调再返回。窗口算子的空窗口抑制依赖这个
+    // "查一下但别创建"的语义。
+    return stateTable_->get(key, ns);
+  }
+
   exec::RowContainer* valueRows() override {
     return valueRows_.get();
   }

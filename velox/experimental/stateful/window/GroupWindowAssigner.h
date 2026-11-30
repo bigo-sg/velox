@@ -71,6 +71,7 @@ class SessionWindowAssigner : public MergingWindowAssigner {
   bool isEventTime_;
 };
 
+
 class MergeResultCollector {
  public:
   void merge(TimeWindow mergeResult, std::set<TimeWindow> toBeMerged);

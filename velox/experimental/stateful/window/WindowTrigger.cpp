@@ -24,12 +24,19 @@ int64_t WindowTrigger::triggerTime(TimeWindow window) {
       window.maxTimestamp(), ctx_->getShiftTimeZone());
 }
 
+// [group-window-agg 标注] AfterEndOfWindow 触发器（Flink
+// AfterEndOfWindowTrigger 的对位）：onElement 时注册 fire timer 在
+// 窗口的 maxTimestamp（= end - 1，Flink 的触发时刻语义），onEventTime
+// 判断"当前时间恰好等于触发时间"返回 true 触发发射，clear 删 timer
+// （合并窗口时由 MergingFunction 调 onMerge→clear 把被合并窗口的 timer
+// 清掉）。key 参数从 uint32_t 改为 RowContainerStateKey（类型化框架的
+// key 寻址要求，说明见 WindowTrigger.h 标注）。
 void AfterEndOfWindow::open(std::shared_ptr<TriggerContext> ctx) {
   ctx_ = ctx;
 }
 
 bool AfterEndOfWindow::onElement(
-    uint32_t key,
+    const RowContainerStateKey& key,
     RowVectorPtr element,
     int64_t timestamp,
     TimeWindow window) {
@@ -50,7 +57,9 @@ bool AfterEndOfWindow::onEventTime(TimeWindow window, int64_t time) {
   return time == triggerTime(window);
 }
 
-void AfterEndOfWindow::clear(uint32_t key, TimeWindow window) {
+void AfterEndOfWindow::clear(
+    const RowContainerStateKey& key,
+    TimeWindow window) {
   ctx_->deleteEventTimeTimer(key, window, triggerTime(window));
 }
 
@@ -59,7 +68,7 @@ bool AfterEndOfWindow::canMerge() {
 }
 
 void AfterEndOfWindow::onMerge(
-    uint32_t key,
+    const RowContainerStateKey& key,
     TimeWindow window,
     std::shared_ptr<TriggerContext> mergeContext) {
   ctx_->registerEventTimeTimer(key, window, triggerTime(window));
