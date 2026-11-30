@@ -21,8 +21,8 @@ namespace facebook::velox::stateful {
 StreamJoin::StreamJoin(
     std::unique_ptr<exec::Operator> leftInput,
     std::unique_ptr<exec::Operator> rightInput,
-    std::unique_ptr<KeySelector> leftKeySelector,
-    std::unique_ptr<KeySelector> rightKeySelector,
+    std::unique_ptr<KeySelector<RowContainerStateKey>> leftKeySelector,
+    std::unique_ptr<KeySelector<RowContainerStateKey>> rightKeySelector,
     std::unique_ptr<exec::Operator> probe,
     std::vector<std::unique_ptr<StatefulOperator>> targets)
     : StatefulOperator(std::move(probe), std::move(targets)),

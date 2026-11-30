@@ -391,7 +391,7 @@ class ByteBufferKeyedStateBackend
             std::move(keyTypes),
             maxParallelism,
             pool)),
-        keySerializer_(keyTable_->keySerializer()),
+        keySerializer_(keyTable_->rowKeySerializer()),
         maxParallelism_(maxParallelism),
         startKeyGroup_(startKeyGroup),
         numKeyGroups_(numKeyGroups) {
@@ -404,7 +404,7 @@ class ByteBufferKeyedStateBackend
         maxParallelism);
   }
 
-  KeyIndex& keyIndex() override {
+  KeyIndex<RowContainerStateKey>& keyIndex() override {
     return *keyTable_;
   }
 

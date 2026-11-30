@@ -115,6 +115,7 @@ class KeyedStateBackend : public Snapshotable, public CheckpointListener {
       Triggerable<int64_t, TimeWindow>* triggerable) = 0;
 };
 
+template <typename K>
 class KeyIndex;
 
 /// The K-typed face of a keyed state backend: what an operator works
@@ -141,8 +142,9 @@ class KeyIndex;
 template <typename K>
 class TypedKeyedStateBackend : public KeyedStateBackend {
  public:
-  /// The key-resolution door KeySelectors bind to and probe through.
-  virtual KeyIndex& keyIndex() = 0;
+  /// The key-resolution door KeySelector<K>s bind to and probe through;
+  /// K is this backend's key representation, the same K the states take.
+  virtual KeyIndex<K>& keyIndex() = 0;
 
   /// Size of the key-group space: keyGroup = hash % maxParallelism.
   virtual uint32_t maxParallelism() const = 0;
