@@ -39,7 +39,7 @@ class WindowAggregator : public StatefulOperator,
       std::unique_ptr<exec::Operator> localAggregator,
       std::unique_ptr<exec::Operator> globalAggregator,
       std::vector<std::unique_ptr<StatefulOperator>> targets,
-      std::unique_ptr<KeySelector> keySelector,
+      std::unique_ptr<KeySelector<RowContainerStateKey>> keySelector,
       std::unique_ptr<SliceAssigner> sliceAssigner,
       const int64_t windowInterval,
       const bool useDayLightSaving,
@@ -87,7 +87,7 @@ class WindowAggregator : public StatefulOperator,
   void clearWindow(const K& key, int64_t timerTimestamp, int64_t windowEnd);
 
   std::unique_ptr<exec::Operator> localAggregator_;
-  std::unique_ptr<KeySelector> keySelector_;
+  std::unique_ptr<KeySelector<RowContainerStateKey>> keySelector_;
   std::unique_ptr<SliceAssigner> sliceAssigner_;
   WindowBufferPtr windowBuffer_;
   const int64_t windowInterval_;

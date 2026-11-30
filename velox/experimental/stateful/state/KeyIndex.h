@@ -21,93 +21,109 @@
 
 #include <folly/Range.h>
 
-#include "velox/common/memory/RawVector.h"
-#include "velox/experimental/stateful/state/StateKey.h"
+#include "velox/experimental/stateful/TypeSerializer.h"
 #include "velox/type/Type.h"
 #include "velox/vector/BaseVector.h"
-#include "velox/vector/SelectivityVector.h"
-
-namespace facebook::velox::exec {
-struct HashLookup;
-} // namespace facebook::velox::exec
 
 namespace facebook::velox::stateful {
 
-class RowContainerStateKeySerializer;
+/// The probe scratch a key index parks in a client's ProbeResult: allocated
+/// by the index on the client's first probe and dying with the result, so
+/// one client's probes never touch another's scratch and the index itself
+/// holds no per-client state. Opaque to the client.
+struct ProbeScratch {
+  virtual ~ProbeScratch() = default;
+};
 
-/// Abstract index over the backend-owned key space. A KeySelector binds to
-/// this and contributes only its key channels and its per-client probe
-/// scratch; the key storage, the probe machinery, the key serializer and
-/// maxParallelism live on the index.
+/// One batch's key resolution, filled by KeyIndex<K>::probe for one client.
+/// The keys are views owned by this object (the heap: the key rows the probe
+/// touched; a byte-keyed index: the encoded buffer it fills) and stay valid
+/// until the client's next probe.
+template <typename K>
+struct ProbeResult {
+  /// The distinct keys of the batch, in first-occurrence order.
+  std::vector<K> distinctKeys;
+  /// For every input row, the index into distinctKeys of its key.
+  std::vector<vector_size_t> distinctOf;
+  /// For every distinct key, the input row that first carried it - the row
+  /// whose key columns hold the key's values.
+  std::vector<vector_size_t> repRow;
+  vector_size_t numInput{0};
+  /// The index's scratch for this client; set by the index, opaque here.
+  std::shared_ptr<ProbeScratch> scratch;
+
+  /// Empties the result, keeping the buffers' capacity for the next probe.
+  void clear() {
+    distinctKeys.clear();
+    distinctOf.clear();
+    repRow.clear();
+    numInput = 0;
+  }
+};
+
+/// A key index resolves the keys of a batch: the distinct keys, which input
+/// row carries which, and the first row of each. K is the backend's key
+/// representation and only the backend names it - the heap's is a row of
+/// its key table (RowContainerStateKey), a byte-keyed backend's a view into
+/// the key bytes it encodes per batch - so every parameter and return value
+/// that carries a key is K, and nothing in the surface assumes key rows, a
+/// hash table or a persistent key space. A KeySelector<K> binds to an index
+/// and contributes its key channels and its result object only.
 ///
-/// The surface is typed as the heap's key representation: a key is a row of
-/// the backend's key RowContainer (RowContainerStateKey), probe() reports
-/// hits as row pointers through exec::HashLookup, and key values are read
-/// back with RowContainer::extractColumn. The checkpoint and batch-boundary
-/// contracts are storage-neutral; the key space is not - a backend that
-/// addresses keys by bytes cannot implement this surface without keeping
-/// the whole key space resident as rows. For that reason the byte-buffer
-/// backend in the tests reuses the heap key table and changes the value
-/// storage only. Parameterizing the key space on the key type (KeyIndex<K>)
-/// is the typed backend face's step, not this one.
-///
-/// Keeping the keys in a table of their own is what the states count on:
-/// every state of the backend, and restore, addresses entries through this
-/// table's key views, so a state cannot fold its values into the key rows
-/// (the [key | accumulators] shape of HashAggregation); the key data
-/// reaches operators through extractKeyColumn() instead of the container
-/// itself.
+/// The index is pure with respect to the key space: it reports which keys a
+/// batch carries, not whether their state entries are new. Whether an entry
+/// was created is the state's answer (AggregatingState::rows), which is what
+/// an operator needs to tell a first sight (+I) from a continuation
+/// (-U/+U) - restored entries exist, and an entry removed earlier is created
+/// again on its next rows().
+template <typename K>
 class KeyIndex {
  public:
   virtual ~KeyIndex() = default;
 
-  /// Probes one batch of key columns (one VectorPtr per key column, all of
-  /// size 'numInput') through the table into the caller-owned lookup,
-  /// writing the stable-hash chain output of every row into 'stableHashes'.
-  /// Per-client scratch: one selector, one lookup; restore has its own
-  /// door below and never runs through a client's lookup. With an empty
-  /// key set (global state) the key columns are empty and every row is a
-  /// direct hit on the table's one key row.
+  /// Resolves one batch of key columns (one VectorPtr per key column, all
+  /// of size 'numInput') into 'out'. 'numInput' is explicit because an
+  /// empty key set (global state) has no key columns to take it from.
+  /// Per-client: one result object per client; the index keeps its scratch
+  /// in the result, so several clients can bind to one index without
+  /// disturbing each other. Restore constructs keys through
+  /// keySerializer() and never runs through a client's result.
   virtual void probe(
       vector_size_t numInput,
       std::vector<VectorPtr> keyColumns,
-      exec::HashLookup& lookup,
-      raw_vector<uint64_t>& stableHashes) = 0;
-
-  /// Single-key probe for restore: one-row key columns in, key view out,
-  /// never touching any client's per-probe scratch.
-  virtual RowContainerStateKey probeKey(std::vector<VectorPtr> keyColumns) = 0;
+      ProbeResult<K>& out) = 0;
 
   /// Copies one key column of the given keys into 'result', in the shape
   /// of RowContainer::extractColumn: for every i, result[i + resultOffset]
   /// receives key column 'keyColumn' of keys[rowNumbers[i]]. Positions
   /// index into 'keys': they may repeat or arrive out of order, a negative
   /// position writes null, and a position at or past keys.size() fails the
-  /// call. This is how operators read key values back - the key rows
-  /// themselves stay behind the index. An index with an empty key set has
-  /// nothing to read back and leaves 'result' alone.
+  /// call. Pure with respect to the key: the heap reads the row a key
+  /// points at, a byte-keyed index decodes the column from the key's bytes
+  /// or reads it through the batch's input columns. An index with an empty
+  /// key set has nothing to read back and leaves 'result' alone.
   virtual void extractKeyColumn(
-      folly::Range<const RowContainerStateKey*> keys,
+      folly::Range<const K*> keys,
       folly::Range<const vector_size_t*> rowNumbers,
       column_index_t keyColumn,
       vector_size_t resultOffset,
       const VectorPtr& result) = 0;
 
-  /// The key schema of the key rows, available from construction.
-  virtual const RowContainerKeySchema* keySchema() const = 0;
+  /// The key column types, available from construction. Empty for global
+  /// state.
+  virtual std::vector<TypePtr> keyTypes() const = 0;
 
   /// Defines the key-group space, hash % maxParallelism, and stays stable
-  /// across rescale. The table is its single source: every place that
+  /// across rescale. The index is its single source: every place that
   /// derives key groups reads it from here.
   virtual uint32_t maxParallelism() const = 0;
 
-  /// Serializer over this table; owned here, so its lifetime is the table
-  /// owner's (the state backend).
-  virtual std::shared_ptr<RowContainerStateKeySerializer> keySerializer() = 0;
-
-  /// A fresh lookup bound to the table's hashers, the scratch a bound
-  /// client (KeySelector) probes through.
-  virtual std::unique_ptr<exec::HashLookup> newLookup() = 0;
+  /// Serializer over this key space: serialize(key) encodes a key,
+  /// deserialize(bytes) constructs one (the heap's interns the restored key
+  /// through its table's probe door, so a restored key and a runtime-probed
+  /// key of the same value are the same key). Owned by the index, so its
+  /// lifetime is the index owner's (the state backend).
+  virtual std::shared_ptr<TypeSerializer<K>> keySerializer() = 0;
 };
 
 } // namespace facebook::velox::stateful

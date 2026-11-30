@@ -69,6 +69,10 @@ namespace facebook::velox::stateful {
 /// overridden as not-implemented until the stateful operators migrate.
 template <typename K>
 class HeapKeyedStateBackend : public TypedKeyedStateBackend<K> {
+  // The heap backend's key space is its key table's rows: K is that row
+  // view, which is also what its states and serializer are typed on.
+  static_assert(std::is_same_v<K, RowContainerStateKey>);
+
  public:
   /// 'keyTypes' are the key column types as declared by the plan; the key
   /// table (the key RowContainer, the hash table behind probe, the stable
@@ -104,7 +108,7 @@ class HeapKeyedStateBackend : public TypedKeyedStateBackend<K> {
 
   /// The backend-owned key table; KeySelectors bind to it and probe
   /// through their own scratch, restore goes through its private door.
-  KeyIndex& keyIndex() override {
+  KeyIndex<K>& keyIndex() override {
     return *keyTable_;
   }
 

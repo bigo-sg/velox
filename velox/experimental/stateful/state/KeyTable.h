@@ -19,6 +19,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include <folly/Range.h>
@@ -58,9 +59,12 @@ namespace facebook::velox::stateful {
 /// the row at the next one.
 ///
 /// Owned by the state backend for its lifetime. KeySelectors bind to it
-/// through KeyIndex and hold only per-client probe scratch; restore probes
-/// through probeKey() on the table's private lookup, so it never disturbs
-/// any client's results.
+/// through KeyIndex<RowContainerStateKey>; each client's probe scratch (the
+/// lookup, the stable hashes, the row-to-distinct map) lives in that
+/// client's ProbeResult, so several clients probe the same table without
+/// disturbing each other, and the table itself holds no per-client state.
+/// Restore probes through probeKey() on the table's private lookup, so it
+/// never disturbs any client's results either.
 ///
 /// An empty key type set declares global state, the way Flink keys windowAll
 /// and keyless aggregation to one constant key (NullByteKeySelector /
@@ -72,16 +76,7 @@ namespace facebook::velox::stateful {
 /// decided by the planner as in Flink; the creation entry
 /// (KeyedStateBackendFactory.h) rejects a global key set on a subtask that
 /// does not own key group 0.
-///
-/// The global key counts as new on a probe exactly while no entry refers
-/// to it (its refcount), as a hashed key is new while absent from the
-/// table: reported on the first row of the batch only, and again once its
-/// entries are gone. One difference remains: a hashed row that a probe
-/// alone created stays until the next boundary, so a second probe without
-/// one in between is not new again, while the global key with no entry is
-/// new on every probe. An operator probes once per batch and reclaims at
-/// the end of each, so the two agree in the batch cycle.
-class KeyTable : public KeyIndex,
+class KeyTable : public KeyIndex<RowContainerStateKey>,
                  public KeyRowLifecycleObserver<RowContainerStateKey> {
  public:
   /// 'keyTypes' are the key column types as declared by the plan, empty
@@ -115,6 +110,7 @@ class KeyTable : public KeyIndex,
       refcountOffset_ = rows->columnAt(0).offset();
       globalRow_ = rows->newRow();
       refCount(globalRow_) = 0;
+      numLiveKeyRows_ = 1;
     } else {
       // The probe hashers are handed to the table and follow its internal
       // hash mode evolution (kArray / kNormalizedKey / kHash). Both hasher
@@ -160,27 +156,23 @@ class KeyTable : public KeyIndex,
         hashTable_ ? hashTable_->hashers() : noHashers_, pool_);
   }
 
-  // KeyIndex:
+  // KeyIndex<RowContainerStateKey>:
   void probe(
       vector_size_t numInput,
       std::vector<VectorPtr> keyColumns,
-      exec::HashLookup& lookup,
-      raw_vector<uint64_t>& stableHashes) override {
+      ProbeResult<RowContainerStateKey>& out) override {
+    auto& scratch = scratchOf(out);
+    out.clear();
+    out.numInput = numInput;
     if (keyTypes_.empty()) {
       // Global state: every row is a direct hit on the one key row, with
-      // the constant hash and key group. The key is new exactly while no
-      // entry refers to it, as a hashed key is new while absent from the
-      // table (restore gives it entries, so continuing restored state is
-      // not new): reported on the first row only, the way the hashed mode
-      // reports first occurrences, and again once its entries are gone.
-      stableHashes.resize(numInput);
-      std::fill(stableHashes.begin(), stableHashes.end(), 0);
-      lookup.hits.resize(numInput);
-      std::fill(lookup.hits.begin(), lookup.hits.end(), globalRow_);
-      lookup.newGroups.clear();
-      if (numInput > 0 && refCount(globalRow_) == 0) {
-        lookup.newGroups.push_back(0);
+      // the constant hash and key group - one distinct key for the batch.
+      if (numInput > 0) {
+        out.distinctKeys.emplace_back(
+            schema_.get(), globalRow_, 0, maxParallelism_);
+        out.repRow.push_back(0);
       }
+      out.distinctOf.assign(numInput, 0);
       return;
     }
     const auto keyInput = std::make_shared<RowVector>(
@@ -190,21 +182,46 @@ class KeyTable : public KeyIndex,
         numInput,
         std::move(keyColumns));
     SelectivityVector activeRows(numInput);
-    runStableHashChain(*keyInput, activeRows, stableHashes);
+    runStableHashChain(*keyInput, activeRows, scratch.stableHashes);
     hashTable_->prepareForGroupProbe(
-        lookup,
+        *scratch.lookup,
         keyInput,
         activeRows,
         exec::BaseHashTable::kNoSpillInputStartPartitionBit);
     // Null keys probe like any other key and form their own group
-    // (HashTable<false>), so lookup.rows is never empty here for non-empty
-    // input.
+    // (HashTable<false>), so the lookup's hits are never empty here for
+    // non-empty input.
     hashTable_->groupProbe(
-        lookup, exec::BaseHashTable::kNoSpillInputStartPartitionBit);
-    registerNewRows(lookup);
+        *scratch.lookup, exec::BaseHashTable::kNoSpillInputStartPartitionBit);
+    registerNewRows(*scratch.lookup);
+    // The distinct mapping: rows with equal user keys share one key row
+    // (allowDuplicates is false and row pointers are stable), so the row
+    // pointer is a faithful identity for deduplication - a pointer-keyed
+    // map pass, no key content comparison.
+    scratch.rowToDistinct.clear();
+    out.distinctOf.resize(numInput);
+    for (vector_size_t row = 0; row < numInput; ++row) {
+      char* groupRow = scratch.lookup->hits[row];
+      auto [iter, inserted] = scratch.rowToDistinct.emplace(
+          groupRow, static_cast<vector_size_t>(out.distinctKeys.size()));
+      if (inserted) {
+        out.distinctKeys.emplace_back(
+            schema_.get(),
+            groupRow,
+            scratch.stableHashes[row],
+            maxParallelism_);
+        out.repRow.push_back(row);
+      }
+      out.distinctOf[row] = iter->second;
+    }
   }
 
-  RowContainerStateKey probeKey(std::vector<VectorPtr> keyColumns) override {
+  /// The restore door: one key row straight through the probe machinery on
+  /// this table's own lookup, without touching any client's scratch. Used
+  /// by the key serializer, so a restored key lands in the same row and
+  /// bucket entry as a runtime-probed key of the same value. Not part of
+  /// KeyIndex: restore constructs keys through keySerializer().
+  RowContainerStateKey probeKey(std::vector<VectorPtr> keyColumns) {
     if (keyTypes_.empty()) {
       // The restore door in the global mode: the empty key lands on the one
       // row, with the same constant hash as at probe time.
@@ -214,8 +231,6 @@ class KeyTable : public KeyIndex,
     for (const auto& column : keyColumns) {
       VELOX_CHECK_EQ(1, column->size(), "probeKey probes exactly one key row");
     }
-    // The restore door: one key row straight through the probe machinery
-    // on this table's own lookup, without touching any client's scratch.
     const auto keyInput = std::make_shared<RowVector>(
         pool_, keyRowType_, BufferPtr(nullptr), 1, std::move(keyColumns));
     SelectivityVector rows(1);
@@ -278,21 +293,42 @@ class KeyTable : public KeyIndex,
     return hashTable_ ? hashTable_->rows() : globalRows_.get();
   }
 
-  const RowContainerKeySchema* keySchema() const override {
+  /// The number of key rows currently in the table: grows as probes and
+  /// restore create rows, shrinks as advance() retires rows whose entries
+  /// are all gone. RowContainer::numRows() counts allocations and never
+  /// shrinks, so this is the observable for reclamation. Not part of
+  /// KeyIndex: the index reports the keys of a batch, not the size of the
+  /// key space.
+  int64_t numLiveKeyRows() const {
+    return numLiveKeyRows_;
+  }
+
+  /// The key schema of the key rows: the heap's key representation, for
+  /// the serializer and the tests. Not part of KeyIndex - operators read
+  /// the key column types through keyTypes().
+  const RowContainerKeySchema* keySchema() const {
     return schema_.get();
+  }
+
+  std::vector<TypePtr> keyTypes() const override {
+    return keyTypes_;
   }
 
   uint32_t maxParallelism() const override {
     return maxParallelism_;
   }
 
-  std::shared_ptr<RowContainerStateKeySerializer> keySerializer() override {
+  std::shared_ptr<TypeSerializer<RowContainerStateKey>> keySerializer()
+      override {
     return keySerializer_;
   }
 
-  std::unique_ptr<exec::HashLookup> newLookup() override {
-    return std::make_unique<exec::HashLookup>(
-        hashTable_ ? hashTable_->hashers() : noHashers_, pool_);
+  /// The key serializer over the key rows in its concrete type, for the
+  /// heap storage's checkpoint plane (it reads a key's columns from the row
+  /// the key points at). The same object as keySerializer().
+  const std::shared_ptr<RowContainerStateKeySerializer>& rowKeySerializer()
+      const {
+    return keySerializer_;
   }
 
   /// The lifecycle surface the backend's state tables report entry
@@ -348,6 +384,7 @@ class KeyTable : public KeyIndex,
   // on the dirty list as a dangling pointer.
   void eraseKey(char* row) {
     hashTable_->erase(folly::Range<char**>(&row, 1));
+    --numLiveKeyRows_;
   }
 
   // A freshly inserted key row starts with a zero entry refcount and goes
@@ -361,6 +398,7 @@ class KeyTable : public KeyIndex,
       refCount(row) = 0;
       dirtyRows_.push_back(row);
     }
+    numLiveKeyRows_ += lookup.newGroups.size();
   }
 
   // Direct access to the trailing refcount column of a key row; the column
@@ -417,9 +455,30 @@ class KeyTable : public KeyIndex,
   std::vector<std::unique_ptr<exec::VectorHasher>> noHashers_;
   std::unique_ptr<exec::RowContainer> globalRows_;
   char* globalRow_{nullptr};
+  int64_t numLiveKeyRows_{0};
   std::unique_ptr<RowContainerKeySchema> schema_;
   std::shared_ptr<RowContainerStateKeySerializer> keySerializer_;
   std::unique_ptr<exec::HashLookup> probeKeyLookup_;
+
+  // The heap's per-client probe scratch (see ProbeScratch): the lookup the
+  // hash table fills, the stable hashes and the pointer-keyed distinct map.
+  struct HeapProbeScratch : public ProbeScratch {
+    explicit HeapProbeScratch(const KeyTable& table) {
+      const auto& hashers =
+          table.hashTable_ ? table.hashTable_->hashers() : table.noHashers_;
+      lookup = std::make_unique<exec::HashLookup>(hashers, table.pool_);
+    }
+    std::unique_ptr<exec::HashLookup> lookup;
+    raw_vector<uint64_t> stableHashes;
+    std::unordered_map<const char*, vector_size_t> rowToDistinct;
+  };
+
+  HeapProbeScratch& scratchOf(ProbeResult<RowContainerStateKey>& out) {
+    if (!out.scratch) {
+      out.scratch = std::make_shared<HeapProbeScratch>(*this);
+    }
+    return *static_cast<HeapProbeScratch*>(out.scratch.get());
+  }
 
   // Scratch for extractKeyColumn: the row pointer of every key, in key
   // order, rebuilt per call. A raw_vector so the per-batch call does not
