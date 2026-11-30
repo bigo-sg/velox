@@ -374,14 +374,26 @@ const std::vector<core::PlanNodePtr>& GroupWindowAggsHandlerNode::sources()
   return kEmptySources;
 }
 
+// [group-window-agg 代码标注] 两个窗口计划节点的 serde——Java 侧的
+// GroupWindowAggsHandlerNode.java 和 GroupWindowAggregationNode.java 逐字段
+// 镜像（velox4j #83 PR）。GroupWindowAggsHandlerNode 新增 aggregates 数组
+// （每个聚合的调用序列化）和 countStarIndex；GroupWindowAggregationNode 的
+// 字段面替换见 StatefulPlanNode.h 上的标注。这些是计划层扩展，不算改框架。
 folly::dynamic GroupWindowAggsHandlerNode::serialize() const {
   auto obj = core::PlanNode::serialize();
   obj["outputType"] = outputType_->serialize();
+  obj["aggregates"] = folly::dynamic::array;
+  for (const auto& aggregate : aggregates_) {
+    obj["aggregates"].push_back(aggregate.serialize());
+  }
+  obj["countStarIndex"] = countStarIndex_;
   return obj;
 }
 
 void GroupWindowAggsHandlerNode::addDetails(std::stringstream& stream) const {
   stream << "output: " << outputType_->toString();
+  stream << ", countStarIndex: " << countStarIndex_;
+  stream << ", aggregates: " << aggregates_.size();
 }
 
 // static
@@ -390,8 +402,16 @@ core::PlanNodePtr GroupWindowAggsHandlerNode::create(
     void* context) {
   auto planNodeId = obj["id"].asString();
   auto outputType = ISerializable::deserialize<RowType>(obj["outputType"]);
+  std::vector<core::AggregationNode::Aggregate> aggregates;
+  for (const auto& aggregate : obj["aggregates"]) {
+    aggregates.push_back(
+        core::AggregationNode::Aggregate::deserialize(aggregate, context));
+  }
   return std::make_shared<const GroupWindowAggsHandlerNode>(
-      planNodeId, outputType);
+      planNodeId,
+      outputType,
+      std::move(aggregates),
+      static_cast<int32_t>(obj["countStarIndex"].asInt()));
 }
 
 const std::vector<core::PlanNodePtr>& GroupWindowAggregationNode::sources()
@@ -399,52 +419,68 @@ const std::vector<core::PlanNodePtr>& GroupWindowAggregationNode::sources()
   return kEmptySources;
 }
 
+// [group-window-agg 代码标注] 计划节点序列化——create 的逆操作，
+// 把窗口类型/gap/size/slide/起止下标/嵌套 KeyedStateSpec 写成 JSON。
+// KeyedStateSpec 的 serialize 不写名称键（pristine 设计），所以这里手动
+// 盖上 "KeyedStateSpec" 名字让 Java 侧的多态 serde 能分发。
 folly::dynamic GroupWindowAggregationNode::serialize() const {
   auto obj = core::PlanNode::serialize();
   obj["aggregation"] = aggregation_->serialize();
-  obj["keySelectorSpec"] = keySelectorSpec_->serialize();
-  obj["sliceAssignerSpec"] = sliceAssignerSpec_->serialize();
+  // KeyedStateSpec::serialize() writes no name field; the deserializer
+  // dispatches on obj["name"], so stamp the registry name here.
+  auto specObj = keyedStateSpec_->serialize();
+  specObj["name"] = "KeyedStateSpec";
+  obj["keyedStateSpec"] = std::move(specObj);
+  obj["inputType"] = inputType_->serialize();
   obj["allowedLateness"] = allowedLateness_;
   obj["produceUpdates"] = produceUpdates_;
   obj["rowtimeIndex"] = rowtimeIndex_;
   obj["isEventTime"] = isEventTime_;
   obj["windowType"] = windowType_;
+  obj["gap"] = gap_;
+  obj["windowStartIndex"] = windowStartIndex_;
+  obj["windowEndIndex"] = windowEndIndex_;
   obj["outputType"] = outputType_->serialize();
   return obj;
 }
 
 void GroupWindowAggregationNode::addDetails(std::stringstream& stream) const {
   stream << "aggregation: " << aggregation_->toString();
-  stream << ", keySelector: " << keySelectorSpec_->toString();
-  stream << ", sliceAssigner: " << sliceAssignerSpec_->toString();
+  stream << ", keyChannels: " << keyedStateSpec_->keyChannels().size();
   stream << ", windowType: " << windowType_;
+  stream << ", gap: " << gap_;
   stream << ", output: " << outputType_->toString();
 }
 
 // static
+// [group-window-agg 代码标注] 计划节点的反序列化入口——Java 侧
+// GroupWindowAggregationNode.java 经 JNI 传 JSON 过来，这里按字段名
+// 逐项还原（aggregation 子对象、嵌套 KeyedStateSpec、窗口类型/参数、
+// 起止下标）。serde 两端字段名逐一对齐（velox4j #83 的 @JsonProperty
+// 名与这里的 obj["xxx"] 键一致）。
 core::PlanNodePtr GroupWindowAggregationNode::create(
     const folly::dynamic& obj,
     void* context) {
   auto planNodeId = obj["id"].asString();
   auto aggregation = ISerializable::deserialize<GroupWindowAggsHandlerNode>(
       obj["aggregation"], context);
-  auto keySelectorSpec =
-      ISerializable::deserialize<core::PartitionFunctionSpec>(
-          obj["keySelectorSpec"], context);
-  auto sliceAssignerSpec =
-      ISerializable::deserialize<core::PartitionFunctionSpec>(
-          obj["sliceAssignerSpec"], context);
+  auto keyedStateSpec =
+      ISerializable::deserialize<KeyedStateSpec>(obj["keyedStateSpec"]);
+  auto inputType = ISerializable::deserialize<RowType>(obj["inputType"]);
   auto outputType = ISerializable::deserialize<RowType>(obj["outputType"]);
   return std::make_shared<const GroupWindowAggregationNode>(
       planNodeId,
       aggregation,
-      keySelectorSpec,
-      sliceAssignerSpec,
+      keyedStateSpec,
+      std::move(inputType),
       obj["allowedLateness"].asInt(),
       obj["produceUpdates"].asBool(),
       obj["rowtimeIndex"].asInt(),
       obj["isEventTime"].asBool(),
       obj["windowType"].asInt(),
+      obj["gap"].asInt(),
+      obj["windowStartIndex"].asInt(),
+      obj["windowEndIndex"].asInt(),
       outputType);
 }
 

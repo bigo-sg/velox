@@ -372,43 +372,34 @@ StatefulOperatorPtr StatefulPlanner::transformStreamWindowAggregationOperator(
   }
 }
 
+// [group-window-agg 代码标注] 计划分派入口：把 GroupWindowAggregationNode
+// （分组窗口聚合计划节点）翻译成 GroupWindowAggregator 算子。上游原本这里
+// 是一个自声明的"尚未实现"占位（流经这条分支直接报错），窗口查询从来
+// 走不通。分派本身在 transformStatefulOperators 的类型判断链里加一条
+// 分支（按节点类型 dynamic_pointer_cast 判断），属于计划翻译层的正常
+// 扩展，不算改框架——#86 分组聚合 PR 也在同一条链上加了自己的分支。
 StatefulOperatorPtr StatefulPlanner::transformGroupWindowAggregationOperator(
     const StatefulPlanNode& planNode) {
   std::vector<StatefulOperatorPtr> targets =
       transformStatefulOperators(planNode.targets());
+  VELOX_CHECK(
+      targets.empty(), "GroupWindowAggregationNode should have no targets");
 
   auto windowAggNode =
       std::dynamic_pointer_cast<const GroupWindowAggregationNode>(
           planNode.node());
   VELOX_CHECK(windowAggNode, "Failed to cast to GroupWindowAggregationNode");
 
+  // The window facilities (session assigner, merging process function,
+  // typed keyed state) are built by the operator from the node's window
+  // parameters; no assigner is hardcoded here anymore.
   auto op = transformOperator(windowAggNode->aggregation());
-
-  std::unique_ptr<KeySelector> keySelector = std::make_unique<KeySelector>(
-      windowAggNode->keySelectorSpec()->create(INT_MAX, true), op->pool());
-  std::unique_ptr<KeySelector> sliceAssigner = std::make_unique<KeySelector>(
-      windowAggNode->sliceAssignerSpec()->create(INT_MAX, true), op->pool());
-  std::unique_ptr<SliceAssigner> windowAssigner =
-      std::make_unique<SliceAssigner>(
-          std::move(sliceAssigner),
-          0,
-          0,
-          0,
-          Window::getType(windowAggNode->windowType()),
-          windowAggNode->rowtimeIndex());
 
   return std::make_unique<GroupWindowAggregator>(
       std::unique_ptr<GroupWindowAggsHandler>(
           dynamic_cast<GroupWindowAggsHandler*>(op.release())),
-      // TODO: support window parameters
-      std::make_unique<SessionWindowAssigner>(10, windowAggNode->isEventTime()),
       std::move(targets),
-      std::move(keySelector),
-      std::move(windowAssigner),
-      windowAggNode->allowedLateness(),
-      windowAggNode->produceUpdates(),
-      windowAggNode->rowtimeIndex(),
-      windowAggNode->isEventTime());
+      windowAggNode);
 }
 
 StatefulOperatorPtr StatefulPlanner::transformStreamRankOperator(
@@ -655,7 +646,10 @@ std::unique_ptr<exec::Operator> StatefulPlanner::transformOperator(
       auto aggsHandlerNode =
           std::dynamic_pointer_cast<const GroupWindowAggsHandlerNode>(
               planNode)) {
-    return std::make_unique<GroupWindowAggsHandler>(
+    return std::// [group-window-agg 标注] 聚合处理器构造：从计划节点的聚合调用列表
+// 解析出具体的聚合函数（flinksql COUNT/SUM 注册表），Build 出 velox 的
+// 聚合函数实例传给算子。上游原来是空壳（没有聚合函数可解析）。
+make_unique<GroupWindowAggsHandler>(
         nextOperatorId(), ctx_, aggsHandlerNode);
   } else if (
       auto aggsHandlerNode =

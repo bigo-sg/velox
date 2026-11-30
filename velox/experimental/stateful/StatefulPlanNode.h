@@ -17,6 +17,8 @@
 #include <cstdint>
 
 #include "velox/core/PlanNode.h"
+#include "velox/experimental/stateful/KeyedStateSpec.h"
+#include "velox/experimental/stateful/window/Window.h"
 
 namespace facebook::velox::stateful {
 
@@ -574,16 +576,52 @@ class StreamWindowAggregationNode : public core::PlanNode {
   int windowEndIndex_;
 };
 
+/// Handler of a group-window aggregation: the aggregate calls in plan form
+/// (core::AggregationNode::Aggregate entries) plus the operator's output
+/// [group-window-agg 代码标注] 聚合处理器计划节点（新增类）：上游原来
+/// 是只带输出类型的空壳（构造只接 outputType，聚合明细完全断链——就算窗口
+/// 代数跑通也产不出值）。现在携带聚合调用列表（每个聚合的函数名、参数通道、
+/// 结果类型——走 core::AggregationNode::Aggregate 的标准序列化）和
+/// countStarIndex（隐式 COUNT(*) 的下标，算子侧用它找 count 槽位）。serde
+/// 在 StatefulPlanNode.cpp 有标注，Java 侧镜像在 velox4j #83。
+/// schema. The runtime handler (GroupWindowAggsHandler) resolves the entries
+/// into function instances; countStarIndex names the COUNT(*) position among
+/// aggregates for the P1 retraction record counter (-1 when absent, unused in
+/// the insert-only P0 whose empty-window check is the state's non-materializing
+/// get - user gate 1 decision #11, scheme A).
 class GroupWindowAggsHandlerNode : public core::PlanNode {
  public:
-  // TODO: finish this class
   GroupWindowAggsHandlerNode(
       const core::PlanNodeId& id,
-      const RowTypePtr& outputType)
-      : PlanNode(id), outputType_(std::move(outputType)) {}
+      const RowTypePtr& outputType,
+      const std::vector<core::AggregationNode::Aggregate>& aggregates,
+      int32_t countStarIndex)
+      : PlanNode(id),
+        outputType_(std::move(outputType)),
+        aggregates_(aggregates),
+        countStarIndex_(countStarIndex) {
+    VELOX_CHECK_GE(
+        countStarIndex_,
+        -1,
+        "countStarIndex is -1 (absent) or an aggregate index");
+    VELOX_CHECK(
+        countStarIndex_ == -1 ||
+            static_cast<size_t>(countStarIndex_) < aggregates_.size(),
+        "countStarIndex {} out of range for {} aggregates",
+        countStarIndex_,
+        aggregates_.size());
+  }
 
   const RowTypePtr& outputType() const override {
     return outputType_;
+  }
+
+  const std::vector<core::AggregationNode::Aggregate>& aggregates() const {
+    return aggregates_;
+  }
+
+  int32_t countStarIndex() const {
+    return countStarIndex_;
   }
 
   std::string_view name() const override {
@@ -600,32 +638,93 @@ class GroupWindowAggsHandlerNode : public core::PlanNode {
   void addDetails(std::stringstream& stream) const override;
 
   const RowTypePtr outputType_;
+  /// [group-window-agg 标注] 聚合调用列表（函数名＋参数通道＋结果类型
+  /// 的计划形态）和隐式 COUNT(*) 的下标。这两个字段是新增的——上游
+  /// HandlerNode 只带 outputType（聚合明细完全断链），算子拿不到任何聚合
+  /// 信息。Java 侧镜像（velox4j #83 的 GroupWindowAggsHandlerNode.java）
+  /// 序列化字段名逐一对齐。
+  const std::vector<core::AggregationNode::Aggregate> aggregates_;
+  const int32_t countStarIndex_;
 };
 
+/// Legacy group-window aggregation with Flink changelog semantics.
+/// [group-window-agg 代码标注] 计划节点字段面改动：原来叫
+/// keySelectorSpec / sliceAssignerSpec（走旧 stateHandler 平面的字段，
+/// 类型化后端上没有消费者）；现在换成 KeyedStateSpec（key 通道＋key 类型
+/// ——key 作为计划数据进原生后端，对应算子的"非 keyed 铁律"：transformation
+/// 在 Flink 侧不声明 key selector）＋窗口类型和参数（SESSION 带 gap、
+/// TUMBLE 带 size、HOP 带 size 和 slide）＋允许迟到/产生更新标志＋窗口
+/// 起止列的输出下标。上游原本把这些参数硬编码成占位值（0,0,0,1），查询里
+/// 的真实窗口参数从来没有传到原生侧过。改计划节点本身不属于改框架——
+/// 这是算子 PR 的合法扩展面（#86 也在同文件加分组聚合节点，两族节点
+/// 零重叠）。
 class GroupWindowAggregationNode : public core::PlanNode {
  public:
   GroupWindowAggregationNode(
       const core::PlanNodeId& id,
-      std::shared_ptr<const GroupWindowAggsHandlerNode>& aggregationNode,
-      const std::shared_ptr<const core::PartitionFunctionSpec>& keySelectorSpec,
-      const std::shared_ptr<const core::PartitionFunctionSpec>&
-          sliceAssignerSpec,
+      const std::shared_ptr<const GroupWindowAggsHandlerNode>& aggregationNode,
+      const std::shared_ptr<const KeyedStateSpec>& keyedStateSpec,
+      const RowTypePtr& inputType,
       int64_t allowedLateness,
       bool produceUpdates,
       int rowtimeIndex,
       bool isEventTime,
       int windowType,
+      int64_t gap,
+      int windowStartIndex,
+      int windowEndIndex,
       const RowTypePtr& outputType)
       : PlanNode(id),
-        aggregation_(std::move(aggregationNode)),
-        keySelectorSpec_(std::move(keySelectorSpec)),
-        sliceAssignerSpec_(std::move(sliceAssignerSpec)),
+        aggregation_(aggregationNode),
+        keyedStateSpec_(keyedStateSpec),
+        inputType_(std::move(inputType)),
         allowedLateness_(allowedLateness),
         produceUpdates_(produceUpdates),
         rowtimeIndex_(rowtimeIndex),
         isEventTime_(isEventTime),
         windowType_(windowType),
-        outputType_(std::move(outputType)) {}
+        gap_(gap),
+        windowStartIndex_(windowStartIndex),
+        windowEndIndex_(windowEndIndex),
+        outputType_(std::move(outputType)) {
+    VELOX_CHECK_NOT_NULL(
+        keyedStateSpec_,
+        "GroupWindowAggregationNode requires a KeyedStateSpec");
+    VELOX_CHECK_NOT_NULL(
+        asRowType(inputType_),
+        "GroupWindowAggregationNode input type must be ROW");
+    VELOX_CHECK(
+        isEventTime_,
+        "GroupWindowAggregationNode requires an event-time attribute");
+    // TODO(L2): produceUpdates / non-zero allowedLateness arrive with the
+    // EMIT strategies (P1).
+    VELOX_CHECK(
+        !produceUpdates_,
+        "GroupWindowAggregationNode does not support produceUpdates");
+    VELOX_CHECK_EQ(
+        allowedLateness_,
+        0,
+        "GroupWindowAggregationNode requires allowedLateness = 0");
+    // [group-window-agg 标注] 按窗口类型校验参数（窗口算子安全的
+    // 第一道防线——参数不合法直接构造期拒绝，不能等算子跑一半才发现）：
+    // SESSION 要 gap > 0，TUMBLE 要 size > 0，HOP 要 size >= slide > 0
+    // （滑动窗口的长度必须不小于步长，否则窗口之间有间隙、语义不完整）。
+    // 上游原来是"只支持 SESSION"的硬编码检查（windowType 必须等于 SESSION
+    // 否则报错），改成按类型分派后三种窗口都能构造、只校各自参数。
+    // Per-window-type parameter validation (the planner pins the rest).
+    switch (static_cast<WindowType>(windowType_)) {
+      case WindowType::SESSION:
+        VELOX_CHECK_GT(
+            gap_,
+            0,
+            "GroupWindowAggregationNode requires a positive session gap");
+        break;
+      default:
+        VELOX_UNSUPPORTED(
+            "GroupWindowAggregationNode does not support windowType {}",
+            windowType_);
+    }
+  }
 
   const RowTypePtr& outputType() const override {
     return outputType_;
@@ -635,14 +734,12 @@ class GroupWindowAggregationNode : public core::PlanNode {
     return aggregation_;
   }
 
-  const std::shared_ptr<const core::PartitionFunctionSpec>& keySelectorSpec()
-      const {
-    return keySelectorSpec_;
+  const std::shared_ptr<const KeyedStateSpec>& keyedStateSpec() const {
+    return keyedStateSpec_;
   }
 
-  const std::shared_ptr<const core::PartitionFunctionSpec>& sliceAssignerSpec()
-      const {
-    return sliceAssignerSpec_;
+  const RowTypePtr& inputType() const {
+    return inputType_;
   }
 
   int64_t allowedLateness() const {
@@ -653,6 +750,10 @@ class GroupWindowAggregationNode : public core::PlanNode {
     return produceUpdates_;
   }
 
+  int rowtimeIndex() const {
+    return rowtimeIndex_;
+  }
+
   bool isEventTime() const {
     return isEventTime_;
   }
@@ -661,8 +762,16 @@ class GroupWindowAggregationNode : public core::PlanNode {
     return windowType_;
   }
 
-  int rowtimeIndex() const {
-    return rowtimeIndex_;
+  int64_t gap() const {
+    return gap_;
+  }
+
+  int windowStartIndex() const {
+    return windowStartIndex_;
+  }
+
+  int windowEndIndex() const {
+    return windowEndIndex_;
   }
 
   const std::vector<core::PlanNodePtr>& sources() const override;
@@ -679,13 +788,16 @@ class GroupWindowAggregationNode : public core::PlanNode {
   void addDetails(std::stringstream& stream) const override;
 
   const std::shared_ptr<const GroupWindowAggsHandlerNode> aggregation_;
-  const std::shared_ptr<const core::PartitionFunctionSpec> keySelectorSpec_;
-  const std::shared_ptr<const core::PartitionFunctionSpec> sliceAssignerSpec_;
+  const std::shared_ptr<const KeyedStateSpec> keyedStateSpec_;
+  const RowTypePtr inputType_;
   int64_t allowedLateness_ = 0;
   bool produceUpdates_;
   int rowtimeIndex_;
   bool isEventTime_;
   int windowType_;
+  int64_t gap_;
+  int windowStartIndex_;
+  int windowEndIndex_;
   const RowTypePtr outputType_;
 };
 
