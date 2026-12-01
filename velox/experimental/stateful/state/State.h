@@ -20,7 +20,10 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <utility>
+#include <vector>
 #include "velox/common/base/Exceptions.h"
+#include "velox/experimental/stateful/TypeSerializer.h"
 #include "velox/experimental/stateful/state/CheckpointStream.h"
 #include "velox/experimental/stateful/state/Namespace.h"
 #include "velox/vector/ComplexVector.h"
@@ -190,6 +193,85 @@ class ValueState : public State {
   virtual void update(const K& key, const N& ns, const V& value) = 0;
 
   virtual void remove(const K& key, const N& ns) = 0;
+};
+
+// The engine-facing half of the value / list / map families, the
+// counterpart of the typed interfaces above: the namespace rides the
+// runtime Namespace contract (as AggregatingState's does) and the user
+// values ride type erasure - shared_ptr<void> handles produced and consumed
+// through the descriptor's serializer (TypeSerializer<D>, see
+// serializeTypeErased in TypeSerializer.h) - so a backend creates and
+// serves the storage without knowing the user types at compile time. The
+// typed face hands operators the TypedValueState / TypedListState /
+// TypedMapState adapters over it (TypedState.h). Relevant to Flink's
+// StateTable<K, N, S>, whose S is described at runtime by a serializer.
+// Every storage names the serializer it was created under: an adapter
+// checks it once against its own value type before casting handles.
+template <typename K>
+class ValueStateStorage : public State {
+ public:
+  virtual const TypeSerializerPtr& serializer() const = 0;
+
+  /// The value under (key, ns) as an erased handle, nullptr on a miss.
+  virtual std::shared_ptr<const void> value(
+      const K& key,
+      const Namespace& ns) = 0;
+
+  virtual void update(
+      const K& key,
+      const Namespace& ns,
+      std::shared_ptr<const void> value) = 0;
+
+  virtual void remove(const K& key, const Namespace& ns) = 0;
+};
+
+template <typename K>
+class ListStateStorage : public State {
+ public:
+  virtual const TypeSerializerPtr& serializer() const = 0;
+
+  virtual std::vector<std::shared_ptr<const void>> get(
+      const K& key,
+      const Namespace& ns) = 0;
+
+  virtual void
+  add(const K& key, const Namespace& ns, std::shared_ptr<const void> value) = 0;
+
+  virtual void remove(const K& key, const Namespace& ns) = 0;
+};
+
+template <typename K>
+class MapStateStorage : public State {
+ public:
+  virtual const TypeSerializerPtr& userKeySerializer() const = 0;
+
+  virtual const TypeSerializerPtr& userValueSerializer() const = 0;
+
+  /// nullptr when no map is stored under (key, ns) or the user key is
+  /// absent. 'userKey' here and in remove() is a lookup handle - the caller
+  /// may pass a view (viewType) that it keeps alive for the call, so the
+  /// storage compares it and never keeps it; put() stores its handle.
+  virtual std::shared_ptr<const void> get(
+      const K& key,
+      const Namespace& ns,
+      const std::shared_ptr<const void>& userKey) = 0;
+
+  virtual void put(
+      const K& key,
+      const Namespace& ns,
+      std::shared_ptr<const void> userKey,
+      std::shared_ptr<const void> value) = 0;
+
+  /// The user entries in the storage's user-key order, the order the user
+  /// key serializer's lessTypeErased defines.
+  virtual std::vector<
+      std::pair<std::shared_ptr<const void>, std::shared_ptr<const void>>>
+  entries(const K& key, const Namespace& ns) = 0;
+
+  virtual void remove(
+      const K& key,
+      const Namespace& ns,
+      const std::shared_ptr<const void>& userKey) = 0;
 };
 
 } // namespace facebook::velox::stateful

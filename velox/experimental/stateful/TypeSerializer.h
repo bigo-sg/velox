@@ -32,6 +32,80 @@
 
 namespace facebook::velox::stateful {
 
+template <typename T>
+struct is_shared_ptr : std::false_type {};
+template <typename T>
+struct is_shared_ptr<std::shared_ptr<T>> : std::true_type {};
+template <typename T>
+inline constexpr bool is_shared_ptr_v = is_shared_ptr<T>::value;
+
+template <typename T, typename = void>
+struct is_less_comparable : std::false_type {};
+template <typename T>
+struct is_less_comparable<
+    T,
+    std::void_t<decltype(std::declval<const T&>() < std::declval<const T&>())>>
+    : std::true_type {};
+
+/// Type erasure over the serializer's value type, the way velox's OpaqueType
+/// serialization registry does it (type/Type.h): a value travels as a
+/// shared_ptr<const void> handle and the typed layer restores the type
+/// with a static_pointer_cast, which is exact because the serializer's D is
+/// the only type that ever produced the handle. Two producers, two readers:
+///
+/// - eraseType: the owning form, for a value a storage keeps. A shared_ptr
+///   value aliases its pointee (no copy); any other value is boxed into a
+///   make_shared<const D> (one copy, one allocation).
+/// - viewType: the non-owning form, for a value a storage only compares -
+///   a map state's user key in get / remove. No box, no copy: the handle
+///   points at the caller's object, which the caller keeps alive for the
+///   call. A storage must not keep a view handle past the call.
+/// - restoreType: the typed value, for a value the caller takes away. A
+///   shared_ptr D is materialized (one refcount bump); any other D is
+///   copied.
+/// - restoreTypeRef: the read form, for the typed methods' const D& - a
+///   shared_ptr D is materialized as above, any other D is referenced in
+///   place. No copy in either case.
+template <typename D>
+std::shared_ptr<const void> eraseType(const D& value) {
+  if constexpr (is_shared_ptr_v<D>) {
+    return std::static_pointer_cast<const void>(value);
+  } else {
+    return std::make_shared<const D>(value);
+  }
+}
+
+template <typename D>
+std::shared_ptr<const void> viewType(const D& value) {
+  if constexpr (is_shared_ptr_v<D>) {
+    return std::static_pointer_cast<const void>(value);
+  } else {
+    return std::shared_ptr<const void>(&value, [](const void*) {});
+  }
+}
+
+template <typename D>
+D restoreType(const std::shared_ptr<const void>& handle) {
+  if constexpr (is_shared_ptr_v<D>) {
+    // The const is the handle's, not the pointee's: eraseType aliased a
+    // non-const shared_ptr<D::element_type>, so handing the value back to
+    // its owner drops the nominal const.
+    return std::const_pointer_cast<typename D::element_type>(
+        std::static_pointer_cast<const typename D::element_type>(handle));
+  } else {
+    return *std::static_pointer_cast<const D>(handle);
+  }
+}
+
+template <typename D>
+decltype(auto) restoreTypeRef(const std::shared_ptr<const void>& handle) {
+  if constexpr (is_shared_ptr_v<D>) {
+    return restoreType<D>(handle);
+  } else {
+    return *std::static_pointer_cast<const D>(handle);
+  }
+}
+
 class TypeBaseSerializer {
  public:
   TypeBaseSerializer() {}
@@ -45,6 +119,28 @@ class TypeBaseSerializer {
   /// matching every other undeclared serializer.
   virtual std::string schemaId() const {
     VELOX_NYI("This serializer does not declare a schema id");
+  }
+
+  /// The type-erased form of the typed methods TypeSerializer<D> declares
+  /// (it implements these through its D): a holder of values as
+  /// shared_ptr<void> handles - a storage that does not know D -
+  /// serializes, deserializes and orders them through the serializer
+  /// object, whose type carries D. lessTypeErased orders two handles as
+  /// D's operator< does; it is the map state's user-key order.
+  virtual std::string serializeTypeErased(
+      const std::shared_ptr<const void>& value) {
+    VELOX_NYI("This serializer does not support type-erased serialization");
+  }
+
+  virtual std::shared_ptr<const void> deserializeTypeErased(
+      std::string_view bytes) {
+    VELOX_NYI("This serializer does not support type-erased deserialization");
+  }
+
+  virtual bool lessTypeErased(
+      const std::shared_ptr<const void>& a,
+      const std::shared_ptr<const void>& b) {
+    VELOX_NYI("This serializer does not order its values");
   }
 };
 
@@ -62,6 +158,28 @@ class TypeSerializer : public TypeBaseSerializer {
   /// the checkpoint buffer; implementations must not keep the view (or
   /// pointers into it) beyond the returned value's own construction.
   virtual D deserialize(std::string_view str) = 0;
+
+  /// Type-erased serialization over the two methods above; see
+  /// TypeBaseSerializer.
+  std::string serializeTypeErased(
+      const std::shared_ptr<const void>& value) override {
+    return serialize(restoreType<D>(value));
+  }
+
+  std::shared_ptr<const void> deserializeTypeErased(
+      std::string_view bytes) override {
+    return eraseType<D>(deserialize(bytes));
+  }
+
+  bool lessTypeErased(
+      const std::shared_ptr<const void>& a,
+      const std::shared_ptr<const void>& b) override {
+    if constexpr (is_less_comparable<D>::value) {
+      return restoreTypeRef<D>(a) < restoreTypeRef<D>(b);
+    } else {
+      VELOX_NYI("Values of this type are not ordered");
+    }
+  }
 
  protected:
   std::unique_ptr<ByteInputStream> toByteStream(

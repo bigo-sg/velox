@@ -27,9 +27,7 @@
 #include "velox/experimental/stateful/TypeSerializer.h"
 #include "velox/experimental/stateful/state/CheckpointStream.h"
 #include "velox/experimental/stateful/state/HeapAggregatingState.h"
-#include "velox/experimental/stateful/state/HeapListState.h"
-#include "velox/experimental/stateful/state/HeapMapState.h"
-#include "velox/experimental/stateful/state/HeapValueState.h"
+#include "velox/experimental/stateful/state/HeapStateStorage.h"
 #include "velox/experimental/stateful/state/KeyIndex.h"
 #include "velox/experimental/stateful/state/KeyTable.h"
 #include "velox/experimental/stateful/state/KeyedStateBackend.h"
@@ -193,6 +191,13 @@ class HeapKeyedStateBackend : public TypedKeyedStateBackend<K> {
 
   void notifyCheckpointAborted(int64_t /*checkpointId*/) override {}
 
+  // The typed-face templates (getOrCreateValueState<N, V> and siblings)
+  // over the storages below; brought into scope because the pre-generic
+  // virtuals of the same names above would otherwise hide them.
+  using TypedKeyedStateBackend<K>::getOrCreateValueState;
+  using TypedKeyedStateBackend<K>::getOrCreateListState;
+  using TypedKeyedStateBackend<K>::getOrCreateMapState;
+
   // --- Typed state API ---
 
   /// Returns the aggregating state of 'descriptor' under the namespace
@@ -221,50 +226,71 @@ class HeapKeyedStateBackend : public TypedKeyedStateBackend<K> {
     return state;
   }
 
-  template <typename N, typename V>
-  std::shared_ptr<ValueState<K, N, V>> getOrCreateValueState(
-      const ValueStateDescriptor<V>& descriptor) {
-    if (auto state = findState<ValueState<K, N, V>>(descriptor.name())) {
+  // The value / list / map families, engine half (the typed templates on
+  // the typed face wrap these): one erased storage per name, its StateTable
+  // reporting entry existence to the key table's lifecycle like the
+  // aggregating state's. A second call with the same name returns the
+  // storage, under the same namespace-type check; the value serializers
+  // are checked against it by the typed adapter.
+  std::shared_ptr<ValueStateStorage<K>> getOrCreateValueStateStorage(
+      const StateDescriptor& descriptor,
+      TypeSerializerPtr valueSerializer,
+      std::shared_ptr<NamespaceSerializer> nsSerializer) override {
+    if (auto state = findState<ValueStateStorage<K>>(descriptor.name())) {
+      checkNamespaceSchema(
+          descriptor, state->namespaceSchemaId(), nsSerializer);
       return state;
     }
-    auto state = std::make_shared<HeapValueState<K, N, V>>(
-        std::make_shared<StateTable<K, V>>(
+    auto state = std::make_shared<HeapValueStateStorage<K>>(
+        std::make_shared<StateTable<K, std::shared_ptr<const void>>>(
             startKeyGroup_, numKeyGroups_, keyTable_->keyLifecycle()),
-        descriptor,
+        std::move(valueSerializer),
         keySerializer_,
-        NamespaceSerializerTraits<N>::create());
+        std::move(nsSerializer));
     createdStates_.emplace(descriptor.name(), state);
     return state;
   }
 
-  template <typename N, typename T>
-  std::shared_ptr<ListState<K, N, T>> getOrCreateListState(
-      const ListStateDescriptor<T>& descriptor) {
-    if (auto state = findState<ListState<K, N, T>>(descriptor.name())) {
+  std::shared_ptr<ListStateStorage<K>> getOrCreateListStateStorage(
+      const StateDescriptor& descriptor,
+      TypeSerializerPtr elementSerializer,
+      std::shared_ptr<NamespaceSerializer> nsSerializer) override {
+    if (auto state = findState<ListStateStorage<K>>(descriptor.name())) {
+      checkNamespaceSchema(
+          descriptor, state->namespaceSchemaId(), nsSerializer);
       return state;
     }
-    auto state = std::make_shared<HeapListState<K, N, T>>(
-        std::make_shared<StateTable<K, std::shared_ptr<std::vector<T>>>>(
+    auto state = std::make_shared<HeapListStateStorage<K>>(
+        std::make_shared<StateTable<
+            K,
+            std::shared_ptr<typename HeapListStateStorage<K>::List>>>(
             startKeyGroup_, numKeyGroups_, keyTable_->keyLifecycle()),
-        descriptor,
+        std::move(elementSerializer),
         keySerializer_,
-        NamespaceSerializerTraits<N>::create());
+        std::move(nsSerializer));
     createdStates_.emplace(descriptor.name(), state);
     return state;
   }
 
-  template <typename N, typename UK, typename UV>
-  std::shared_ptr<MapState<K, N, UK, UV>> getOrCreateMapState(
-      const MapStateDescriptor<UK, UV>& descriptor) {
-    if (auto state = findState<MapState<K, N, UK, UV>>(descriptor.name())) {
+  std::shared_ptr<MapStateStorage<K>> getOrCreateMapStateStorage(
+      const StateDescriptor& descriptor,
+      TypeSerializerPtr userKeySerializer,
+      TypeSerializerPtr userValueSerializer,
+      std::shared_ptr<NamespaceSerializer> nsSerializer) override {
+    if (auto state = findState<MapStateStorage<K>>(descriptor.name())) {
+      checkNamespaceSchema(
+          descriptor, state->namespaceSchemaId(), nsSerializer);
       return state;
     }
-    auto state = std::make_shared<HeapMapState<K, N, UK, UV>>(
-        std::make_shared<StateTable<K, std::shared_ptr<std::map<UK, UV>>>>(
+    auto state = std::make_shared<HeapMapStateStorage<K>>(
+        std::make_shared<StateTable<
+            K,
+            std::shared_ptr<typename HeapMapStateStorage<K>::Map>>>(
             startKeyGroup_, numKeyGroups_, keyTable_->keyLifecycle()),
-        descriptor,
+        std::move(userKeySerializer),
+        std::move(userValueSerializer),
         keySerializer_,
-        NamespaceSerializerTraits<N>::create());
+        std::move(nsSerializer));
     createdStates_.emplace(descriptor.name(), state);
     return state;
   }
@@ -477,6 +503,19 @@ class HeapKeyedStateBackend : public TypedKeyedStateBackend<K> {
   /// Returns the cached handle registered under 'name' when it is of the
   /// requested type, nullptr when the name is unknown; a type mismatch
   /// fails: one name is one state.
+  // A state re-requested by name must have been created under the same
+  // namespace type as the serializer handed now.
+  static void checkNamespaceSchema(
+      const StateDescriptor& descriptor,
+      const std::string& stateSchemaId,
+      const std::shared_ptr<NamespaceSerializer>& nsSerializer) {
+    VELOX_CHECK_EQ(
+        stateSchemaId,
+        nsSerializer->schemaId(),
+        "State '{}' is already registered under a different namespace type",
+        descriptor.name());
+  }
+
   template <typename S>
   std::shared_ptr<S> findState(const std::string& name) {
     auto it = createdStates_.find(name);

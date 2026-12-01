@@ -23,7 +23,9 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -36,6 +38,7 @@
 #include "velox/core/QueryConfig.h"
 #include "velox/exec/Aggregate.h"
 #include "velox/experimental/stateful/KeySelector.h"
+#include "velox/experimental/stateful/TypeSerializer.h"
 #include "velox/experimental/stateful/state/CheckpointStream.h"
 #include "velox/experimental/stateful/state/HeapKeyedStateBackend.h"
 #include "velox/experimental/stateful/state/KeyedStateBackend.h"
@@ -263,6 +266,17 @@ class KeyedStateBackendContractTest : public ::testing::TestWithParam<B>,
     std::vector<char*> rows(keys.size(), nullptr);
     state->rows(range(keys), VoidNamespace::instance(), rows.data(), created);
     return rows;
+  }
+
+  // The value / list / map families' serializers: a shared int64 value,
+  // int64 list elements, and an int64 -> int64 map.
+  TypeSerializerPtr sharedInt64Serializer() {
+    return std::make_shared<SharedPtrSerializer<int64_t>>(
+        std::make_shared<ValueSerializer<int64_t>>());
+  }
+
+  TypeSerializerPtr int64Serializer() {
+    return std::make_shared<ValueSerializer<int64_t>>();
   }
 
   const VoidNamespace ns = VoidNamespace::instance();
@@ -641,6 +655,122 @@ TYPED_TEST(KeyedStateBackendContractTest, extractKeyColumnReadsKeyValues) {
   VELOX_ASSERT_THROW(
       backend->keyIndex().extractKeyColumn(distinct, pastEnd, 0, 0, withNull),
       "past the end of the keys");
+}
+
+// The value family through the typed face: the typed state over the
+// backend's erased storage, with Flink's read semantics - a miss is null -
+// and a checkpoint round trip through both backends.
+TYPED_TEST(KeyedStateBackendContractTest, valueStateRoundTrips) {
+  auto backendA = this->makeBackend();
+  KeySelector<RowContainerStateKey> selectorA(backendA->keyIndex(), {0});
+  const auto keysA =
+      this->probeKeys(selectorA, {kCollisionKeyA, kCollisionKeyB});
+  auto stateA = backendA->template getOrCreateValueState<VoidNamespace>(
+      ValueStateDescriptor<std::shared_ptr<int64_t>>(
+          "value", this->sharedInt64Serializer(), this->pool()));
+  EXPECT_EQ(nullptr, stateA->value(keysA[0], this->ns));
+  stateA->update(keysA[0], this->ns, std::make_shared<int64_t>(7));
+  EXPECT_EQ(7, *stateA->value(keysA[0], this->ns));
+  EXPECT_EQ(nullptr, stateA->value(keysA[1], this->ns));
+  // A same-name state with another value type is refused at the adapter.
+  VELOX_ASSERT_THROW(
+      backendA->template getOrCreateValueState<VoidNamespace>(
+          ValueStateDescriptor<int64_t>(
+              "value", this->int64Serializer(), this->pool())),
+      "different value type");
+  const auto bytes = backendA->snapshotBytes();
+
+  auto backendB = this->makeBackend();
+  KeySelector<RowContainerStateKey> selectorB(backendB->keyIndex(), {0});
+  auto stateB = backendB->template getOrCreateValueState<VoidNamespace>(
+      ValueStateDescriptor<std::shared_ptr<int64_t>>(
+          "value", this->sharedInt64Serializer(), this->pool()));
+  backendB->restoreBytes(bytes);
+  const auto keysB =
+      this->probeKeys(selectorB, {kCollisionKeyA, kCollisionKeyB});
+  EXPECT_EQ(7, *stateB->value(keysB[0], this->ns));
+  EXPECT_EQ(nullptr, stateB->value(keysB[1], this->ns));
+  stateB->remove(keysB[0], this->ns);
+  EXPECT_EQ(nullptr, stateB->value(keysB[0], this->ns));
+}
+
+// The list family: a missing list reads as empty, add appends, remove
+// drops the list, and the elements round-trip through a checkpoint.
+TYPED_TEST(KeyedStateBackendContractTest, listStateRoundTrips) {
+  auto backendA = this->makeBackend();
+  KeySelector<RowContainerStateKey> selectorA(backendA->keyIndex(), {0});
+  const auto keysA =
+      this->probeKeys(selectorA, {kCollisionKeyA, kCollisionKeyB});
+  auto stateA = backendA->template getOrCreateListState<VoidNamespace>(
+      ListStateDescriptor<int64_t>(
+          "list", this->int64Serializer(), this->pool()));
+  EXPECT_EQ(std::vector<int64_t>{}, stateA->get(keysA[0], this->ns));
+  stateA->add(keysA[0], this->ns, 1);
+  stateA->add(keysA[0], this->ns, 2);
+  stateA->add(keysA[1], this->ns, 9);
+  EXPECT_EQ((std::vector<int64_t>{1, 2}), stateA->get(keysA[0], this->ns));
+  stateA->remove(keysA[1], this->ns);
+  EXPECT_EQ(std::vector<int64_t>{}, stateA->get(keysA[1], this->ns));
+  const auto bytes = backendA->snapshotBytes();
+
+  auto backendB = this->makeBackend();
+  KeySelector<RowContainerStateKey> selectorB(backendB->keyIndex(), {0});
+  auto stateB = backendB->template getOrCreateListState<VoidNamespace>(
+      ListStateDescriptor<int64_t>(
+          "list", this->int64Serializer(), this->pool()));
+  backendB->restoreBytes(bytes);
+  const auto keysB =
+      this->probeKeys(selectorB, {kCollisionKeyA, kCollisionKeyB});
+  EXPECT_EQ((std::vector<int64_t>{1, 2}), stateB->get(keysB[0], this->ns));
+  EXPECT_EQ(std::vector<int64_t>{}, stateB->get(keysB[1], this->ns));
+}
+
+// The map family: get misses (nullopt) on an absent user key, put
+// overwrites, entries() is the ordered map, removing the last user entry
+// drops the map, and the entries round-trip through a checkpoint in user
+// key order.
+TYPED_TEST(KeyedStateBackendContractTest, mapStateRoundTrips) {
+  auto backendA = this->makeBackend();
+  KeySelector<RowContainerStateKey> selectorA(backendA->keyIndex(), {0});
+  const auto keysA =
+      this->probeKeys(selectorA, {kCollisionKeyA, kCollisionKeyB});
+  auto stateA = backendA->template getOrCreateMapState<VoidNamespace>(
+      MapStateDescriptor<int64_t, int64_t>(
+          "map",
+          this->int64Serializer(),
+          this->int64Serializer(),
+          this->pool()));
+  EXPECT_EQ(std::nullopt, stateA->get(keysA[0], this->ns, 10));
+  stateA->put(keysA[0], this->ns, 20, 200);
+  stateA->put(keysA[0], this->ns, 10, 100);
+  stateA->put(keysA[0], this->ns, 10, 101);
+  stateA->put(keysA[1], this->ns, 30, 300);
+  EXPECT_EQ(101, *stateA->get(keysA[0], this->ns, 10));
+  EXPECT_EQ(std::nullopt, stateA->get(keysA[0], this->ns, 30));
+  EXPECT_EQ(
+      (std::map<int64_t, int64_t>{{10, 101}, {20, 200}}),
+      stateA->entries(keysA[0], this->ns));
+  stateA->remove(keysA[0], this->ns, 20);
+  stateA->remove(keysA[1], this->ns, 30);
+  EXPECT_EQ(std::nullopt, stateA->get(keysA[1], this->ns, 30));
+  const auto bytes = backendA->snapshotBytes();
+
+  auto backendB = this->makeBackend();
+  KeySelector<RowContainerStateKey> selectorB(backendB->keyIndex(), {0});
+  auto stateB = backendB->template getOrCreateMapState<VoidNamespace>(
+      MapStateDescriptor<int64_t, int64_t>(
+          "map",
+          this->int64Serializer(),
+          this->int64Serializer(),
+          this->pool()));
+  backendB->restoreBytes(bytes);
+  const auto keysB =
+      this->probeKeys(selectorB, {kCollisionKeyA, kCollisionKeyB});
+  EXPECT_EQ(
+      (std::map<int64_t, int64_t>{{10, 101}}),
+      stateB->entries(keysB[0], this->ns));
+  EXPECT_EQ(
+      (std::map<int64_t, int64_t>{}), stateB->entries(keysB[1], this->ns));
 }
 
 } // namespace facebook::velox::stateful
