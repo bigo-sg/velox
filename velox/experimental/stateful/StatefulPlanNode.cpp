@@ -303,11 +303,11 @@ const std::vector<core::PlanNodePtr>& StreamWindowAggregationNode::sources()
 folly::dynamic StreamWindowAggregationNode::serialize() const {
   auto obj = core::PlanNode::serialize();
   obj["aggregation"] = aggregation_->serialize();
-  obj["localAgg"] = localAgg_ ? localAgg_->serialize() : nullptr;
   obj["keySelectorSpec"] = keySelectorSpec_->serialize();
   obj["sliceAssignerSpec"] = sliceAssignerSpec_->serialize();
-  obj["windowInterval"] = windowInterval_;
-  obj["useDayLightSaving"] = useDayLightSaving_;
+  obj["keyedStateSpec"] = keyedStateSpec_->serialize();
+  obj["shiftTimeZone"] = shiftTimeZone_;
+  obj["localAgg"] = localAgg_ ? localAgg_->serialize() : nullptr;
   obj["isLocalAgg"] = isLocalAgg_;
   obj["size"] = size_;
   obj["step"] = step_;
@@ -325,8 +325,8 @@ void StreamWindowAggregationNode::addDetails(std::stringstream& stream) const {
   stream << "aggregation: " << aggregation_->toString();
   stream << ", keySelector: " << keySelectorSpec_->toString();
   stream << ", sliceAssigner: " << sliceAssignerSpec_->toString();
-  stream << ", windowType: " << windowType_;
   stream << ", isLocalAgg: " << isLocalAgg_;
+  stream << ", windowType: " << windowType_;
   stream << ", output: " << outputType_->toString();
 }
 
@@ -344,8 +344,17 @@ core::PlanNodePtr StreamWindowAggregationNode::create(
       ISerializable::deserialize<core::PartitionFunctionSpec>(
           obj["sliceAssignerSpec"], context);
   auto outputType = ISerializable::deserialize<RowType>(obj["outputType"]);
+  std::shared_ptr<const KeyedStateSpec> keyedStateSpec;
+  if (obj.count("keyedStateSpec") && !obj["keyedStateSpec"].isNull()) {
+    keyedStateSpec = ISerializable::deserialize<KeyedStateSpec>(
+        obj["keyedStateSpec"], context);
+  }
+  std::string shiftTimeZone;
+  if (obj.count("shiftTimeZone") && !obj["shiftTimeZone"].isNull()) {
+    shiftTimeZone = obj["shiftTimeZone"].asString();
+  }
   std::shared_ptr<const core::AggregationNode> localAgg;
-  if (obj.count("localAgg")) {
+  if (obj.count("localAgg") && !obj["localAgg"].isNull()) {
     localAgg = ISerializable::deserialize<core::AggregationNode>(
         obj["localAgg"], context);
   }
@@ -355,8 +364,8 @@ core::PlanNodePtr StreamWindowAggregationNode::create(
       localAgg,
       keySelectorSpec,
       sliceAssignerSpec,
-      obj["windowInterval"].asInt(),
-      obj["useDayLightSaving"].asBool(),
+      keyedStateSpec,
+      shiftTimeZone,
       obj["isLocalAgg"].asBool(),
       obj["size"].asInt(),
       obj["step"].asInt(),
