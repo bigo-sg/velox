@@ -91,6 +91,91 @@ TEST_F(FlinkTemporalTest, currentDateAcrossZonesSameRun) {
   ASSERT_EQ(expectedDateInZone(*tz::locateZone("America/Los_Angeles")), la);
 }
 
+// The session timezone of CURRENT_DATE is intrinsic to its Flink semantics:
+// the result must not depend on adjust_timestamp_to_session_timezone
+// (gluten runs the flinksql change set with the flag off). The helper
+// setTimezone() hardcodes the flag to "true", so the flag-off case needs
+// the raw config override.
+// date_from_instant: the session-timezone calendar date of a TIMESTAMP
+// carrying a genuine instant (Flink's timestampWithLocalZoneToDate), the
+// conversion CAST(TIMESTAMP_LTZ AS DATE) routes to once the adjust flag is
+// off. 2024-03-15T06:15:30Z is 14:15:30 on 03-15 in Asia/Shanghai and
+// 23:15:30 on 03-14 in America/Los_Angeles.
+class FlinkDateFromInstantTest : public functions::test::FunctionBaseTest {
+ protected:
+  static void SetUpTestCase() {
+    parse::registerTypeResolver();
+    flinksql::registerTemporalFunctions("");
+    memory::MemoryManager::testingSetInstance({});
+  }
+
+  int32_t dateOf(Timestamp instant) {
+    auto result = this->template evaluate<SimpleVector<int32_t>>(
+        "date_from_instant(c0)",
+        makeRowVector({makeFlatVector<Timestamp>({instant})}));
+    return result->valueAt(0);
+  }
+
+  // Days since epoch of the date, independent of the implementation.
+  static int32_t days(int32_t y, unsigned m, unsigned d) {
+    const auto tp = date::sys_days{date::year{y} / m / d};
+    return std::chrono::duration_cast<date::days>(tp.time_since_epoch())
+        .count();
+  }
+};
+
+TEST_F(FlinkDateFromInstantTest, sessionTimezoneDate) {
+  setTimezone("Asia/Shanghai");
+  // 2024-03-14T20:15:30Z is already 2024-03-15 04:15:30 in Shanghai.
+  EXPECT_EQ(days(2024, 3, 15), dateOf(Timestamp::fromMillis(1710452130000)));
+  setTimezone("America/Los_Angeles");
+  // 2024-03-15T06:15:30Z is 2024-03-14 23:15:30 in Los Angeles (PDT, -7).
+  EXPECT_EQ(days(2024, 3, 14), dateOf(Timestamp::fromMillis(1710483330000)))
+      << "cfg session=" << queryCtx_->queryConfig().sessionTimezone()
+      << " prim secs=" << [] {
+           auto t = Timestamp::fromMillis(1710483330000);
+           t.toTimezone(*tz::locateZone("America/Los_Angeles"));
+           return t.getSeconds();
+         }();
+}
+
+TEST_F(FlinkDateFromInstantTest, ignoresAdjustFlag) {
+  queryCtx_->testingOverrideConfigUnsafe({
+      {core::QueryConfig::kSessionTimezone, "Asia/Shanghai"},
+      {core::QueryConfig::kAdjustTimestampToTimezone, "false"},
+  });
+  const auto off = dateOf(Timestamp::fromMillis(1710483330000));
+  queryCtx_->testingOverrideConfigUnsafe({
+      {core::QueryConfig::kSessionTimezone, "Asia/Shanghai"},
+      {core::QueryConfig::kAdjustTimestampToTimezone, "true"},
+  });
+  EXPECT_EQ(off, dateOf(Timestamp::fromMillis(1710483330000)));
+  EXPECT_EQ(days(2024, 3, 15), off);
+}
+
+TEST_F(FlinkDateFromInstantTest, emptySessionTimezoneFallsBackToUtc) {
+  queryCtx_->testingOverrideConfigUnsafe({
+      {core::QueryConfig::kSessionTimezone, ""},
+      {core::QueryConfig::kAdjustTimestampToTimezone, "false"},
+  });
+  EXPECT_EQ(days(2024, 3, 15), dateOf(Timestamp::fromMillis(1710483330000)));
+}
+
+TEST_F(FlinkTemporalTest, currentDateIgnoresAdjustFlag) {
+  queryCtx_->testingOverrideConfigUnsafe({
+      {core::QueryConfig::kSessionTimezone, "Asia/Shanghai"},
+      {core::QueryConfig::kAdjustTimestampToTimezone, "false"},
+  });
+  const auto off = evaluateCurrentDate();
+  queryCtx_->testingOverrideConfigUnsafe({
+      {core::QueryConfig::kSessionTimezone, "Asia/Shanghai"},
+      {core::QueryConfig::kAdjustTimestampToTimezone, "true"},
+  });
+  const auto on = evaluateCurrentDate();
+  ASSERT_EQ(off, on);
+  ASSERT_EQ(expectedDateInZone(*tz::locateZone("Asia/Shanghai")), off);
+}
+
 // CURRENT_TIME: the session-timezone wall clock as millisecond-of-day INT.
 class FlinkCurrentTimeTest : public functions::test::FunctionBaseTest {
  protected:
@@ -150,6 +235,46 @@ TEST_F(FlinkCurrentTimeTest, followsSessionZone) {
   ASSERT_LE(dayDistance(tokyo, tokyoMillis), 120'000);
   ASSERT_LE(dayDistance(la, laMillis), 120'000);
   ASSERT_GE(dayDistance(tokyo, la), 60'000);
+}
+
+// The session timezone of CURRENT_TIME is intrinsic to its Flink semantics:
+// the result must not depend on adjust_timestamp_to_session_timezone
+// (gluten runs the flinksql change set with the flag off).
+TEST_F(FlinkCurrentTimeTest, currentTimeIgnoresAdjustFlag) {
+  queryCtx_->testingOverrideConfigUnsafe({
+      {core::QueryConfig::kSessionTimezone, "Asia/Shanghai"},
+      {core::QueryConfig::kAdjustTimestampToTimezone, "false"},
+  });
+  const auto off = evaluateCurrentTime();
+  queryCtx_->testingOverrideConfigUnsafe({
+      {core::QueryConfig::kSessionTimezone, "Asia/Shanghai"},
+      {core::QueryConfig::kAdjustTimestampToTimezone, "true"},
+  });
+  const auto on = evaluateCurrentTime();
+  // Two readings of a live wall clock under a possibly loaded runner: the
+  // two evaluations may be seconds apart, so compare each against the wall
+  // clock (120 s tolerance like the other wall-clock assertions) rather than
+  // against each other at a tight tolerance. A flag dependence would show as
+  // a whole zone offset (8 h here), far outside that window.
+  ASSERT_LE(
+      dayDistance(
+          off, millisOfDayOfNowInZone(*tz::locateZone("Asia/Shanghai"))),
+      120'000)
+      << off;
+  ASSERT_LE(
+      dayDistance(on, millisOfDayOfNowInZone(*tz::locateZone("Asia/Shanghai"))),
+      120'000)
+      << on;
+
+  // Empty session timezone: the UTC fallback also applies with the flag off.
+  queryCtx_->testingOverrideConfigUnsafe({
+      {core::QueryConfig::kSessionTimezone, ""},
+      {core::QueryConfig::kAdjustTimestampToTimezone, "false"},
+  });
+  const auto utc = evaluateCurrentTime();
+  ASSERT_LE(
+      dayDistance(utc, millisOfDayOfNowInZone(*tz::locateZone("UTC"))),
+      120'000);
 }
 
 // Tests for the temporal function group (CURRENT_TIMESTAMP / NOW /
