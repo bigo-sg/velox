@@ -21,7 +21,6 @@
 
 #include <folly/Bits.h>
 #include <folly/io/IOBuf.h>
-
 #include <memory>
 
 namespace facebook::velox {
