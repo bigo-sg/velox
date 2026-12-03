@@ -22,6 +22,14 @@
 
 namespace facebook::velox::connector::from_elements {
 
+// Contract: zone-free TIMESTAMP strings parse as wall-clock-as-UTC — no
+// session-zone fold may apply. The connector consumes the values-table rows
+// gluten serializes via Row.toString() of Flink TimestampData, which stores
+// the no-timezone type as wall-as-UTC, so the parse must round-trip that
+// encoding. Strings with an explicit offset (e.g. "...+08:00") keep their
+// own offset. This pairs with the wall-as-UTC convention of the flinksql
+// change set (gluten disables adjust_timestamp_to_session_timezone on the
+// same chain; pinned by FromElementsSourceTest).
 class FromElementsSource : public DataSource {
  public:
   FromElementsSource(

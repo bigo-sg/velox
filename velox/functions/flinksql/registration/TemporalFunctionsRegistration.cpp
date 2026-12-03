@@ -160,6 +160,8 @@ void registerTemporalFunctions(const std::string& prefix) {
       IntervalYearMonth>({prefix + "interval_notequalto"});
 
   registerFunction<CurrentDateFunction, Date>({prefix + "current_date"});
+  registerFunction<DateFromInstantFunction, Date, Timestamp>(
+      {prefix + "date_from_instant"});
   registerFunction<CurrentTimeFunction, int32_t>({prefix + "current_time"});
   // Per-record evaluation (Flink streaming semantics): the instant is read
   // from the RecordClock pinned at the record-emission boundary
