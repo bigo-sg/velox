@@ -36,6 +36,7 @@
 #include "velox/exec/RowContainer.h"
 #include "velox/experimental/stateful/KeySelector.h"
 #include "velox/experimental/stateful/StateKeySpec.h"
+#include "velox/experimental/stateful/StatefulPlanNode.h"
 #include "velox/experimental/stateful/TypeSerializer.h"
 #include "velox/experimental/stateful/state/Namespace.h"
 #include "velox/experimental/stateful/state/NamespaceSerializer.h"
@@ -1640,18 +1641,28 @@ TEST_F(
 }
 
 // The keyed-state spec is plan data: it round-trips through the serde
-// with its key channels and key column types intact.
+// registry, the path the plan node takes, with its key channels and key
+// column types intact, for keyed state and for global state (an empty key
+// set). The serialized form carries the polymorphic name the registry
+// looks up, the same `name` field the Java side sends.
 TEST_F(StateBackendTest, stateKeySpecRoundTrip) {
-  const StateKeySpec spec(
+  Type::registerSerDe();
+  StatefulPlanNode::registerSerDe();
+  auto roundTrip = [](const StateKeySpec& spec) {
+    const auto json = spec.serialize();
+    EXPECT_EQ("StateKeySpec", json["name"].asString());
+    const auto restored = ISerializable::deserialize<StateKeySpec>(json);
+    ASSERT_EQ(spec.keyChannels().size(), restored->keyChannels().size());
+    for (size_t i = 0; i < spec.keyChannels().size(); ++i) {
+      EXPECT_EQ(spec.keyChannels()[i], restored->keyChannels()[i]);
+      EXPECT_TRUE(spec.keyTypes()[i]->equivalent(*restored->keyTypes()[i]));
+    }
+    EXPECT_EQ(json, restored->serialize());
+  };
+  roundTrip(StateKeySpec(
       std::vector<column_index_t>{0, 2},
-      std::vector<TypePtr>{BIGINT(), VARCHAR()});
-  const auto restored = StateKeySpec::create(spec.serialize(), nullptr);
-  ASSERT_EQ(2, restored->keyChannels().size());
-  EXPECT_EQ(0, restored->keyChannels()[0]);
-  EXPECT_EQ(2, restored->keyChannels()[1]);
-  ASSERT_EQ(2, restored->keyTypes().size());
-  EXPECT_TRUE(spec.keyTypes()[0]->equivalent(*restored->keyTypes()[0]));
-  EXPECT_TRUE(spec.keyTypes()[1]->equivalent(*restored->keyTypes()[1]));
+      std::vector<TypePtr>{BIGINT(), VARCHAR()}));
+  roundTrip(StateKeySpec({}, {}));
 
   // A spec whose channels and types disagree is rejected at construction,
   // not midway through a probe.

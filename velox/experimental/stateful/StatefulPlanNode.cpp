@@ -567,14 +567,22 @@ const std::vector<core::PlanNodePtr>& GroupAggsHandlerNode::sources() const {
 
 folly::dynamic GroupAggsHandlerNode::serialize() const {
   auto obj = core::PlanNode::serialize();
+  obj["inputType"] = inputType_->serialize();
   obj["outputType"] = outputType_->serialize();
+  folly::dynamic aggregates = folly::dynamic::array;
+  for (const auto& aggregate : aggregates_) {
+    aggregates.push_back(aggregate.serialize());
+  }
+  obj["aggregates"] = std::move(aggregates);
   obj["generateUpdateBefore"] = generateUpdateBefore_;
   obj["needRetraction"] = needRetraction_;
   return obj;
 }
 
 void GroupAggsHandlerNode::addDetails(std::stringstream& stream) const {
-  stream << "output: " << outputType_->toString();
+  stream << "input: " << inputType_->toString();
+  stream << ", output: " << outputType_->toString();
+  stream << ", aggregates: " << aggregates_.size();
 }
 
 // static
@@ -582,10 +590,19 @@ core::PlanNodePtr GroupAggsHandlerNode::create(
     const folly::dynamic& obj,
     void* context) {
   auto planNodeId = obj["id"].asString();
+  auto inputType = ISerializable::deserialize<RowType>(obj["inputType"]);
   auto outputType = ISerializable::deserialize<RowType>(obj["outputType"]);
+  std::vector<core::AggregationNode::Aggregate> aggregates;
+  aggregates.reserve(obj["aggregates"].size());
+  for (const auto& aggregate : obj["aggregates"]) {
+    aggregates.push_back(
+        core::AggregationNode::Aggregate::deserialize(aggregate, context));
+  }
   return std::make_shared<const GroupAggsHandlerNode>(
       planNodeId,
+      inputType,
       outputType,
+      std::move(aggregates),
       obj["generateUpdateBefore"].asBool(),
       obj["needRetraction"].asBool());
 }
@@ -597,14 +614,15 @@ const std::vector<core::PlanNodePtr>& GroupAggregationNode::sources() const {
 folly::dynamic GroupAggregationNode::serialize() const {
   auto obj = core::PlanNode::serialize();
   obj["aggregation"] = aggregation_->serialize();
-  obj["keySelectorSpec"] = keySelectorSpec_->serialize();
+  obj["stateKeySpec"] = stateKeySpec_->serialize();
   obj["outputType"] = outputType_->serialize();
   return obj;
 }
 
 void GroupAggregationNode::addDetails(std::stringstream& stream) const {
   stream << "aggregation: " << aggregation_->toString();
-  stream << ", keySelector: " << keySelectorSpec_->toString();
+  stream << ", stateKeySpec: " << stateKeySpec_->keyChannels().size()
+         << " key channels";
   stream << ", output: " << outputType_->toString();
 }
 
@@ -615,12 +633,11 @@ core::PlanNodePtr GroupAggregationNode::create(
   auto planNodeId = obj["id"].asString();
   auto aggregation = ISerializable::deserialize<GroupAggsHandlerNode>(
       obj["aggregation"], context);
-  auto keySelectorSpec =
-      ISerializable::deserialize<core::PartitionFunctionSpec>(
-          obj["keySelectorSpec"], context);
+  auto stateKeySpec =
+      ISerializable::deserialize<StateKeySpec>(obj["stateKeySpec"], context);
   auto outputType = ISerializable::deserialize<RowType>(obj["outputType"]);
   return std::make_shared<const GroupAggregationNode>(
-      planNodeId, aggregation, keySelectorSpec, outputType);
+      planNodeId, aggregation, stateKeySpec, outputType);
 }
 
 folly::dynamic WatermarkPushDownSpec::serialize() const {
