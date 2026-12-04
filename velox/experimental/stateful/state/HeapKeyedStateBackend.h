@@ -18,6 +18,8 @@
 #include <algorithm>
 #include <cstdint>
 #include <memory>
+
+#include <folly/logging/xlog.h>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -122,6 +124,12 @@ class HeapKeyedStateBackend : public TypedKeyedStateBackend<K> {
     return numKeyGroups_;
   }
 
+  /// Streams handed to onRestore() whose key-group range did not overlap
+  /// this backend's; skipped whole, never restored (see onRestore).
+  uint64_t skippedNonOverlappingStreams() const {
+    return skippedNonOverlappingStreams_;
+  }
+
   /// Heap state entries are written in place as the accessors mutate them;
   /// nothing is staged outside storage.
   void commit() override {}
@@ -180,8 +188,11 @@ class HeapKeyedStateBackend : public TypedKeyedStateBackend<K> {
   }
 
   // The pre-generic snapshot plane stays a no-op until the stateful
-  // operators migrate; the streaming plane is snapshot(CheckpointSink&) /
-  // restore(CheckpointSource&) below.
+  // operators migrate; the streaming plane is onSnapshot() below (the
+  // base's snapshot(CheckpointSink&) checks the phase, then calls it). The
+  // using-declaration keeps that streaming snapshot visible next to this
+  // override.
+  using KeyedStateBackend::snapshot;
   void snapshot(
       int64_t /*checkpointId*/,
       int64_t /*timestamp*/,
@@ -298,17 +309,18 @@ class HeapKeyedStateBackend : public TypedKeyedStateBackend<K> {
   // --- Typed snapshot / restore plane ---
 
   /// Serializes the entries of all registered states into one checkpoint
-  /// stream. Layout: the fixed header (magic, version, flags, key-group
-  /// labels), the schema table (the backend's key schema id, then per state
-  /// its id with the namespace and value schema ids), the entry body — one
-  /// block per key group in ascending order, within a group one block per
-  /// state in schema-table order, each headed by the state id and the entry
-  /// count — and a CRC-32 trailer over everything before it. States are
-  /// visited in id order so the stream is reproducible. The schema table
-  /// plays the role of Flink's per-state metadata snapshots: restore
+  /// stream (the onSnapshot side of KeyedStateBackend::snapshot, which
+  /// checks the backend's phase first). Layout: the fixed header (magic,
+  /// version, flags, key-group labels), the schema table (the backend's key
+  /// schema id, then per state its id with the namespace and value schema ids),
+  /// the entry body — one block per key group in ascending order, within a
+  /// group one block per state in schema-table order, each headed by the state
+  /// id and the entry count — and a CRC-32 trailer over everything before it.
+  /// States are visited in id order so the stream is reproducible. The schema
+  /// table plays the role of Flink's per-state metadata snapshots: restore
   /// cross-checks it against the backend and its registered states instead
   /// of relying on registration order.
-  void snapshot(CheckpointSink& sink) override {
+  void onSnapshot(CheckpointSink& sink) override {
     // Commit and reclaim first: the stream must reflect every state entry,
     // and dead key rows do not cross the checkpoint barrier.
     commit();
@@ -347,22 +359,24 @@ class HeapKeyedStateBackend : public TypedKeyedStateBackend<K> {
     sink.append(bytes);
   }
 
-  /// Restores the stream written by snapshot(CheckpointSink&) into the
-  /// states this backend has registered. The header must carry this
-  /// backend's maxParallelism —
+  /// Restores the stream written by onSnapshot() into the states this
+  /// backend has registered (the onRestore side of
+  /// KeyedStateBackend::restore, which checks the backend's phase first).
+  /// The header must carry this backend's maxParallelism —
   /// it defines the key-group space and is stable across rescale, so
   /// equality is required — and the schema table must match the registered
-  /// states one-for-one, same ids and same schema ids. The stream's
-  /// key-group range must overlap this backend's; key groups of the stream
-  /// outside the range are skipped, so a checkpoint written under a
-  /// different parallelism restores into this backend — one covering
-  /// stream at once, the disjoint-range pieces of a scale-down in
-  /// sequence — and only a stream with no overlap at all is rejected. This
-  /// is the reverse of Flink's order (restore before state creation) and
-  /// is what makes handle-owned state tables possible; the byte layout of
-  /// the entries is the same. When the flags announce a CRC-32 trailer it
-  /// is verified over the whole stream before any state is touched.
-  void restore(CheckpointSource& source) override {
+  /// states one-for-one, same ids and same schema ids. Key groups of the
+  /// stream outside this backend's range are skipped, so a checkpoint
+  /// written under a different parallelism restores into this backend —
+  /// one covering stream at a time, the disjoint-range pieces of a
+  /// scale-down in sequence - and a stream that covers none of this
+  /// backend's key groups is skipped as a whole (counted, see
+  /// skippedNonOverlappingStreams()). This is the reverse of Flink's order
+  /// (restore before state creation) and is what makes handle-owned state
+  /// tables possible; the byte layout of the entries is the same. When the
+  /// flags announce a CRC-32 trailer it is verified over the whole stream
+  /// before any state is touched.
+  void onRestore(CheckpointSource& source) override {
     // The contract's first step (a no-op here: the heap state commits in
     // place), kept explicit so both backends read the same.
     commit();
@@ -380,8 +394,16 @@ class HeapKeyedStateBackend : public TypedKeyedStateBackend<K> {
     restoreStream(bytes);
   }
 
+  /// Releases the registered states and the key table. Idempotent through
+  /// close(); never throws, since the operator's destructor reaches it too.
+  void onClose() override {
+    createdStates_.clear();
+    keyTable_.reset();
+    keySerializer_.reset();
+  }
+
  private:
-  /// Chunk size restore() drains the source with.
+  /// Chunk size onRestore() drains the source with.
   static constexpr size_t kRestoreChunkBytes = 4096;
 
   /// Parses the checkpoint stream drained by restore(CheckpointSource&);
@@ -422,6 +444,27 @@ class HeapKeyedStateBackend : public TypedKeyedStateBackend<K> {
         header.startKeyGroup,
         header.startKeyGroup + header.numKeyGroups,
         header.maxParallelism);
+    // A stream that covers none of this backend's key groups is skipped,
+    // not rejected: on rescale the embedding layer hands every subtask the
+    // records of all old subtasks, and each backend picks its own key
+    // groups out of the overlapping ones, so a disjoint stream is the
+    // normal case. Decided after the header and CRC checks and before the
+    // schema table, so a corrupt header still fails and no state of this
+    // backend is touched; counted for tests and operators.
+    const uint64_t streamEndKeyGroup =
+        static_cast<uint64_t>(header.startKeyGroup) + header.numKeyGroups;
+    const uint64_t myStartKeyGroup = static_cast<uint64_t>(startKeyGroup_);
+    const uint64_t myEndKeyGroup =
+        static_cast<uint64_t>(startKeyGroup_) + numKeyGroups_;
+    if (header.startKeyGroup >= myEndKeyGroup ||
+        streamEndKeyGroup <= myStartKeyGroup) {
+      ++skippedNonOverlappingStreams_;
+      LOG(INFO) << "Skipped a keyed checkpoint stream whose key-group range ["
+                << header.startKeyGroup << "," << streamEndKeyGroup
+                << ") does not overlap this backend's [" << myStartKeyGroup
+                << "," << myEndKeyGroup << ")";
+      return;
+    }
     const auto keySchemaId = reader.readBytes();
     VELOX_CHECK_EQ(
         keySchemaId,
@@ -456,22 +499,9 @@ class HeapKeyedStateBackend : public TypedKeyedStateBackend<K> {
       stateIds.push_back(stateId);
       statesById.push_back(it->second);
     }
-    // The stream must overlap this backend's range: this backend picks its
-    // own key groups out of the stream and skips the rest (rescale
-    // restore); no overlap at all is a mis-delivery.
-    const uint64_t streamEndKeyGroup =
-        static_cast<uint64_t>(header.startKeyGroup) + header.numKeyGroups;
-    const uint64_t myStartKeyGroup = static_cast<uint64_t>(startKeyGroup_);
-    const uint64_t myEndKeyGroup =
-        static_cast<uint64_t>(startKeyGroup_) + numKeyGroups_;
-    VELOX_CHECK(
-        header.startKeyGroup < myEndKeyGroup &&
-            streamEndKeyGroup > myStartKeyGroup,
-        "Checkpoint key-group range [{},{}) does not overlap this backend's [{},{})",
-        header.startKeyGroup,
-        streamEndKeyGroup,
-        myStartKeyGroup,
-        myEndKeyGroup);
+    // Every key group of the stream is read in order; the ones outside
+    // this backend's range are skipped entry by entry (see the range
+    // check above for a stream that covers none of them).
     for (uint64_t keyGroup = header.startKeyGroup; keyGroup < streamEndKeyGroup;
          ++keyGroup) {
       VELOX_CHECK_EQ(
@@ -537,6 +567,7 @@ class HeapKeyedStateBackend : public TypedKeyedStateBackend<K> {
   const uint32_t numKeyGroups_;
   // Handle registry, by state name; each handle owns its state table.
   std::unordered_map<std::string, StatePtr> createdStates_;
+  uint64_t skippedNonOverlappingStreams_{0};
 };
 
 } // namespace facebook::velox::stateful

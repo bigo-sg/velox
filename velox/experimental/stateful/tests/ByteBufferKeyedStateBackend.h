@@ -866,6 +866,10 @@ class ByteBufferKeyedStateBackend
     return startKeyGroup_;
   }
 
+  uint64_t skippedNonOverlappingStreams() const {
+    return skippedNonOverlappingStreams_;
+  }
+
   uint32_t numKeyGroups() const override {
     return numKeyGroups_;
   }
@@ -918,6 +922,9 @@ class ByteBufferKeyedStateBackend
         "createGroupWindowAggTimerService is not available on the byte-buffer backend");
   }
 
+  // Keeps the base's streaming snapshot(CheckpointSink&) visible next to
+  // the deprecated Snapshotable override.
+  using KeyedStateBackend::snapshot;
   void snapshot(
       int64_t /* checkpointId */,
       int64_t /* timestamp */,
@@ -1035,7 +1042,7 @@ class ByteBufferKeyedStateBackend
         descriptor.name());
   }
 
-  void snapshot(CheckpointSink& sink) override {
+  void onSnapshot(CheckpointSink& sink) override {
     commit();
     reclaim();
     std::vector<std::pair<std::string, ByteBufferState*>> states;
@@ -1068,7 +1075,7 @@ class ByteBufferKeyedStateBackend
     sink.append(bytes);
   }
 
-  void restore(CheckpointSource& source) override {
+  void onRestore(CheckpointSource& source) override {
     // A write-back storage lands its staged rows before merging: a staged
     // row would otherwise shadow the restored entry (rows() reads staged_
     // first) and be written back over it at the next commit().
@@ -1104,23 +1111,20 @@ class ByteBufferKeyedStateBackend
         "Checkpoint maxParallelism {} does not match this backend's {}",
         streamHeader.maxParallelism,
         maxParallelism_);
-    // The stream must overlap this backend's range, as on the heap backend:
-    // this backend picks its own key groups out of the stream and reads
-    // past the rest (rescale restore); no overlap at all is a mis-delivery.
+    // This backend picks its own key groups out of the stream and reads
+    // past the rest (rescale restore); a stream covering none of them is
+    // skipped as a whole, counted, as on the heap backend.
     const uint64_t streamEndKeyGroup =
         static_cast<uint64_t>(streamHeader.startKeyGroup) +
         streamHeader.numKeyGroups;
     const uint64_t myStartKeyGroup = static_cast<uint64_t>(startKeyGroup_);
     const uint64_t myEndKeyGroup =
         static_cast<uint64_t>(startKeyGroup_) + numKeyGroups_;
-    VELOX_CHECK(
-        streamHeader.startKeyGroup < myEndKeyGroup &&
-            streamEndKeyGroup > myStartKeyGroup,
-        "Checkpoint key-group range [{},{}) does not overlap this backend's [{},{})",
-        streamHeader.startKeyGroup,
-        streamEndKeyGroup,
-        myStartKeyGroup,
-        myEndKeyGroup);
+    if (streamHeader.startKeyGroup >= myEndKeyGroup ||
+        streamEndKeyGroup <= myStartKeyGroup) {
+      ++skippedNonOverlappingStreams_;
+      return;
+    }
     VELOX_CHECK_EQ(
         reader.readBytes(),
         keySerializer_->schemaId(),
@@ -1172,6 +1176,7 @@ class ByteBufferKeyedStateBackend
   const uint32_t maxParallelism_;
   const uint32_t startKeyGroup_;
   const uint32_t numKeyGroups_;
+  uint64_t skippedNonOverlappingStreams_{0};
   std::unordered_map<std::string, std::shared_ptr<ByteBufferState>> states_;
 };
 

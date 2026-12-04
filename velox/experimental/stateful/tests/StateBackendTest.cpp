@@ -441,7 +441,7 @@ TEST_F(StateBackendTest, stateMapSnapshotIsolation) {
   EXPECT_EQ(&b, observed[key2.row()]);
   EXPECT_EQ(observed.end(), observed.find(key3.row()));
 
-  map.releaseSnapshot(snapshot.version);
+  snapshot.release();
   EXPECT_EQ(&x, map.get(key1, ns));
   EXPECT_EQ(nullptr, map.get(key2, ns));
   EXPECT_EQ(&c, map.get(key3, ns));
@@ -487,9 +487,35 @@ TEST_F(StateBackendTest, stateMapSnapshotDuringIncrementalRehash) {
         ASSERT_EQ(&values[i], map.get(keys[i], ns)) << "lost key " << i;
       }
     }
-    map.releaseSnapshot(snapshot.version);
+    snapshot.release();
   }
   ASSERT_TRUE(caughtMidRehash);
+}
+
+// A snapshot that goes out of scope without an explicit release gives its
+// version back: a serializer throwing between createSnapshot() and the end
+// of the scope must not leave the map copying on write. Observed through
+// releaseSnapshot(), which refuses a version that is no longer open.
+TEST_F(StateBackendTest, stateMapSnapshotReleasesOnDestruction) {
+  KeyLab lab(pool());
+  auto key = lab.key(1);
+  const VoidNamespace ns;
+  StateMap<RowContainerStateKey, char*> map(8);
+  char a{'a'};
+  map.put(key, ns, &a);
+
+  int32_t version;
+  {
+    auto snapshot = map.createSnapshot();
+    version = snapshot.version;
+  }
+  EXPECT_THROW(map.releaseSnapshot(version), VeloxException);
+
+  // An explicit release hands the version back once; the destructor that
+  // follows does nothing.
+  auto snapshot = map.createSnapshot();
+  snapshot.release();
+  EXPECT_THROW(map.releaseSnapshot(snapshot.version), VeloxException);
 }
 
 // The table buckets by key group over its sub-range; the bucket index is
@@ -704,11 +730,20 @@ TEST_F(StateBackendTest, aggregatingStateRestoreOverwriteReleasesOldRow) {
   auto stateB = backendB.getOrCreateAggregatingState(
       sumB.descriptor(pool()),
       NamespaceSerializerTraits<VoidNamespace>::create());
-  backendB.restoreBytes(bytes);
+  // Two streams inside one begin / complete pair, as the walk restores a
+  // scale-down's pieces: the second carries the same key.
+  backendB.beginRestore();
+  {
+    BufferCheckpointSource source(bytes);
+    backendB.restore(source);
+  }
   const auto rowsAfterFirstRestore = valueRows(stateB)->numRows();
   ASSERT_EQ(1, rowsAfterFirstRestore);
-
-  backendB.restoreBytes(bytes);
+  {
+    BufferCheckpointSource source(bytes);
+    backendB.restore(source);
+  }
+  backendB.completeRestore();
   EXPECT_EQ(rowsAfterFirstRestore, valueRows(stateB)->numRows());
 
   auto keysB = probeKeys(selectorB, {kCollisionKeyA});
@@ -1242,10 +1277,13 @@ TEST_F(StateBackendTest, restoreRejectsUnknownState) {
   EXPECT_THROW(backendB.restoreBytes(bytes), VeloxException);
 }
 
-// A checkpoint whose key-group range does not overlap the target backend's
-// range is rejected by the header cross-check instead of silently
-// mis-bucketing.
-TEST_F(StateBackendTest, restoreRejectsKeyGroupRangeMismatch) {
+// A stream whose key-group range does not overlap the backend's is skipped
+// as a whole instead of failing the restore: on rescale the embedding
+// layer hands every subtask the records of all old subtasks (the keyed
+// records are opaque operator state to it), so a disjoint stream is the
+// normal case. The skip is counted; an overlapping stream is applied and
+// not counted.
+TEST_F(StateBackendTest, restoreSkipsNonOverlappingStream) {
   HeapKeyedStateBackend<RowContainerStateKey> backendA(
       {BIGINT()}, kMaxParallelism, 4, 2, pool());
   backendA.getOrCreateListState<VoidNamespace>(
@@ -1256,7 +1294,25 @@ TEST_F(StateBackendTest, restoreRejectsKeyGroupRangeMismatch) {
       {BIGINT()}, kMaxParallelism, 100, 28, pool());
   backendB.getOrCreateListState<VoidNamespace>(
       ListStateDescriptor<int64_t>("list", int64Serializer(), pool()));
+  backendB.restoreBytes(bytes);
+  EXPECT_EQ(1, backendB.skippedNonOverlappingStreams());
+  // A running backend does not restore again (production restore is the
+  // initialization step); a second disjoint stream lands on a fresh
+  // backend and is counted there too.
   EXPECT_THROW(backendB.restoreBytes(bytes), VeloxException);
+  HeapKeyedStateBackend<RowContainerStateKey> backendB2(
+      {BIGINT()}, kMaxParallelism, 100, 28, pool());
+  backendB2.getOrCreateListState<VoidNamespace>(
+      ListStateDescriptor<int64_t>("list", int64Serializer(), pool()));
+  backendB2.restoreBytes(bytes);
+  EXPECT_EQ(1, backendB2.skippedNonOverlappingStreams());
+
+  HeapKeyedStateBackend<RowContainerStateKey> backendC(
+      {BIGINT()}, kMaxParallelism, 0, 8, pool());
+  backendC.getOrCreateListState<VoidNamespace>(
+      ListStateDescriptor<int64_t>("list", int64Serializer(), pool()));
+  backendC.restoreBytes(bytes);
+  EXPECT_EQ(0, backendC.skippedNonOverlappingStreams());
 }
 
 // A header with a zero key-group count is corruption, not an empty range:
@@ -1456,8 +1512,18 @@ TEST_F(StateBackendTest, restoreAccumulatesStreams) {
   auto valueStateB = backendB.getOrCreateValueState<VoidNamespace>(
       ValueStateDescriptor<std::shared_ptr<int64_t>>(
           "value", sharedInt64Serializer(), pool()));
-  backendB.restoreBytes(bytesLow);
-  backendB.restoreBytes(bytesHigh);
+  // Two streams inside one begin / complete pair, as the walk restores a
+  // scale-down's pieces.
+  backendB.beginRestore();
+  {
+    BufferCheckpointSource source(bytesLow);
+    backendB.restore(source);
+  }
+  {
+    BufferCheckpointSource source(bytesHigh);
+    backendB.restore(source);
+  }
+  backendB.completeRestore();
 
   for (const auto i : low) {
     auto restored = valueStateB->value(keysB[i], ns);
@@ -2073,6 +2139,74 @@ TEST_F(StateBackendTest, globalAggregatingStateWithoutKeys) {
   EXPECT_FALSE(createdB[0]);
   EXPECT_EQ(30, sumB.valueOf(rowB, pool()));
   EXPECT_EQ(1, keyRows(backendB)->numRows());
+}
+
+// The lifecycle entry points and their phase checks, through the base
+// class: a snapshot while registering or running, a restore only between
+// beginRestore and completeRestore, the idempotent repeats the walk relies
+// on (a repeated beginRestore while restoring, a repeated completeRestore
+// while running), and close() valid from every phase and once.
+TEST_F(StateBackendTest, lifecyclePhaseMatrix) {
+  HeapKeyedStateBackend<RowContainerStateKey> backend(
+      {BIGINT()}, kMaxParallelism, 0, kMaxParallelism, pool());
+  // A well-formed stream from a sibling backend, for the restore probes.
+  HeapKeyedStateBackend<RowContainerStateKey> sibling(
+      {BIGINT()}, kMaxParallelism, 0, kMaxParallelism, pool());
+  const auto bytes = sibling.snapshotBytes();
+  auto restore = [&] {
+    BufferCheckpointSource source(bytes);
+    backend.restore(source);
+  };
+
+  // Registering: snapshot allowed; restore refused (no restore begun);
+  // completeRestore refused (nothing to complete).
+  EXPECT_EQ(BackendPhase::kRegistering, backend.phase());
+  EXPECT_FALSE(backend.snapshotBytes().empty());
+  VELOX_ASSERT_THROW(restore(), "can only restore between");
+  VELOX_ASSERT_THROW(backend.completeRestore(), "cannot complete a restore");
+
+  // Restoring: beginRestore repeats as a no-op, snapshot refused, restore
+  // allowed, and stays there until completeRestore.
+  backend.beginRestore();
+  backend.beginRestore();
+  EXPECT_EQ(BackendPhase::kRestoring, backend.phase());
+  VELOX_ASSERT_THROW(backend.snapshotBytes(), "cannot snapshot while");
+  restore();
+  restore();
+  EXPECT_EQ(BackendPhase::kRestoring, backend.phase());
+
+  // Running: completeRestore repeats as a no-op, snapshot allowed, a
+  // second restore round refused.
+  backend.completeRestore();
+  backend.completeRestore();
+  EXPECT_EQ(BackendPhase::kRunning, backend.phase());
+  EXPECT_FALSE(backend.snapshotBytes().empty());
+  VELOX_ASSERT_THROW(restore(), "can only restore between");
+  VELOX_ASSERT_THROW(backend.beginRestore(), "cannot begin a restore while");
+
+  // Closed: close repeats as a no-op, every other entry point refused.
+  backend.close();
+  backend.close();
+  EXPECT_EQ(BackendPhase::kClosed, backend.phase());
+  VELOX_ASSERT_THROW(backend.snapshotBytes(), "cannot snapshot while");
+  VELOX_ASSERT_THROW(backend.beginRestore(), "cannot begin a restore while");
+  VELOX_ASSERT_THROW(restore(), "can only restore between");
+  VELOX_ASSERT_THROW(backend.completeRestore(), "cannot complete a restore");
+}
+
+// close() is valid from every phase: an operator's close() and its
+// destructor both reach it, whatever the task got to.
+TEST_F(StateBackendTest, closeIsValidFromEveryPhase) {
+  HeapKeyedStateBackend<RowContainerStateKey> registering(
+      {BIGINT()}, kMaxParallelism, 0, kMaxParallelism, pool());
+  registering.close();
+  EXPECT_EQ(BackendPhase::kClosed, registering.phase());
+
+  HeapKeyedStateBackend<RowContainerStateKey> restoring(
+      {BIGINT()}, kMaxParallelism, 0, kMaxParallelism, pool());
+  restoring.beginRestore();
+  restoring.close();
+  EXPECT_EQ(BackendPhase::kClosed, restoring.phase());
 }
 
 } // namespace
