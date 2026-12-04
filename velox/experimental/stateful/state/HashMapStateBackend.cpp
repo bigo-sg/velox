@@ -15,10 +15,24 @@
  */
 #include "velox/experimental/stateful/state/HashMapStateBackend.h"
 
+#include "velox/experimental/stateful/state/HeapKeyedStateBackend.h"
+
 namespace facebook::velox::stateful {
 
 HashMapStateBackend::HashMapStateBackend(
     const std::shared_ptr<const KeyedStateBackendParameters> parameters)
     : StateBackend(parameters) {}
+
+std::unique_ptr<KeyedStateBackend>
+HashMapStateBackend::doCreateKeyedStateBackend(
+    const KeyedStateSpec& spec,
+    memory::MemoryPool* pool) const {
+  return std::make_unique<HeapKeyedStateBackend>(
+      spec.keyTypes(),
+      parameters_->getMaxParallelism(),
+      parameters_->getStartKeyGroup(),
+      parameters_->getNumKeyGroups(),
+      pool);
+}
 
 } // namespace facebook::velox::stateful

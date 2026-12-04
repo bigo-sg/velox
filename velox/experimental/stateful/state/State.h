@@ -16,16 +16,23 @@
 #pragma once
 
 #include <folly/Range.h>
+
+#include <cstdint>
 #include <map>
 #include <memory>
 #include <optional>
 #include <string>
+#include <typeindex>
 #include <utility>
 #include <vector>
+
 #include "velox/common/base/Exceptions.h"
 #include "velox/experimental/stateful/TypeSerializer.h"
 #include "velox/experimental/stateful/state/CheckpointStream.h"
+#include "velox/experimental/stateful/state/LogicalKey.h"
 #include "velox/experimental/stateful/state/Namespace.h"
+#include "velox/experimental/stateful/state/NamespaceSerializer.h"
+#include "velox/experimental/stateful/state/StateDescriptor.h"
 #include "velox/vector/ComplexVector.h"
 
 namespace facebook::velox::stateful {
@@ -35,45 +42,18 @@ class State {
  public:
   static const int VOID_NAMESPACE = 0;
   virtual ~State() = default;
+
+  /// Clears every entry of this logical state.
   virtual void clear() = 0;
-
-  /// Checkpoint plane of the heap storage: serializes this state's entries
-  /// of one key group / deserializes one entry, and reports the schema ids
-  /// the backend cross-checks against the checkpoint header. Implemented by
-  /// the heap state handles; states that predate the typed API keep the
-  /// defaults and never take part in heap checkpoints.
-  virtual void snapshotKeyGroup(
-      int32_t /* keyGroupId */,
-      CheckpointWriter& /* writer */) {
-    VELOX_NYI("This state does not support key-group snapshots");
-  }
-
-  /// Restores one entry of the key-group block labeled 'keyGroupId'; the
-  /// implementation fails loud when the restored key does not belong to
-  /// that key group.
-  virtual void restoreEntry(
-      int32_t /* keyGroupId */,
-      CheckpointReader& /* reader */) {
-    VELOX_NYI("This state does not support entry restore");
-  }
-
-  virtual std::string namespaceSchemaId() const {
-    return "";
-  }
-
-  virtual std::string valueSchemaId() const {
-    return "";
-  }
 };
 
 using StatePtr = std::shared_ptr<State>;
 
 /// Fails loud when a restored entry's key does not belong to the key-group
 /// block it rides in: a mislabeled or reordered stream must not place
-/// entries into the wrong key group's StateMap. Every heap state runs this
+/// entries into the wrong key group's StateMap. Every backend runs this
 /// right after deserializing an entry's key.
-template <typename K>
-void checkEntryKeyGroup(const K& key, int32_t keyGroupId) {
+inline void checkEntryKeyGroup(const LogicalKey& key, int32_t keyGroupId) {
   VELOX_CHECK_EQ(
       key.keyGroup(),
       static_cast<uint32_t>(keyGroupId),
@@ -82,24 +62,190 @@ void checkEntryKeyGroup(const K& key, int32_t keyGroupId) {
       keyGroupId);
 }
 
+/// Identity of a serialized type as a backend registers it: 'schemaId' is
+/// the serialized layout (the only half that enters a checkpoint),
+/// 'runtimeType' the C++ type behind the handles in this process. A
+/// registry compares both when a state name is reused: the same layout
+/// under another C++ type would cast a handle wrongly, the same C++ type
+/// under another layout would read bytes wrongly.
+struct TypeMeta {
+  std::string schemaId;
+  std::type_index runtimeType{typeid(void)};
+
+  bool operator==(const TypeMeta& other) const {
+    return schemaId == other.schemaId && runtimeType == other.runtimeType;
+  }
+  bool operator!=(const TypeMeta& other) const {
+    return !(*this == other);
+  }
+};
+
+enum class StateKind { VALUE, LIST, MAP, AGGREGATING };
+
+/// What a state is: its name inside the operator's backend, its kind, its
+/// namespace type and its value types. Built once at state creation from
+/// the descriptor and the serializers, immutable afterwards, held by the
+/// storage and compared by the registry on same-name reuse. Only the
+/// schema ids enter a checkpoint; the runtime types stay in-process.
+struct StateMeta {
+  std::string name;
+  StateKind stateKind;
+  uint32_t namespaceKind;
+  TypeMeta namespaceType;
+  /// The encoded identity of the whole payload: the value serializer's
+  /// schema id for value / list / map (the latter two composed from their
+  /// elements), the accumulator spill schema for aggregating state.
+  std::string valueSchemaId;
+  /// The user value types in order: one for value and list, [UK, UV] for
+  /// map, none for aggregating state (its value is an opaque row).
+  std::vector<TypeMeta> valueTypes;
+
+  bool operator==(const StateMeta& other) const {
+    return name == other.name && stateKind == other.stateKind &&
+        namespaceKind == other.namespaceKind &&
+        namespaceType == other.namespaceType &&
+        valueSchemaId == other.valueSchemaId && valueTypes == other.valueTypes;
+  }
+  bool operator!=(const StateMeta& other) const {
+    return !(*this == other);
+  }
+
+  static TypeMeta erasedOf(const TypeSerializerPtr& serializer) {
+    return TypeMeta{serializer->schemaId(), serializer->runtimeType()};
+  }
+
+  static StateMeta value(
+      const StateDescriptor& descriptor,
+      const NamespaceSerializer& ns,
+      const TypeSerializerPtr& valueSerializer) {
+    StateMeta meta;
+    meta.name = descriptor.name();
+    meta.stateKind = StateKind::VALUE;
+    meta.namespaceKind = ns.kind();
+    meta.namespaceType = TypeMeta{ns.schemaId(), ns.runtimeType()};
+    meta.valueSchemaId = valueSerializer->schemaId();
+    meta.valueTypes = {erasedOf(valueSerializer)};
+    return meta;
+  }
+
+  static StateMeta list(
+      const StateDescriptor& descriptor,
+      const NamespaceSerializer& ns,
+      const TypeSerializerPtr& elementSerializer) {
+    StateMeta meta;
+    meta.name = descriptor.name();
+    meta.stateKind = StateKind::LIST;
+    meta.namespaceKind = ns.kind();
+    meta.namespaceType = TypeMeta{ns.schemaId(), ns.runtimeType()};
+    meta.valueSchemaId = "list<" + elementSerializer->schemaId() + ">";
+    meta.valueTypes = {erasedOf(elementSerializer)};
+    return meta;
+  }
+
+  static StateMeta map(
+      const StateDescriptor& descriptor,
+      const NamespaceSerializer& ns,
+      const TypeSerializerPtr& userKeySerializer,
+      const TypeSerializerPtr& userValueSerializer) {
+    StateMeta meta;
+    meta.name = descriptor.name();
+    meta.stateKind = StateKind::MAP;
+    meta.namespaceKind = ns.kind();
+    meta.namespaceType = TypeMeta{ns.schemaId(), ns.runtimeType()};
+    meta.valueSchemaId = "map<" + userKeySerializer->schemaId() + "," +
+        userValueSerializer->schemaId() + ">";
+    meta.valueTypes = {
+        erasedOf(userKeySerializer), erasedOf(userValueSerializer)};
+    return meta;
+  }
+
+  static StateMeta aggregating(
+      const StateDescriptor& descriptor,
+      const NamespaceSerializer& ns,
+      const std::string& valueSchemaId) {
+    StateMeta meta;
+    meta.name = descriptor.name();
+    meta.stateKind = StateKind::AGGREGATING;
+    meta.namespaceKind = ns.kind();
+    meta.namespaceType = TypeMeta{ns.schemaId(), ns.runtimeType()};
+    meta.valueSchemaId = valueSchemaId;
+    return meta;
+  }
+};
+
+/// The engine-facing storage behind a logical state: what a backend
+/// creates, registers, snapshots and restores. It holds the state's
+/// immutable meta, runs the namespace check every entry shares, and
+/// carries the checkpoint plane (per key group snapshot, per entry
+/// restore). Typed adapters wrap a storage; the registry holds storages,
+/// never adapters, so a same-name reuse shares one storage and its
+/// entries.
+class StateStorage : public State {
+ public:
+  explicit StateStorage(std::shared_ptr<NamespaceSerializer> nsSerializer)
+      : nsSerializer_(std::move(nsSerializer)) {}
+
+  const StateMeta& metadata() const {
+    return meta_;
+  }
+
+  /// Serializes this state's entries of one key group; the entries come
+  /// out in the storage's stable order so the stream is reproducible.
+  virtual void snapshotKeyGroup(
+      int32_t keyGroupId,
+      CheckpointWriter& writer) = 0;
+
+  /// Restores one entry of the key-group block labeled 'keyGroupId'; the
+  /// implementation fails loud when the restored key does not belong to
+  /// that key group.
+  virtual void restoreEntry(int32_t keyGroupId, CheckpointReader& reader) = 0;
+
+  std::string namespaceSchemaId() const {
+    return nsSerializer_->schemaId();
+  }
+
+ protected:
+  /// The use-time guard of the runtime namespace: the state was created
+  /// under one namespace kind (its serializer's), and a namespace of
+  /// another kind fails here rather than being probed with.
+  void checkNamespace(const Namespace& ns) const {
+    nsSerializer_->check(ns);
+  }
+
+  void setMeta(StateMeta meta) {
+    meta_ = std::move(meta);
+  }
+
+  std::shared_ptr<NamespaceSerializer> nsSerializer_;
+
+ private:
+  StateMeta meta_;
+};
+
 /// Velox-specialized aggregating state: the value is a row of a value
 /// RowContainer whose layout the state derives once from the descriptor's
-/// acc types. On a miss the state materializes a fresh row and initializes
-/// it through the operator-registered callback (the operator wraps
-/// Aggregate::initializeNewGroups over its own aggregates; a batch of misses
-/// initializes through one callback). The state layer has zero dependency on
-/// AggregateInfo: it wires the descriptor's aggregate functions to the
-/// accumulator layout once at creation (see AggregatingStateDescriptor) and
-/// otherwise never calls them; the operator drives addRawInput itself with
-/// its own aggregate metadata, and the state never orchestrates accumulation.
-/// Relevant to Flink AggregatingState.
+/// acc types, plus the operator-owned plain columns the descriptor
+/// declares (a record counter, for instance). On a miss the state
+/// materializes a fresh row, writes the operator columns' declared
+/// initial values and initializes the accumulators through the
+/// operator-registered callback (the operator wraps
+/// Aggregate::initializeNewGroups over its own aggregates; a batch of
+/// misses initializes through one callback). The state layer has zero
+/// dependency on AggregateInfo: it wires the descriptor's aggregate
+/// functions to the accumulator layout once at creation (see
+/// AggregatingStateDescriptor) and otherwise never calls them; the
+/// operator drives addRawInput itself with its own aggregate metadata,
+/// and the state never orchestrates accumulation. Relevant to Flink
+/// AggregatingState.
 ///
 /// The row handles rows()/row() return are opaque to the caller: they go to
 /// the aggregate functions and back to remove(), and are never dereferenced
 /// or inspected through a RowContainer - the storage behind them is the
 /// state's own. A handle stays valid until the next rows()/row() call on
 /// the same state or the next commit()/reclaim() on the backend; a caller
-/// that needs a row across either fetches it again.
+/// that needs a row across either fetches it again. The operator-owned
+/// columns are read and written through the accessors below, by column
+/// index, never through the raw row.
 ///
 /// The API is batch and explicit: keys may repeat (per-row use, 1:1 with the
 /// input rows fed to addRawInput) or be deduplicated (distinct use for join
@@ -111,32 +257,33 @@ void checkEntryKeyGroup(const K& key, int32_t keyGroupId) {
 /// serializer as a runtime object, in the shape of Flink's
 /// createInternalState. Neither an operator nor a backend then depends on a
 /// concrete namespace type at compile time.
-template <typename K>
-class AggregatingState : public State {
+class AggregatingState : public StateStorage {
  public:
+  using StateStorage::StateStorage;
+
   /// Batch lookup of value row handles under namespace 'ns'. outRows[i]
   /// receives the value row for keys[i]; a miss creates a new row in the
   /// value storage, inserts it into the state table, and the batch's new
-  /// rows are initialized together via one descriptor init callback.
-  /// When 'created' is not null, created[i] tells whether this call created
+  /// rows are initialized together via one descriptor init callback. When
+  /// 'created' is not null, created[i] tells whether this call created
   /// the entry of keys[i] (no entry existed before) - what an operator asks
   /// to tell a first sight (+I) from a continuation (-U/+U): a restored
   /// entry exists, and an entry removed earlier is created again on its
   /// next rows(). Both arrays are caller-owned (out parameters, reused
   /// across batches for zero allocation on the hot path).
   virtual void rows(
-      folly::Range<const K*> keys,
+      folly::Range<const LogicalKey*> keys,
       const Namespace& ns,
       char** outRows,
       bool* created) = 0;
 
   /// Single-key lookup, e.g. for timer callbacks. Same miss semantics as
   /// rows().
-  virtual char* row(const K& key, const Namespace& ns) = 0;
+  virtual char* row(const LogicalKey& key, const Namespace& ns) = 0;
 
   /// Drops the entry of (key, ns); a miss is a no-op. Any handle to the
   /// dropped row is invalid afterwards.
-  virtual void remove(const K& key, const Namespace& ns) = 0;
+  virtual void remove(const LogicalKey& key, const Namespace& ns) = 0;
 
   /// The number of operator-owned columns the descriptor declared, in
   /// declaration order; they follow the accumulators in the row.
@@ -156,6 +303,8 @@ class AggregatingState : public State {
 // get() returns std::nullopt on a miss: MapState has no per-type default
 // value to fabricate (Flink throws on a miss for non-nullable types), and
 // a silent UV() would turn misses into wrong data - e.g. a false 0 count.
+// The legacy face, kept for the operators not yet on the typed API (see
+// TypedState.h for the typed one).
 template <typename K, typename N, typename UK, typename UV>
 class MapState : public State {
  public:
@@ -168,15 +317,10 @@ class MapState : public State {
   virtual std::map<UK, UV> entries(const K& key, const N& ns) = 0;
 
   virtual void remove(const K& key, const N& ns, const UK& userKey) = 0;
-
-  virtual MapVectorPtr vectorGet(const K& key, const N& ns) {
-    return nullptr;
-  }
-
-  virtual void vectorPut(const K& key, const N& ns, const MapVectorPtr& vec) {}
 };
 
 // This class is relevant to Flink org.apache.flink.api.common.ListState.
+// The legacy face, kept for the operators not yet on the typed API.
 template <typename K, typename N, typename T>
 class ListState : public State {
  public:
@@ -185,22 +329,21 @@ class ListState : public State {
   virtual void add(const K& key, const N& ns, const T& value) = 0;
 
   virtual void remove(const K& key, const N& ns) = 0;
-
-  virtual ArrayVectorPtr vectorGet(const K& key, const N& ns) {
-    return nullptr;
-  }
-
-  virtual void
-  vectorUpdate(const K& key, const N& ns, const ArrayVectorPtr& vec) {}
-
-  virtual void vectorAdd(const K& key, const N& ns, const ArrayVectorPtr& vec) {
-  }
 };
 
 // This class is relevant to Flink org.apache.flink.api.common.ValueState.
+// The legacy face, kept for the operators not yet on the typed API. V is
+// a nullable pointer type: a miss reads as the null pointer (Flink's
+// null-on-miss), so a scalar V, whose default value would be
+// indistinguishable from a stored zero, is refused at compile time; the
+// typed face (TypedValueState, optional<V>) is where scalars live.
 template <typename K, typename N, typename V>
 class ValueState : public State {
  public:
+  static_assert(
+      std::is_pointer_v<V> || is_shared_ptr_v<V>,
+      "The legacy ValueState requires a nullable pointer value type (a raw or smart pointer): a miss reads as the null pointer; scalar values need the typed TypedValueState<N, V> with optional<V>");
+
   virtual V value(const K& key, const N& ns) = 0;
 
   virtual void update(const K& key, const N& ns, const V& value) = 0;
@@ -209,68 +352,72 @@ class ValueState : public State {
 };
 
 // The engine-facing half of the value / list / map families, the
-// counterpart of the typed interfaces above: the namespace rides the
-// runtime Namespace contract (as AggregatingState's does) and the user
-// values ride type erasure - shared_ptr<void> handles produced and consumed
-// through the descriptor's serializer (TypeSerializer<D>, see
+// counterpart of the typed interfaces in TypedState.h: the namespace rides
+// the runtime Namespace contract (as AggregatingState's does) and the user
+// values ride type erasure - shared_ptr<const void> handles produced and
+// consumed through the descriptor's serializer (TypeSerializer<D>, see
 // serializeTypeErased in TypeSerializer.h) - so a backend creates and
 // serves the storage without knowing the user types at compile time. The
 // typed face hands operators the TypedValueState / TypedListState /
-// TypedMapState adapters over it (TypedState.h). Relevant to Flink's
-// StateTable<K, N, S>, whose S is described at runtime by a serializer.
-// Every storage names the serializer it was created under: an adapter
-// checks it once against its own value type before casting handles.
-template <typename K>
-class ValueStateStorage : public State {
+// TypedMapState adapters over it. Relevant to Flink's StateTable<K, N, S>,
+// whose S is described at runtime by a serializer.
+//
+// The handles are value-semantic: a non-shared_ptr value is boxed into an
+// owning copy, a shared_ptr value shares an immutable value. They are not
+// a mutable lease on stored state - nothing here writes a handle back, and
+// a backend that caches values for write-back needs an explicit
+// mutate / commit interface of its own rather than these handles, unlike
+// AggregatingState's in-place row handles above.
+class ValueStateStorage : public StateStorage {
  public:
-  virtual const TypeSerializerPtr& serializer() const = 0;
+  using StateStorage::StateStorage;
 
-  /// The value under (key, ns) as an erased handle, nullptr on a miss.
   virtual std::shared_ptr<const void> value(
-      const K& key,
+      const LogicalKey& key,
       const Namespace& ns) = 0;
 
   virtual void update(
-      const K& key,
+      const LogicalKey& key,
       const Namespace& ns,
       std::shared_ptr<const void> value) = 0;
 
-  virtual void remove(const K& key, const Namespace& ns) = 0;
+  virtual void remove(const LogicalKey& key, const Namespace& ns) = 0;
 };
 
-template <typename K>
-class ListStateStorage : public State {
+class ListStateStorage : public StateStorage {
  public:
-  virtual const TypeSerializerPtr& serializer() const = 0;
+  using StateStorage::StateStorage;
 
   virtual std::vector<std::shared_ptr<const void>> get(
-      const K& key,
+      const LogicalKey& key,
       const Namespace& ns) = 0;
 
-  virtual void
-  add(const K& key, const Namespace& ns, std::shared_ptr<const void> value) = 0;
+  virtual void add(
+      const LogicalKey& key,
+      const Namespace& ns,
+      std::shared_ptr<const void> value) = 0;
 
-  virtual void remove(const K& key, const Namespace& ns) = 0;
+  virtual void remove(const LogicalKey& key, const Namespace& ns) = 0;
 };
 
-template <typename K>
-class MapStateStorage : public State {
+class MapStateStorage : public StateStorage {
  public:
-  virtual const TypeSerializerPtr& userKeySerializer() const = 0;
+  using StateStorage::StateStorage;
 
-  virtual const TypeSerializerPtr& userValueSerializer() const = 0;
-
-  /// nullptr when no map is stored under (key, ns) or the user key is
-  /// absent. 'userKey' here and in remove() is a lookup handle - the caller
-  /// may pass a view (viewType) that it keeps alive for the call, so the
-  /// storage compares it and never keeps it; put() stores its handle.
-  virtual std::shared_ptr<const void> get(
-      const K& key,
+  /// nullopt when no map is stored under (key, ns) or the user key is
+  /// absent; an engaged (possibly null) handle when the user key is
+  /// present - a null handle is a stored null value, which the typed face
+  /// reports as such. 'userKey' here and in remove() is a lookup handle -
+  /// the caller may pass a view (viewType) that it keeps alive for the
+  /// call, so the storage compares it and never keeps it; put() stores its
+  /// handle.
+  virtual std::optional<std::shared_ptr<const void>> get(
+      const LogicalKey& key,
       const Namespace& ns,
       const std::shared_ptr<const void>& userKey) = 0;
 
   virtual void put(
-      const K& key,
+      const LogicalKey& key,
       const Namespace& ns,
       std::shared_ptr<const void> userKey,
       std::shared_ptr<const void> value) = 0;
@@ -279,10 +426,10 @@ class MapStateStorage : public State {
   /// key serializer's lessTypeErased defines.
   virtual std::vector<
       std::pair<std::shared_ptr<const void>, std::shared_ptr<const void>>>
-  entries(const K& key, const Namespace& ns) = 0;
+  entries(const LogicalKey& key, const Namespace& ns) = 0;
 
   virtual void remove(
-      const K& key,
+      const LogicalKey& key,
       const Namespace& ns,
       const std::shared_ptr<const void>& userKey) = 0;
 };

@@ -14,12 +14,14 @@
  * limitations under the License.
  */
 #include "velox/experimental/stateful/state/RocksDBStateBackend.h"
+
 #include <folly/json/dynamic.h>
 #include <rocksdb/db.h>
 #include <rocksdb/options.h>
 #include <cstdint>
 #include <memory>
 #include <unordered_map>
+#include "velox/common/base/Exceptions.h"
 #include "velox/experimental/stateful/state/RocksDBKeyedStateBackend.h"
 #include "velox/experimental/stateful/state/StateBackend.h"
 
@@ -32,6 +34,16 @@ std::string RocksDBStateBackend::getName() const {
 folly::dynamic RocksDBStateBackend::serialize() const {
   folly::dynamic obj;
   return obj;
+}
+
+std::unique_ptr<KeyedStateBackend>
+RocksDBStateBackend::doCreateKeyedStateBackend(
+    const KeyedStateSpec& /*spec*/,
+    memory::MemoryPool* /*pool*/) const {
+  // The RocksDB engine behind the typed backend is not implemented: a
+  // declared RocksDB backend fails here, at operator initialization, as
+  // the former free factory did - never a silent fall back to the heap.
+  VELOX_UNSUPPORTED("The RocksDB keyed state backend is not implemented");
 }
 
 RocksDBKeyedStateBackendParameters::RocksDBKeyedStateBackendParameters(

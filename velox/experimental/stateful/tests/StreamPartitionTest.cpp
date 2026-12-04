@@ -214,8 +214,7 @@ TEST_F(StreamPartitionTest, carriesRowKindAcrossPartitions) {
 TEST_F(StreamPartitionTest, keyGroupRoutingMatchesStateOwnership) {
   constexpr uint32_t kMaxP = 128;
   constexpr int kNumPartitions = 4;
-  HeapKeyedStateBackend<LogicalKey> backend(
-      {BIGINT()}, kMaxP, 0, kMaxP, pool());
+  HeapKeyedStateBackend backend({BIGINT()}, kMaxP, 0, kMaxP, pool());
   KeySelector selector(backend.keyIndex(), {0});
 
   std::vector<std::optional<int64_t>> values;

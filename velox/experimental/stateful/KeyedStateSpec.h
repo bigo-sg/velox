@@ -43,8 +43,8 @@ namespace facebook::velox::stateful {
 /// aggregation (one constant key): every row shares the backend's one key
 /// row, whose key group is 0, so the operator must run on the subtask that
 /// owns key group 0 - in practice parallelism 1, which the planner decides.
-/// The creation entry (KeyedStateBackendFactory.h) checks this when the
-/// backend is built and fails there otherwise.
+/// The creation entry (StateBackend::createKeyedStateBackend) checks this when
+/// the backend is built and fails there otherwise.
 class KeyedStateSpec : public ISerializable {
  public:
   KeyedStateSpec(

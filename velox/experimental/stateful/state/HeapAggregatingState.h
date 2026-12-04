@@ -59,23 +59,22 @@ namespace facebook::velox::stateful {
 /// The namespace dimension rides the runtime Namespace contract: methods
 /// take the namespace base type, the backend hands the state its namespace
 /// serializer at creation, and the state admits only namespaces of its
-/// serializer's kind (see checkNamespace).
+/// serializer's kind (see StateStorage::checkNamespace).
 ///
 /// Checkpoint layout of one entry's payload: per accumulator one
 /// length-prefixed Presto frame (extractForSpill), then, per operator
 /// column, one raw 8-byte little-endian int64; restore reads the
 /// accumulators back through init + merge and backfills the operator
 /// columns afterwards, and fails loud on trailing bytes.
-/// @param <K> type of key, a StateKey subclass
-template <typename K>
-class HeapAggregatingState : public AggregatingState<K> {
+class HeapAggregatingState : public AggregatingState {
  public:
   HeapAggregatingState(
-      std::shared_ptr<StateTable<K, char*>> stateTable,
+      std::shared_ptr<StateTable<char*>> stateTable,
       const AggregatingStateDescriptor& descriptor,
-      std::shared_ptr<TypeSerializer<K>> keySerializer,
+      std::shared_ptr<TypeSerializer<LogicalKey>> keySerializer,
       std::shared_ptr<NamespaceSerializer> nsSerializer)
-      : stateTable_(std::move(stateTable)),
+      : AggregatingState(std::move(nsSerializer)),
+        stateTable_(std::move(stateTable)),
         valueRows_(std::make_unique<exec::RowContainer>(
             // No key columns: keys live in the backend's key table and the
             // value rows host the accumulators and the operator columns.
@@ -92,8 +91,6 @@ class HeapAggregatingState : public AggregatingState<K> {
         mergeRow_(descriptor.mergeRow()),
         pool_(descriptor.memoryPool()),
         keySerializer_(std::move(keySerializer)),
-        nsSerializer_(std::move(nsSerializer)),
-        nsKind_(nsSerializer_->kind()),
         valueSchemaId_(valueSchemaIdOf(descriptor)),
         operatorColumnInitialValues_(descriptor.operatorColumnInitialValues()) {
     // Wire each aggregate function to its accumulator column: the string
@@ -122,6 +119,7 @@ class HeapAggregatingState : public AggregatingState<K> {
       operatorColumnNullBytes_.push_back(column.nullByte());
       operatorColumnNullMasks_.push_back(column.nullMask());
     }
+    setMeta(StateMeta::aggregating(descriptor, *nsSerializer_, valueSchemaId_));
   }
 
   /// The value schema id of an aggregating state: the accumulator spill
@@ -137,7 +135,7 @@ class HeapAggregatingState : public AggregatingState<K> {
   }
 
   void rows(
-      folly::Range<const K*> keys,
+      folly::Range<const LogicalKey*> keys,
       const Namespace& ns,
       char** outRows,
       bool* created) override {
@@ -166,7 +164,7 @@ class HeapAggregatingState : public AggregatingState<K> {
     }
   }
 
-  char* row(const K& key, const Namespace& ns) override {
+  char* row(const LogicalKey& key, const Namespace& ns) override {
     checkNamespace(ns);
     if (char* value = stateTable_->get(key, ns)) {
       return value;
@@ -185,7 +183,7 @@ class HeapAggregatingState : public AggregatingState<K> {
     return valueRows_.get();
   }
 
-  void remove(const K& key, const Namespace& ns) override {
+  void remove(const LogicalKey& key, const Namespace& ns) override {
     checkNamespace(ns);
     // The accumulator row lives in the value container, not in the state
     // table: return it before dropping the entry (a miss removes nothing).
@@ -227,12 +225,11 @@ class HeapAggregatingState : public AggregatingState<K> {
   // in StateMap does not copy values (see the deep-copy TODO in
   // StateMap::get), so an asynchronous snapshot could observe partially
   // updated values; enabling one requires implementing the value copy
-  // first.
+  // first. The snapshot object releases its version on destruction, so a
+  // serializer that throws mid-loop leaves no open version behind.
   void snapshotKeyGroup(int32_t keyGroupId, CheckpointWriter& writer) override {
     auto& map =
         stateTable_->stateMapForKeyGroup(static_cast<uint32_t>(keyGroupId));
-    // The snapshot object releases its version on destruction (also on an
-    // exception mid-loop).
     auto snapshot = map.createSnapshot();
     const auto countPosition = writer.writeInt32Placeholder();
     int32_t entryCount = 0;
@@ -256,10 +253,12 @@ class HeapAggregatingState : public AggregatingState<K> {
     checkEntryKeyGroup(key, keyGroupId);
     // Decode the payload into one-row intermediate columns, then rebuild the
     // row exactly like a spilled-input merge: construct fresh accumulators,
-    // then merge the intermediates in (there is no byte-level inverse —
-    // accumulator slots hold live objects).
+    // then merge the intermediates in (there is no byte-level inverse -
+    // accumulator slots hold live objects). The operator columns follow
+    // the accumulator frames and are backfilled last.
+    const size_t numAccumulators = valueRows_->accumulators().size();
     std::vector<VectorPtr> columns;
-    columns.reserve(valueRows_->accumulators().size());
+    columns.reserve(numAccumulators);
     size_t offset = 0;
     for (const auto& accumulator : valueRows_->accumulators()) {
       VELOX_CHECK_LE(
@@ -318,27 +317,11 @@ class HeapAggregatingState : public AggregatingState<K> {
     stateTable_->put(key, ns, row);
   }
 
-  std::string namespaceSchemaId() const override {
-    return nsSerializer_->schemaId();
-  }
-
-  std::string valueSchemaId() const override {
+  std::string valueSchemaId() const {
     return valueSchemaId_;
   }
 
  private:
-  /// The use-time guard of the runtime namespace: the state was created
-  /// under one namespace kind (its serializer's), and a namespace of another
-  /// kind fails here rather than being probed with.
-  void checkNamespace(const Namespace& ns) const {
-    VELOX_CHECK_EQ(
-        ns.kind(),
-        nsKind_,
-        "This state holds namespaces of kind {} and cannot take one of kind {}",
-        nsKind_,
-        ns.kind());
-  }
-
   void checkOperatorColumn(int32_t column) const {
     VELOX_CHECK(
         column >= 0 &&
@@ -362,7 +345,7 @@ class HeapAggregatingState : public AggregatingState<K> {
   }
 
   /// Serializes one value row: each accumulator column is extracted into a
-  /// one-row intermediate vector (Accumulator::extractForSpill — the same
+  /// one-row intermediate vector (Accumulator::extractForSpill - the same
   /// extraction spilling uses) and framed as [4-byte little-endian length +
   /// presto-serde bytes], concatenated in accumulator order; then each
   /// operator column as one raw 8-byte little-endian int64.
@@ -400,16 +383,14 @@ class HeapAggregatingState : public AggregatingState<K> {
     return "(" + schema + ")";
   }
 
-  std::shared_ptr<StateTable<K, char*>> stateTable_;
+  std::shared_ptr<StateTable<char*>> stateTable_;
   NamespaceCloneCache nsCache_;
   std::unique_ptr<exec::RowContainer> valueRows_;
   AggregatingStateDescriptor::InitRowsCallback initializeRows_;
   AggregatingStateDescriptor::MergeRowCallback mergeRow_;
   serializer::presto::PrestoVectorSerde serde_;
   memory::MemoryPool* pool_;
-  std::shared_ptr<TypeSerializer<K>> keySerializer_;
-  std::shared_ptr<NamespaceSerializer> nsSerializer_;
-  const uint32_t nsKind_;
+  std::shared_ptr<TypeSerializer<LogicalKey>> keySerializer_;
   const std::string valueSchemaId_;
   // The operator columns: their declared initial values and, per column,
   // the byte offset and null flag inside a value row.
@@ -418,4 +399,5 @@ class HeapAggregatingState : public AggregatingState<K> {
   std::vector<int32_t> operatorColumnNullBytes_;
   std::vector<uint8_t> operatorColumnNullMasks_;
 };
+
 } // namespace facebook::velox::stateful
