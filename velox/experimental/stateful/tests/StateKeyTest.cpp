@@ -19,6 +19,8 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 #include "velox/exec/RowContainer.h"
 #include "velox/exec/VectorHasher.h"
@@ -163,6 +165,41 @@ TEST_F(StateKeyTest, equalValuesInDifferentRowsAreEqual) {
   EXPECT_EQ(keyA.keyGroup(), keyB.keyGroup());
 }
 
+// Standard containers work over the StateKey contract: == and std::hash
+// follow equals()/hash(), so an equal value in another row is the same
+// element, and StateKeyHasher serves any K without its own std::hash.
+TEST_F(StateKeyTest, standardContainersUseTheContract) {
+  auto container = newContainer({BIGINT()});
+  RowContainerKeySchema schema(container.get(), {BIGINT()});
+  constexpr uint32_t kMaxParallelism = 128;
+  auto* rowA = storeRow(container.get(), {bigintValue(42)});
+  auto* rowB = storeRow(container.get(), {bigintValue(42)});
+  auto* rowC = storeRow(container.get(), {bigintValue(43)});
+  RowContainerStateKey keyA(
+      &schema, rowA, expectedHash(schema, rowA), kMaxParallelism);
+  RowContainerStateKey keyB(
+      &schema, rowB, expectedHash(schema, rowB), kMaxParallelism);
+  RowContainerStateKey keyC(
+      &schema, rowC, expectedHash(schema, rowC), kMaxParallelism);
+
+  EXPECT_TRUE(keyA == keyB);
+  EXPECT_FALSE(keyA != keyB);
+  EXPECT_TRUE(keyA != keyC);
+  EXPECT_FALSE(keyA == keyC);
+
+  std::unordered_map<RowContainerStateKey, int> map;
+  map[keyA] = 1;
+  map[keyC] = 3;
+  EXPECT_EQ(2, map.size());
+  EXPECT_EQ(1, map.at(keyB));
+
+  std::unordered_set<RowContainerStateKey, StateKeyHasher> set{
+      keyA, keyB, keyC};
+  EXPECT_EQ(2, set.size());
+  EXPECT_EQ(1, set.count(keyB));
+  EXPECT_EQ(StateKeyHasher{}(keyA), std::hash<RowContainerStateKey>{}(keyB));
+}
+
 TEST_F(StateKeyTest, keyGroupDerivationAndStability) {
   auto container = newContainer({BIGINT()});
   RowContainerKeySchema schema(container.get(), {BIGINT()});
@@ -274,7 +311,43 @@ TEST_F(StateKeyTest, crossSchemaKeysNeverEqual) {
 TEST(VoidNamespaceTest, singleton) {
   EXPECT_EQ(&VoidNamespace::instance(), &VoidNamespace::instance());
   EXPECT_EQ(VoidNamespace::instance().hash(), 0);
+  EXPECT_EQ(kVoidNamespaceKind, VoidNamespace::instance().kind());
   EXPECT_TRUE(VoidNamespace::instance().equals(VoidNamespace::instance()));
+}
+
+// A namespace of another kind, as a window namespace will be: equality
+// goes through kind(), so the void namespace tells it apart without knowing
+// its type, and namespaces of one kind compare their own payload.
+namespace {
+struct WindowNamespaceForTest : Namespace {
+  explicit WindowNamespaceForTest(int64_t window) : window(window) {}
+
+  bool equals(const Namespace& other) const override {
+    return other.kind() == kind() &&
+        static_cast<const WindowNamespaceForTest&>(other).window == window;
+  }
+
+  uint64_t hash() const override {
+    return static_cast<uint64_t>(window);
+  }
+
+  uint32_t kind() const override {
+    return kWindowNamespaceKindForTest;
+  }
+
+  static constexpr uint32_t kWindowNamespaceKindForTest = 2;
+  int64_t window;
+};
+} // namespace
+
+TEST(VoidNamespaceTest, equalityIsByKind) {
+  const VoidNamespace& voidNs = VoidNamespace::instance();
+  const WindowNamespaceForTest window7(7);
+  EXPECT_NE(voidNs.kind(), window7.kind());
+  EXPECT_FALSE(voidNs.equals(window7));
+  EXPECT_FALSE(window7.equals(voidNs));
+  EXPECT_TRUE(window7.equals(WindowNamespaceForTest(7)));
+  EXPECT_FALSE(window7.equals(WindowNamespaceForTest(8)));
 }
 
 class RowContainerStateKeySerializerTest : public StateKeyTest {};

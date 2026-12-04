@@ -15,8 +15,10 @@
  */
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <vector>
 #include "velox/exec/RowContainer.h"
 #include "velox/type/FloatingPointUtil.h"
@@ -47,6 +49,27 @@ class StateKey {
   /// maxParallelism is unchanged. Used by shuffle, probe, snapshot and
   /// restore, which all share the same hash.
   virtual uint32_t keyGroup() const = 0;
+
+  /// Standard-container support over the contract above: == and != for
+  /// std::find and friends, the StateKeyHasher below for std::unordered_map
+  /// / std::unordered_set over any K. Every StateKey subtype inherits them;
+  /// a subtype additionally specializes std::hash for itself (as
+  /// RowContainerStateKey does below) so a standard container keyed on it
+  /// also works with its default hash.
+  friend bool operator==(const StateKey& a, const StateKey& b) {
+    return a.equals(b);
+  }
+  friend bool operator!=(const StateKey& a, const StateKey& b) {
+    return !a.equals(b);
+  }
+};
+
+/// Hash over the StateKey contract, for standard containers keyed on any K
+/// without naming K's own std::hash: std::unordered_map<K, V, StateKeyHasher>.
+struct StateKeyHasher {
+  size_t operator()(const StateKey& key) const {
+    return key.hash();
+  }
 };
 
 /// Per-operator description of the key row layout: the key RowContainer plus
@@ -233,3 +256,13 @@ inline void checkStateKeyTypes(const std::vector<TypePtr>& keyTypes) {
 }
 
 } // namespace facebook::velox::stateful
+
+/// The default hash of a standard container keyed on the heap's key type
+/// (std::unordered_map<RowContainerStateKey, V>), over the same contract.
+template <>
+struct std::hash<facebook::velox::stateful::RowContainerStateKey> {
+  size_t operator()(
+      const facebook::velox::stateful::RowContainerStateKey& key) const {
+    return key.hash();
+  }
+};
