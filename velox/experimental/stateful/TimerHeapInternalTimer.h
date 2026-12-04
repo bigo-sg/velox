@@ -18,6 +18,8 @@
 
 #include "velox/common/base/BitUtil.h"
 
+#include <functional>
+
 namespace facebook::velox::stateful {
 
 // This class is relevant to Flink InternalTimerServiceImpl.
@@ -61,7 +63,7 @@ class TimerHeapInternalTimer {
 template <typename K, typename N>
 struct HeapTimerHasher {
   size_t operator()(const TimerHeapInternalTimer<K, N>& a) const {
-    return bits::hashMix(a.timestamp(), a.key());
+    return bits::hashMix(a.timestamp(), std::hash<K>{}(a.key()));
   }
 };
 

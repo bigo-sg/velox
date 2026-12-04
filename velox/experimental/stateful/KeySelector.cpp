@@ -21,37 +21,33 @@
 #include "velox/experimental/stateful/window/WindowPartitionFunction.h"
 
 namespace facebook::velox::stateful {
+template <typename K>
+KeySelector<K>::~KeySelector() = default;
 
-KeySelector::~KeySelector() = default;
-
-KeySelector::KeySelector(
-    KeyIndex& keyIndex,
+template <typename K>
+KeySelector<K>::KeySelector(
+    KeyIndex<K>& keyIndex,
     std::vector<column_index_t> keyChannels)
     : keyIndex_(&keyIndex), keyChannels_(std::move(keyChannels)) {
-  VELOX_CHECK(!keyChannels_.empty(), "KeySelector requires a key channel");
   VELOX_CHECK_EQ(
       keyChannels_.size(),
-      keyIndex.keySchema()->keyTypes().size(),
-      "One key channel per key column of the bound key table is required");
-  // This selector's own probe scratch; it references the table's hashers,
-  // so it is created by the table and dies with this selector.
-  lookup_ = keyIndex.newLookup();
+      keyIndex.keyTypes().size(),
+      "One key channel per key column of the bound key index is required");
 }
 
-void KeySelector::probe(const RowVectorPtr& input) {
+template <typename K>
+void KeySelector<K>::probe(const RowVectorPtr& input) {
   const auto numInput = input->size();
-  lastNumInput_ = numInput;
-  distinctValid_ = false;
-
+  probed_ = true;
+  groupRowsValid_ = false;
   if (numInput == 0) {
-    stableHashes_.resize(0);
+    result_.clear();
     keys_.clear();
-    probed_ = true;
     return;
   }
 
-  // Key-only view of the input: the bound table's hashers read sequential
-  // channels, so every client feeds the same shape.
+  // Key-only view of the input: the bound index reads sequential channels,
+  // so every client feeds the same shape.
   std::vector<VectorPtr> keyChildren;
   keyChildren.reserve(keyChannels_.size());
   for (auto channel : keyChannels_) {
@@ -60,79 +56,62 @@ void KeySelector::probe(const RowVectorPtr& input) {
     keyChildren.push_back(
         BaseVector::loadedVectorShared(input->childAt(channel)));
   }
-  keyIndex_->probe(std::move(keyChildren), *lookup_, stableHashes_);
-
+  keyIndex_->probe(numInput, std::move(keyChildren), result_);
   keys_.clear();
   keys_.reserve(numInput);
   for (vector_size_t row = 0; row < numInput; ++row) {
-    keys_.emplace_back(
-        keyIndex_->keySchema(),
-        lookup_->hits[row],
-        stableHashes_[row],
-        keyIndex_->maxParallelism());
+    keys_.push_back(result_.distinctKeys[result_.distinctOf[row]]);
   }
-  probed_ = true;
 }
 
-std::shared_ptr<RowContainerStateKeySerializer> KeySelector::keySerializer() {
-  return keyIndex_->keySerializer();
-}
-
-folly::Range<const RowContainerStateKey*> KeySelector::keys() const {
+template <typename K>
+folly::Range<const K*> KeySelector<K>::keys() const {
   VELOX_CHECK(probed_, "probe() must be called before keys()");
-  return folly::Range<const RowContainerStateKey*>(keys_.data(), keys_.size());
+  return folly::Range<const K*>(keys_.data(), keys_.size());
 }
 
-folly::Range<const RowContainerStateKey*> KeySelector::distinctKeys() const {
-  ensureDistinct();
-  return folly::Range<const RowContainerStateKey*>(
-      distinctKeys_.data(), distinctKeys_.size());
+template <typename K>
+folly::Range<const K*> KeySelector<K>::distinctKeys() const {
+  VELOX_CHECK(probed_, "probe() must be called before distinctKeys()");
+  return folly::Range<const K*>(
+      result_.distinctKeys.data(), result_.distinctKeys.size());
 }
 
-const std::vector<SelectivityVector>& KeySelector::groupRows() const {
-  ensureDistinct();
+template <typename K>
+folly::Range<const vector_size_t*> KeySelector<K>::distinctOf() const {
+  VELOX_CHECK(probed_, "probe() must be called before distinctOf()");
+  return folly::Range<const vector_size_t*>(
+      result_.distinctOf.data(), result_.distinctOf.size());
+}
+
+template <typename K>
+folly::Range<const vector_size_t*> KeySelector<K>::repRow() const {
+  VELOX_CHECK(probed_, "probe() must be called before repRow()");
+  return folly::Range<const vector_size_t*>(
+      result_.repRow.data(), result_.repRow.size());
+}
+
+template <typename K>
+const std::vector<SelectivityVector>& KeySelector<K>::groupRows() const {
+  VELOX_CHECK(probed_, "probe() must be called before groupRows()");
+  if (!groupRowsValid_) {
+    ensureGroupRows();
+  }
   return groupRows_;
 }
 
-folly::Range<const vector_size_t*> KeySelector::newGroups() const {
-  VELOX_CHECK(probed_, "probe() must be called before newGroups()");
-  return folly::Range<const vector_size_t*>(
-      lookup_->newGroups.data(), lookup_->newGroups.size());
-}
-
-const RowContainerKeySchema* KeySelector::schema() const {
-  return keyIndex_->keySchema();
-}
-
-void KeySelector::ensureDistinct() const {
-  VELOX_CHECK(probed_, "probe() must be called before distinctKeys()");
-  if (distinctValid_) {
-    return;
-  }
-  distinctKeys_.clear();
+template <typename K>
+void KeySelector<K>::ensureGroupRows() const {
   groupRows_.clear();
-  rowToDistinct_.clear();
-  for (vector_size_t row = 0; row < lastNumInput_; ++row) {
-    // Rows with equal user keys share one group row in the key RowContainer
-    // (allowDuplicates is false and row pointers are stable), so the row
-    // pointer is a faithful identity for deduplication.
-    char* groupRow = lookup_->hits[row];
-    auto [iter, inserted] = rowToDistinct_.emplace(
-        groupRow, static_cast<vector_size_t>(distinctKeys_.size()));
-    if (inserted) {
-      distinctKeys_.emplace_back(
-          keyIndex_->keySchema(),
-          groupRow,
-          stableHashes_[row],
-          keyIndex_->maxParallelism());
-      groupRows_.emplace_back(lastNumInput_, false);
-    }
-    groupRows_[iter->second].setValid(row, true);
+  groupRows_.assign(
+      result_.distinctKeys.size(), SelectivityVector(result_.numInput, false));
+  for (vector_size_t row = 0; row < result_.numInput; ++row) {
+    groupRows_[result_.distinctOf[row]].setValid(row, true);
   }
   for (auto& rows : groupRows_) {
     rows.updateBounds();
   }
-  distinctValid_ = true;
+  groupRowsValid_ = true;
 }
 
 // -----------------------------------------------------------------------------
@@ -140,7 +119,8 @@ void KeySelector::ensureDistinct() const {
 // once the stateful operators migrate to probe().
 // -----------------------------------------------------------------------------
 
-KeySelector::KeySelector(
+template <typename K>
+KeySelector<K>::KeySelector(
     std::unique_ptr<core::PartitionFunction> partitionFunction,
     memory::MemoryPool* pool,
     int numPartitions)
@@ -148,7 +128,8 @@ KeySelector::KeySelector(
       pool_(pool),
       numPartitions_(numPartitions) {}
 
-std::map<int64_t, RowVectorPtr> KeySelector::partition(
+template <typename K>
+std::map<int64_t, RowVectorPtr> KeySelector<K>::partition(
     const RowVectorPtr& input) {
   if (numPartitions_ == 1) {
     return std::map<int64_t, RowVectorPtr>{{0, input}};
@@ -215,7 +196,8 @@ std::map<int64_t, RowVectorPtr> KeySelector::partition(
 
 // These methods are copied from LocalPartition.cpp, maybe we can refactor
 // them to reuse the code in LocalPartition.cpp.
-void KeySelector::prepareForInput(const RowVectorPtr& input) {
+template <typename K>
+void KeySelector<K>::prepareForInput(const RowVectorPtr& input) {
   // Lazy vectors must be loaded or processed to ensure the late materialized in
   // order.
   for (auto& child : input->children()) {
@@ -223,17 +205,20 @@ void KeySelector::prepareForInput(const RowVectorPtr& input) {
   }
 }
 
-void KeySelector::allocateIndexBuffers(
+template <typename K>
+void KeySelector<K>::allocateIndexBuffers(
     const std::map<int64_t, vector_size_t>& numOfKeys,
     std::map<int64_t, BufferPtr>& keyToIndexBuffers,
     std::map<int64_t, vector_size_t*>& keyToRawIndices) {
   for (auto& [key, num] : numOfKeys) {
     keyToIndexBuffers[key] = allocateIndices(num, pool_);
-    keyToRawIndices[key] = keyToIndexBuffers[key]->asMutable<vector_size_t>();
+    keyToRawIndices[key] =
+        keyToIndexBuffers[key]->template asMutable<vector_size_t>();
   }
 }
 
-RowVectorPtr KeySelector::wrapChildren(
+template <typename K>
+RowVectorPtr KeySelector<K>::wrapChildren(
     const RowVectorPtr& input,
     vector_size_t size,
     const BufferPtr& indices) {
@@ -260,5 +245,9 @@ RowVectorPtr KeySelector::wrapChildren(
   result->updateContainsLazyNotLoaded();
   return result;
 }
+
+// The stateful operators' key type today; a backend with another key
+// representation instantiates the selector for its own K where it is used.
+template class KeySelector<RowContainerStateKey>;
 
 } // namespace facebook::velox::stateful

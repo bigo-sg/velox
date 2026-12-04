@@ -263,14 +263,16 @@ StatefulOperatorPtr StatefulPlanner::transformStreamJoinOperator(
       transformOperator(joinNode->sources()[1]);
   std::unique_ptr<exec::Operator> probe = transformOperator(joinNode->probe());
 
-  std::unique_ptr<KeySelector> leftKeySelector = std::make_unique<KeySelector>(
-      joinNode->leftPartFuncSpec()->create(INT_MAX, false),
-      probe->pool(),
-      joinNode->numPartitions());
-  std::unique_ptr<KeySelector> rightKeySelector = std::make_unique<KeySelector>(
-      joinNode->rightPartFuncSpec()->create(INT_MAX, false),
-      probe->pool(),
-      joinNode->numPartitions());
+  std::unique_ptr<KeySelector<RowContainerStateKey>> leftKeySelector =
+      std::make_unique<KeySelector<RowContainerStateKey>>(
+          joinNode->leftPartFuncSpec()->create(INT_MAX, false),
+          probe->pool(),
+          joinNode->numPartitions());
+  std::unique_ptr<KeySelector<RowContainerStateKey>> rightKeySelector =
+      std::make_unique<KeySelector<RowContainerStateKey>>(
+          joinNode->rightPartFuncSpec()->create(INT_MAX, false),
+          probe->pool(),
+          joinNode->numPartitions());
 
   return std::make_unique<StreamJoin>(
       std::move(left),
@@ -299,24 +301,12 @@ StatefulOperatorPtr StatefulPlanner::transformStreamWindowJoinOperator(
       transformOperator(joinNode->sources()[1]);
   std::unique_ptr<exec::Operator> probe = transformOperator(joinNode->probe());
 
-  std::unique_ptr<KeySelector> leftKeySelector = std::make_unique<KeySelector>(
-      joinNode->leftPartFuncSpec()->create(INT_MAX, false),
-      probe->pool(),
-      joinNode->numPartitions());
-  std::unique_ptr<KeySelector> rightKeySelector = std::make_unique<KeySelector>(
-      joinNode->rightPartFuncSpec()->create(INT_MAX, false),
-      probe->pool(),
-      joinNode->numPartitions());
-
   return std::make_unique<WindowJoin>(
       std::move(left),
       std::move(right),
-      std::move(leftKeySelector),
-      std::move(rightKeySelector),
       std::move(probe),
       std::move(targets),
-      joinNode->leftWindowEndIndex(),
-      joinNode->rightWindowEndIndex());
+      std::move(joinNode));
 }
 
 StatefulOperatorPtr StatefulPlanner::transformStreamWindowAggregationOperator(
@@ -331,12 +321,14 @@ StatefulOperatorPtr StatefulPlanner::transformStreamWindowAggregationOperator(
 
   auto op = transformOperator(windowAggNode->aggregation());
 
-  std::unique_ptr<KeySelector> keySelector = std::make_unique<KeySelector>(
-      windowAggNode->keySelectorSpec()->create(INT_MAX, true), op->pool());
-  std::unique_ptr<KeySelector> keySelectorForSliceAssigner =
-      std::make_unique<KeySelector>(
-          windowAggNode->sliceAssignerSpec()->create(INT_MAX, true),
-          op->pool());
+  std::unique_ptr<KeySelector<RowContainerStateKey>> keySelector =
+      std::make_unique<KeySelector<RowContainerStateKey>>(
+          windowAggNode->keySelectorSpec()->create(INT_MAX, true), op->pool());
+  std::unique_ptr<KeySelector<RowContainerStateKey>>
+      keySelectorForSliceAssigner =
+          std::make_unique<KeySelector<RowContainerStateKey>>(
+              windowAggNode->sliceAssignerSpec()->create(INT_MAX, true),
+              op->pool());
   std::unique_ptr<SliceAssigner> sliceAssigner =
       std::make_unique<SliceAssigner>(
           std::move(keySelectorForSliceAssigner),
@@ -384,10 +376,13 @@ StatefulOperatorPtr StatefulPlanner::transformGroupWindowAggregationOperator(
 
   auto op = transformOperator(windowAggNode->aggregation());
 
-  std::unique_ptr<KeySelector> keySelector = std::make_unique<KeySelector>(
-      windowAggNode->keySelectorSpec()->create(INT_MAX, true), op->pool());
-  std::unique_ptr<KeySelector> sliceAssigner = std::make_unique<KeySelector>(
-      windowAggNode->sliceAssignerSpec()->create(INT_MAX, true), op->pool());
+  std::unique_ptr<KeySelector<RowContainerStateKey>> keySelector =
+      std::make_unique<KeySelector<RowContainerStateKey>>(
+          windowAggNode->keySelectorSpec()->create(INT_MAX, true), op->pool());
+  std::unique_ptr<KeySelector<RowContainerStateKey>> sliceAssigner =
+      std::make_unique<KeySelector<RowContainerStateKey>>(
+          windowAggNode->sliceAssignerSpec()->create(INT_MAX, true),
+          op->pool());
   std::unique_ptr<SliceAssigner> windowAssigner =
       std::make_unique<SliceAssigner>(
           std::move(sliceAssigner),
@@ -422,8 +417,9 @@ StatefulOperatorPtr StatefulPlanner::transformStreamRankOperator(
 
   auto op = transformOperator(rankNode->ranker());
 
-  std::unique_ptr<KeySelector> keySelector = std::make_unique<KeySelector>(
-      rankNode->keySelectorSpec()->create(INT_MAX, true), op->pool());
+  std::unique_ptr<KeySelector<RowContainerStateKey>> keySelector =
+      std::make_unique<KeySelector<RowContainerStateKey>>(
+          rankNode->keySelectorSpec()->create(INT_MAX, true), op->pool());
 
   return std::make_unique<StreamKeyedOperator>(
       std::move(op), std::move(keySelector), std::move(targets));
@@ -684,8 +680,8 @@ std::unique_ptr<exec::Operator> StatefulPlanner::transformOperator(
       auto topNNode =
           std::dynamic_pointer_cast<const StreamTopNNode>(planNode)) {
     auto op = transformOperator(topNNode->topN());
-    std::shared_ptr<KeySelector> sortKeySelector =
-        std::make_shared<KeySelector>(
+    std::shared_ptr<KeySelector<RowContainerStateKey>> sortKeySelector =
+        std::make_shared<KeySelector<RowContainerStateKey>>(
             topNNode->sortKeySelectorSpec()->create(INT_MAX, true), op->pool());
     return std::make_unique<AppendOnlyTopNRanker>(
         nextOperatorId(),

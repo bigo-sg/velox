@@ -155,9 +155,11 @@ StreamElementPtr StatefulTask::next(ContinueFuture* future, int32_t& retCode) {
       if (pendings_.empty()) {
         if (operatorChain_->isFinished()) {
           operatorChain_->finish();
-          finish();
-          // finish may trigger window flush and generate output.
+          // finish may trigger a window flush and generate output; drain it
+          // before tearing the task down, and only finish once nothing is
+          // pending.
           if (pendings_.empty()) {
+            finish();
             retCode = 1;
             return nullptr;
           }
