@@ -39,7 +39,7 @@ class GroupWindowAggregator : public StatefulOperator,
       // TODO: maybe need to make GroupWindowAssigner a template parameter.
       std::shared_ptr<GroupWindowAssigner<TimeWindow>> windowAssigner,
       std::vector<std::unique_ptr<StatefulOperator>> targets,
-      std::unique_ptr<KeySelector<RowContainerStateKey>> keySelector,
+      std::unique_ptr<KeySelector> keySelector,
       std::unique_ptr<SliceAssigner> sliceAssigner,
       int64_t allowedLateness,
       bool produceUpdates,
@@ -133,7 +133,7 @@ class GroupWindowAggregator : public StatefulOperator,
 
   std::shared_ptr<GroupWindowAssigner<TimeWindow>> windowAssigner_;
   std::unique_ptr<WindowProcessFunction<TimeWindow>> windowFunction_;
-  std::unique_ptr<KeySelector<RowContainerStateKey>> keySelector_;
+  std::unique_ptr<KeySelector> keySelector_;
   std::unique_ptr<SliceAssigner> sliceAssigner_;
   const int64_t allowedLateness_;
   const bool produceUpdates_;

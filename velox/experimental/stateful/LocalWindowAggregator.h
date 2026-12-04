@@ -31,7 +31,7 @@ class LocalWindowAggregator : public StatefulOperator {
   LocalWindowAggregator(
       std::unique_ptr<exec::Operator> op,
       std::vector<std::unique_ptr<StatefulOperator>> targets,
-      std::unique_ptr<KeySelector<RowContainerStateKey>> keySelector,
+      std::unique_ptr<KeySelector> keySelector,
       std::unique_ptr<SliceAssigner> sliceAssigner,
       const int64_t windowInterval,
       const bool useDayLightSaving,
@@ -55,7 +55,7 @@ class LocalWindowAggregator : public StatefulOperator {
   void processWatermarkInternal(int64_t timestamp);
   RowVectorPtr addWindowEndToVector(RowVectorPtr vector, int64_t sliceEnd);
 
-  std::unique_ptr<KeySelector<RowContainerStateKey>> keySelector_;
+  std::unique_ptr<KeySelector> keySelector_;
   std::unique_ptr<SliceAssigner> sliceAssigner_;
   WindowBufferPtr windowBuffer_;
   const int64_t windowInterval_;

@@ -32,7 +32,7 @@ class AppendOnlyTopNRanker : public exec::Operator,
       exec::DriverCtx* driverCtx,
       const std::shared_ptr<const core::PlanNode>& rankNode,
       std::unique_ptr<exec::Operator> veloxRanker,
-      std::shared_ptr<KeySelector<RowContainerStateKey>> sortKeySelector,
+      std::shared_ptr<KeySelector> sortKeySelector,
       // RankType rankType,
       // RankRange rankRange,
       bool generateUpdateBefore,
@@ -67,7 +67,7 @@ class AppendOnlyTopNRanker : public exec::Operator,
 
  private:
   std::unique_ptr<exec::Operator> veloxRanker_;
-  std::shared_ptr<KeySelector<RowContainerStateKey>> sortKeySelector_;
+  std::shared_ptr<KeySelector> sortKeySelector_;
   std::shared_ptr<MapState<uint32_t, int, uint32_t, RowVectorPtr>> dataState_;
   // RankType rankType_;
   // RankRange rankRange_;

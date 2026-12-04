@@ -25,7 +25,7 @@ namespace facebook::velox::stateful {
 class SliceAssigner {
  public:
   SliceAssigner(
-      std::unique_ptr<KeySelector<RowContainerStateKey>> keySelector,
+      std::unique_ptr<KeySelector> keySelector,
       int64_t size,
       int64_t step,
       int64_t offset,
@@ -43,7 +43,7 @@ class SliceAssigner {
   int64_t getSliceEndInterval();
 
  private:
-  const std::unique_ptr<KeySelector<RowContainerStateKey>> keySelector_;
+  const std::unique_ptr<KeySelector> keySelector_;
   const int64_t size_;
   const int64_t step_;
   const int64_t offset_;

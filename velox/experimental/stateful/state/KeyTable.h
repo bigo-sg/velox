@@ -17,6 +17,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -29,9 +30,9 @@
 #include "velox/common/memory/RawVector.h"
 #include "velox/exec/HashTable.h"
 #include "velox/exec/VectorHasher.h"
+#include "velox/experimental/stateful/state/KeyColumnCodec.h"
 #include "velox/experimental/stateful/state/KeyIndex.h"
 #include "velox/experimental/stateful/state/KeyRowLifecycleObserver.h"
-#include "velox/experimental/stateful/state/KeySerializer.h"
 #include "velox/experimental/stateful/state/StateKey.h"
 #include "velox/type/Type.h"
 #include "velox/vector/BaseVector.h"
@@ -40,14 +41,100 @@
 
 namespace facebook::velox::stateful {
 
+/// The heap's LogicalKeyOps: the physical key is one row of the key table's
+/// RowContainer, so a handle is that row's address. Equality is the exact
+/// column-wise comparison of RowContainerKeySchema (hash only buckets, so
+/// distinct keys never merge, not even under hash collisions); serde goes
+/// through the column codec and decode re-interns the decoded columns
+/// through the table's probe door, so a restored key and a runtime-probed
+/// key of the same value are the same row. Column reads extract from the
+/// container. The row is pinned by the table's entry reference count, so
+/// materializing is a no-op ownership-wise.
+class HeapLogicalKeyOps : public LogicalKeyOps {
+ public:
+  /// 'probe' is the owning table's restore door: one-row key columns in,
+  /// the interned row's LogicalKey out.
+  using Probe = std::function<LogicalKey(std::vector<VectorPtr> keyColumns)>;
+
+  HeapLogicalKeyOps(
+      const RowContainerKeySchema* schema,
+      memory::MemoryPool* pool,
+      Probe probe)
+      : schema_(schema),
+        codec_(schema->keyTypes(), pool),
+        probe_(std::move(probe)) {}
+
+  bool equalHandles(const void* lhs, const void* rhs) const override {
+    return schema_->rowsEqual(
+        static_cast<const char*>(lhs), static_cast<const char*>(rhs));
+  }
+
+  std::string serialize(const void* handle) const override {
+    return codec_.encodeContainerRow(
+        static_cast<const char*>(handle), schema_->container());
+  }
+
+  LogicalKey deserialize(std::string_view bytes) const override {
+    return probe_(codec_.decodeToColumns(bytes));
+  }
+
+  void extractKeyColumn(
+      folly::Range<const LogicalKey*> keys,
+      folly::Range<const vector_size_t*> rowNumbers,
+      column_index_t keyColumn,
+      vector_size_t resultOffset,
+      const VectorPtr& result) const override {
+    // The container extracts over an array of row pointers; the heap's
+    // handles are this table's own rows, so the array is the keys, in
+    // order. The container indexes rows[rowNumber] without a bounds check
+    // (a negative position it turns into null itself), so a position past
+    // the end would read a foreign pointer and crash: checked here, once
+    // per call, against the key count.
+    for (auto rowNumber : rowNumbers) {
+      VELOX_CHECK(
+          rowNumber < static_cast<vector_size_t>(keys.size()),
+          "extractKeyColumn position {} is past the end of the keys ({})",
+          rowNumber,
+          keys.size());
+    }
+    raw_vector<const char*> rows;
+    rows.resize(keys.size());
+    for (size_t i = 0; i < keys.size(); ++i) {
+      VELOX_CHECK(
+          keys[i].ops() == this,
+          "extractKeyColumn received a key of another key space");
+      rows[i] = static_cast<const char*>(keys[i].handle());
+    }
+    schema_->container()->extractColumn(
+        const_cast<char**>(rows.data()),
+        rowNumbers,
+        static_cast<int32_t>(keyColumn),
+        resultOffset,
+        result);
+  }
+
+  OwnedLogicalKey materialize(const LogicalKey& key) const override {
+    // The row is the table's and pinned by entry reference count: nothing
+    // to own.
+    return OwnedLogicalKey(key, nullptr);
+  }
+
+ private:
+  const RowContainerKeySchema* schema_;
+  const KeyColumnCodec codec_;
+  const Probe probe_;
+};
+
 /// The heap backend's key table: one native hash table groupProbe path
 /// over the user key columns, the stable hash chain that defines key
-/// identity (hash / key group), the key RowContainer, and the key
-/// serializer over it. The hash is used only for bucketing; after a hash
-/// hit the exact key is compared (RowContainer equals), so distinct keys
-/// never merge, not even under hash collisions - the same grouping
+/// identity (hash / key group), the key RowContainer, the key ops and the
+/// key serializer over it. The hash is used only for bucketing; after a
+/// hash hit the exact key is compared (RowContainer equals), so distinct
+/// keys never merge, not even under hash collisions - the same grouping
 /// semantics as batch HashAggregation.
 ///
+/// Every key the table hands out is a LogicalKey over a row of its
+/// container (the handle is the row address), carrying the table's ops.
 /// The key rows carry one trailing BIGINT column after the key columns:
 /// the number of state entries referencing the row across all states of
 /// the backend. The column is outside the hashers, so it never enters
@@ -59,12 +146,12 @@ namespace facebook::velox::stateful {
 /// the row at the next one.
 ///
 /// Owned by the state backend for its lifetime. KeySelectors bind to it
-/// through KeyIndex<RowContainerStateKey>; each client's probe scratch (the
-/// lookup, the stable hashes, the row-to-distinct map) lives in that
-/// client's ProbeResult, so several clients probe the same table without
-/// disturbing each other, and the table itself holds no per-client state.
-/// Restore probes through probeKey() on the table's private lookup, so it
-/// never disturbs any client's results either.
+/// as the backend's KeyIndex; each client's probe scratch (the lookup, the
+/// stable hashes, the row-to-distinct map) lives in that client's
+/// ProbeResult, so several clients probe the same table without disturbing
+/// each other, and the table itself holds no per-client state. Restore
+/// probes through probeKey() on the table's private lookup, so it never
+/// disturbs any client's results either.
 ///
 /// An empty key type set declares global state, the way Flink keys windowAll
 /// and keyless aggregation to one constant key (NullByteKeySelector /
@@ -74,18 +161,17 @@ namespace facebook::velox::stateful {
 /// reclaimed - and the key serializer writes an empty key. The operator
 /// runs where key group 0 lives, which in practice means parallelism 1,
 /// decided by the planner as in Flink; the creation entry
-/// (KeyedStateBackendFactory.h) rejects a global key set on a subtask that
-/// does not own key group 0.
-class KeyTable : public KeyIndex<RowContainerStateKey>,
-                 public KeyRowLifecycleObserver<RowContainerStateKey> {
+/// (StateBackend::createKeyedStateBackend) rejects a global key set on a
+/// subtask that does not own key group 0.
+class KeyTable : public KeyIndex, public KeyRowLifecycleObserver {
  public:
   /// 'keyTypes' are the key column types as declared by the plan, empty
   /// for global state (see the class comment); the container, the hash
   /// table, the hashers and the schema are built here, at construction, so
   /// keys can be restored (through keySerializer()) before the first input
-  /// arrives. 'maxParallelism' feeds StateKey::keyGroup() = hash %
-  /// maxParallelism and must be the same in every place that derives key
-  /// groups (shuffle, probe, snapshot, restore).
+  /// arrives. 'maxParallelism' feeds keyGroup() = hash % maxParallelism and
+  /// must be the same in every place that derives key groups (shuffle,
+  /// probe, snapshot, restore).
   KeyTable(
       std::vector<TypePtr> keyTypes,
       uint32_t maxParallelism,
@@ -142,13 +228,17 @@ class KeyTable : public KeyIndex<RowContainerStateKey>,
       }
     }
     schema_ = std::make_unique<RowContainerKeySchema>(rows, keyTypes_);
-    // The serializer probes restored keys back through this table and must
-    // not outlive it; ownership here makes that a structural guarantee for
-    // every copy handed out.
-    keySerializer_ = std::make_shared<RowContainerStateKeySerializer>(
+    // The ops and the serializer bind the schema and re-probe restored keys
+    // through this table; ownership here makes it a structural guarantee
+    // that no key outlives its ops. Declared after the schema they read.
+    ops_ = std::make_unique<HeapLogicalKeyOps>(
         schema_.get(), pool_, [this](std::vector<VectorPtr> keyColumns) {
           return probeKey(std::move(keyColumns));
         });
+    // The key schema id: this backend's key format plus the logical key
+    // types, so a stream of another key space is rejected at restore.
+    keySerializer_ = std::make_unique<LogicalKeySerializer>(
+        ops_.get(), "row(" + joinKeyTypes() + ")");
     // The restore door's private lookup; references the table's hashers
     // (the GroupingSet wiring), so the table outlives it by declaration
     // order. In the global mode there are no hashers to reference.
@@ -156,11 +246,11 @@ class KeyTable : public KeyIndex<RowContainerStateKey>,
         hashTable_ ? hashTable_->hashers() : noHashers_, pool_);
   }
 
-  // KeyIndex<RowContainerStateKey>:
+  // KeyIndex:
   void probe(
       vector_size_t numInput,
       std::vector<VectorPtr> keyColumns,
-      ProbeResult<RowContainerStateKey>& out) override {
+      ProbeResult& out) override {
     auto& scratch = scratchOf(out);
     out.clear();
     out.numInput = numInput;
@@ -168,8 +258,8 @@ class KeyTable : public KeyIndex<RowContainerStateKey>,
       // Global state: every row is a direct hit on the one key row, with
       // the constant hash and key group - one distinct key for the batch.
       if (numInput > 0) {
-        out.distinctKeys.emplace_back(
-            schema_.get(), globalRow_, 0, maxParallelism_);
+        // Hash 0 and key group 0, like the restore door.
+        out.distinctKeys.emplace_back(ops_.get(), globalRow_, 0, 0);
         out.repRow.push_back(0);
       }
       out.distinctOf.assign(numInput, 0);
@@ -206,82 +296,27 @@ class KeyTable : public KeyIndex<RowContainerStateKey>,
           groupRow, static_cast<vector_size_t>(out.distinctKeys.size()));
       if (inserted) {
         out.distinctKeys.emplace_back(
-            schema_.get(),
+            ops_.get(),
             groupRow,
             scratch.stableHashes[row],
-            maxParallelism_);
+            static_cast<uint32_t>(scratch.stableHashes[row] % maxParallelism_));
         out.repRow.push_back(row);
       }
       out.distinctOf[row] = iter->second;
     }
   }
 
-  /// The restore door: one key row straight through the probe machinery on
-  /// this table's own lookup, without touching any client's scratch. Used
-  /// by the key serializer, so a restored key lands in the same row and
-  /// bucket entry as a runtime-probed key of the same value. Not part of
-  /// KeyIndex: restore constructs keys through keySerializer().
-  RowContainerStateKey probeKey(std::vector<VectorPtr> keyColumns) {
-    if (keyTypes_.empty()) {
-      // The restore door in the global mode: the empty key lands on the one
-      // row, with the same constant hash as at probe time.
-      return RowContainerStateKey(
-          schema_.get(), globalRow_, 0, maxParallelism_);
-    }
-    for (const auto& column : keyColumns) {
-      VELOX_CHECK_EQ(1, column->size(), "probeKey probes exactly one key row");
-    }
-    const auto keyInput = std::make_shared<RowVector>(
-        pool_, keyRowType_, BufferPtr(nullptr), 1, std::move(keyColumns));
-    SelectivityVector rows(1);
-    raw_vector<uint64_t> hashes(pool_);
-    hashes.resize(1);
-    runStableHashChain(*keyInput, rows, hashes);
-    hashTable_->prepareForGroupProbe(
-        *probeKeyLookup_,
-        keyInput,
-        rows,
-        exec::BaseHashTable::kNoSpillInputStartPartitionBit);
-    hashTable_->groupProbe(
-        *probeKeyLookup_, exec::BaseHashTable::kNoSpillInputStartPartitionBit);
-    registerNewRows(*probeKeyLookup_);
-    return RowContainerStateKey(
-        schema_.get(), probeKeyLookup_->hits[0], hashes[0], maxParallelism_);
-  }
-
   void extractKeyColumn(
-      folly::Range<const RowContainerStateKey*> keys,
+      folly::Range<const LogicalKey*> keys,
       folly::Range<const vector_size_t*> rowNumbers,
       column_index_t keyColumn,
       vector_size_t resultOffset,
       const VectorPtr& result) override {
-    // Global state has no key columns to read back.
     if (keyTypes_.empty()) {
+      // Global state has no key columns to read back.
       return;
     }
-    // The container extracts over an array of row pointers; the key views
-    // hand out this table's own rows, so the array is the keys, in order.
-    // The container indexes rows[rowNumber] without a bounds check (a
-    // negative position it turns into null itself), so a position past the
-    // end would read a foreign pointer and crash: checked here, once per
-    // call, against the key count.
-    for (auto rowNumber : rowNumbers) {
-      VELOX_CHECK(
-          rowNumber < static_cast<vector_size_t>(keys.size()),
-          "extractKeyColumn position {} is past the end of the keys ({})",
-          rowNumber,
-          keys.size());
-    }
-    extractRows_.resize(keys.size());
-    for (size_t i = 0; i < keys.size(); ++i) {
-      extractRows_[i] = keys[i].row();
-    }
-    keyRows()->extractColumn(
-        extractRows_.data(),
-        rowNumbers,
-        static_cast<int32_t>(keyColumn),
-        resultOffset,
-        result);
+    ops_->extractKeyColumn(keys, rowNumbers, keyColumn, resultOffset, result);
   }
 
   /// The key RowContainer holding one row per distinct key seen so far,
@@ -303,9 +338,9 @@ class KeyTable : public KeyIndex<RowContainerStateKey>,
     return numLiveKeyRows_;
   }
 
-  /// The key schema of the key rows: the heap's key representation, for
-  /// the serializer and the tests. Not part of KeyIndex - operators read
-  /// the key column types through keyTypes().
+  /// The key schema of the key rows: the heap's physical key
+  /// representation, for the ops and the tests. Not part of KeyIndex -
+  /// operators read the key column types through keyTypes().
   const RowContainerKeySchema* keySchema() const {
     return schema_.get();
   }
@@ -318,32 +353,75 @@ class KeyTable : public KeyIndex<RowContainerStateKey>,
     return maxParallelism_;
   }
 
-  std::shared_ptr<TypeSerializer<RowContainerStateKey>> keySerializer()
-      override {
+  const LogicalKeyOps* ops() const override {
+    return ops_.get();
+  }
+
+  std::shared_ptr<TypeSerializer<LogicalKey>> keySerializer() override {
     return keySerializer_;
   }
 
-  /// The key serializer over the key rows in its concrete type, for the
-  /// heap storage's checkpoint plane (it reads a key's columns from the row
-  /// the key points at). The same object as keySerializer().
-  const std::shared_ptr<RowContainerStateKeySerializer>& rowKeySerializer()
-      const {
-    return keySerializer_;
+  /// The restore door: one key row straight through the probe machinery
+  /// on this table's own lookup, without touching any client's scratch.
+  /// Used by the key ops, so a restored key lands in the same row and
+  /// bucket entry as a runtime-probed key of the same value. Not part of
+  /// KeyIndex: restore constructs keys through keySerializer().
+  LogicalKey probeKey(std::vector<VectorPtr> keyColumns) {
+    if (keyTypes_.empty()) {
+      // The restore door in the global mode: the empty key lands on the one
+      // row, with the same constant hash as at probe time.
+      return LogicalKey(ops_.get(), globalRow_, 0, 0);
+    }
+    for (const auto& column : keyColumns) {
+      VELOX_CHECK_EQ(1, column->size(), "probeKey probes exactly one key row");
+    }
+    const auto keyInput = std::make_shared<RowVector>(
+        pool_, keyRowType_, BufferPtr(nullptr), 1, std::move(keyColumns));
+    SelectivityVector rows(1);
+    raw_vector<uint64_t> hashes(pool_);
+    hashes.resize(1);
+    runStableHashChain(*keyInput, rows, hashes);
+    hashTable_->prepareForGroupProbe(
+        *probeKeyLookup_,
+        keyInput,
+        rows,
+        exec::BaseHashTable::kNoSpillInputStartPartitionBit);
+    hashTable_->groupProbe(
+        *probeKeyLookup_, exec::BaseHashTable::kNoSpillInputStartPartitionBit);
+    registerNewRows(*probeKeyLookup_);
+    return LogicalKey(
+        ops_.get(),
+        probeKeyLookup_->hits[0],
+        hashes[0],
+        static_cast<uint32_t>(hashes[0] % maxParallelism_));
+  }
+
+  // The logical key types, comma-joined: the ops-agnostic half of the key
+  // schema id.
+  std::string joinKeyTypes() const {
+    std::string joined;
+    for (const auto& keyType : keyTypes_) {
+      if (!joined.empty()) {
+        joined += ",";
+      }
+      joined += keyType->toString();
+    }
+    return joined;
   }
 
   /// The lifecycle surface the backend's state tables report entry
   /// existence to; it is this table, which owns the refcount column.
-  KeyRowLifecycleObserver<RowContainerStateKey>* keyLifecycle() {
+  KeyRowLifecycleObserver* keyLifecycle() {
     return this;
   }
 
-  // KeyRowLifecycleObserver<RowContainerStateKey>:
-  void onEntryAdded(const RowContainerStateKey& key) override {
-    ++refCount(key.row());
+  // KeyRowLifecycleObserver:
+  void onEntryAdded(const LogicalKey& key) override {
+    ++refCount(rowOf(key));
   }
 
-  void onEntryRemoved(const RowContainerStateKey& key) override {
-    auto& count = refCount(key.row());
+  void onEntryRemoved(const LogicalKey& key) override {
+    auto& count = refCount(rowOf(key));
     VELOX_CHECK_GT(
         count,
         0,
@@ -351,7 +429,7 @@ class KeyTable : public KeyIndex<RowContainerStateKey>,
     // The global key row is never a candidate: every probe maps to it, so
     // it lives as long as the table.
     if (--count == 0 && !keyTypes_.empty()) {
-      dirtyRows_.push_back(const_cast<char*>(key.row()));
+      dirtyRows_.push_back(rowOf(key));
     }
   }
 
@@ -377,6 +455,14 @@ class KeyTable : public KeyIndex<RowContainerStateKey>,
   }
 
  private:
+  // The row behind a key of this table: the handle is the row address.
+  static char* rowOf(const LogicalKey& key) {
+    VELOX_CHECK(
+        key.ops() != nullptr && !key.empty(),
+        "A key of this table must carry a row handle");
+    return const_cast<char*>(static_cast<const char*>(key.handle()));
+  }
+
   // Physically removes a key row: HashTable::erase unlinks the row from
   // the hash structure and frees the container row (RowContainer::
   // eraseRows) in one call. Internal to this table on purpose - advance()
@@ -402,9 +488,9 @@ class KeyTable : public KeyIndex<RowContainerStateKey>,
   }
 
   // Direct access to the trailing refcount column of a key row; the column
-  // has no null semantics, it is always a live int64. The key view hands out
-  // a const row pointer (StateKey); the row memory is this table's own and
-  // mutable - every probe hands out the same row as char*.
+  // has no null semantics, it is always a live int64. The key hands out a
+  // const row pointer; the row memory is this table's own and mutable -
+  // every probe hands out the same row as char*.
   int64_t& refCount(const char* row) {
     return *reinterpret_cast<int64_t*>(
         const_cast<char*>(row) + refcountOffset_);
@@ -457,7 +543,11 @@ class KeyTable : public KeyIndex<RowContainerStateKey>,
   char* globalRow_{nullptr};
   int64_t numLiveKeyRows_{0};
   std::unique_ptr<RowContainerKeySchema> schema_;
-  std::shared_ptr<RowContainerStateKeySerializer> keySerializer_;
+  // Declared after the schema it reads; the serializer binds the ops, so
+  // it comes last. Both are const for the table's lifetime: ownership here
+  // makes it a structural guarantee that no key outlives its ops.
+  std::unique_ptr<HeapLogicalKeyOps> ops_;
+  std::shared_ptr<TypeSerializer<LogicalKey>> keySerializer_;
   std::unique_ptr<exec::HashLookup> probeKeyLookup_;
 
   // The heap's per-client probe scratch (see ProbeScratch): the lookup the
@@ -473,17 +563,12 @@ class KeyTable : public KeyIndex<RowContainerStateKey>,
     std::unordered_map<const char*, vector_size_t> rowToDistinct;
   };
 
-  HeapProbeScratch& scratchOf(ProbeResult<RowContainerStateKey>& out) {
+  HeapProbeScratch& scratchOf(ProbeResult& out) {
     if (!out.scratch) {
       out.scratch = std::make_shared<HeapProbeScratch>(*this);
     }
     return *static_cast<HeapProbeScratch*>(out.scratch.get());
   }
-
-  // Scratch for extractKeyColumn: the row pointer of every key, in key
-  // order, rebuilt per call. A raw_vector so the per-batch call does not
-  // allocate (it keeps its capacity across calls).
-  raw_vector<const char*> extractRows_;
 
   // Key-row reclamation state: the offset of the trailing refcount column
   // and the rows that may be unreferenced at the next advance() (born rows

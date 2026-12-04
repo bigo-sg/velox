@@ -28,7 +28,6 @@
 #include "velox/experimental/stateful/StatefulPlanNode.h"
 #include "velox/experimental/stateful/TypeSerializer.h"
 #include "velox/experimental/stateful/state/KeyIndex.h"
-#include "velox/experimental/stateful/state/StateKey.h"
 #include "velox/vector/ComplexVector.h"
 #include "velox/vector/SelectivityVector.h"
 
@@ -48,17 +47,17 @@ namespace facebook::velox::stateful {
 /// deprecated partition() below used the hash-derived partition id as the
 /// key identity and silently merged keys like BIGINT 391 and 32728.
 ///
-/// K is the index's key representation, opaque to the operator: it passes
-/// keys to the state's rows() and to extractKeyColumn(), and reads a key's
-/// values only through the latter.
-template <typename K>
+/// Keys are LogicalKeys of the bound index, opaque to the operator: it
+/// passes keys to the state's rows() and to extractKeyColumn(), and reads
+/// a key's values only through the latter. No template parameter: one
+/// selector shape serves every backend's key space.
 class KeySelector {
  public:
   /// Binds a selector to a backend-owned key index over the user key
   /// channels of the probe input. Empty 'keyChannels' binds to an index
   /// with an empty key set (global state): every input row maps to the one
   /// global key.
-  KeySelector(KeyIndex<K>& keyIndex, std::vector<column_index_t> keyChannels);
+  KeySelector(KeyIndex& keyIndex, std::vector<column_index_t> keyChannels);
 
   /// Deprecated. Kept only until the stateful operators migrate to probe();
   /// see partition().
@@ -77,12 +76,12 @@ class KeySelector {
   /// Usage 1 (per-row, the aggregation accumulate path): one key per input
   /// row of the last probe() input. Rows with equal user keys yield the
   /// same key.
-  folly::Range<const K*> keys() const;
+  folly::Range<const LogicalKey*> keys() const;
 
   /// Usage 2 (distinct, e.g. join build / rank): the distinct keys of the
   /// last probe() input, in first-occurrence order. Same index domain as
   /// distinctOf(), repRow() and groupRows().
-  folly::Range<const K*> distinctKeys() const;
+  folly::Range<const LogicalKey*> distinctKeys() const;
 
   /// For every input row of the last probe(), the index into
   /// distinctKeys() of its key.
@@ -103,7 +102,7 @@ class KeySelector {
   /// keys[rowNumbers[i]]. This is how operators read key values back; the
   /// key storage stays behind the index.
   void extractKeyColumn(
-      folly::Range<const K*> keys,
+      folly::Range<const LogicalKey*> keys,
       folly::Range<const vector_size_t*> rowNumbers,
       column_index_t keyColumn,
       vector_size_t resultOffset,
@@ -121,7 +120,7 @@ class KeySelector {
   /// deserialize(bytes) constructs one. Owned by the index (ultimately the
   /// state backend), which it must outlive; two calls return the same
   /// instance.
-  std::shared_ptr<TypeSerializer<K>> keySerializer() {
+  std::shared_ptr<TypeSerializer<LogicalKey>> keySerializer() {
     return keyIndex_->keySerializer();
   }
 
@@ -146,13 +145,13 @@ class KeySelector {
   // Fixed at construction: the bound index and this selector's key
   // channels into the probe input. Null in the deprecated partition()
   // form.
-  KeyIndex<K>* const keyIndex_ = nullptr;
+  KeyIndex* const keyIndex_ = nullptr;
   const std::vector<column_index_t> keyChannels_ = {};
 
   // This client's result and per-row keys, valid until this selector's
   // next probe. The result carries the index's scratch for this client.
-  ProbeResult<K> result_;
-  std::vector<K> keys_;
+  ProbeResult result_;
+  std::vector<LogicalKey> keys_;
   mutable std::vector<SelectivityVector> groupRows_;
   mutable bool groupRowsValid_ = false;
   bool probed_ = false;

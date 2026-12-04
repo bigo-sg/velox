@@ -68,7 +68,7 @@ RowVectorPtr wrapChildrenByIndices(
 } // namespace
 
 SliceAssigner::SliceAssigner(
-    std::unique_ptr<KeySelector<RowContainerStateKey>> keySelector,
+    std::unique_ptr<KeySelector> keySelector,
     int64_t size,
     int64_t step,
     int64_t offset,

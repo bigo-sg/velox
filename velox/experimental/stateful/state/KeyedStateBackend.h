@@ -222,15 +222,14 @@ class KeyedStateBackend : public Snapshotable, public CheckpointListener {
   BackendPhase phase_{BackendPhase::kRegistering};
 };
 
-template <typename K>
 class KeyIndex;
 
 /// The K-typed face of a keyed state backend: what an operator works
 /// through without knowing which engine storage is behind it. K is the
-/// operator's key type (a StateKey subclass) - only the operator can name
-/// it, so this base is a template layered on the type-erased
-/// KeyedStateBackend above (the door the checkpoint walk uses), and
-/// creation goes through the free function template
+/// operator's key type (LogicalKey, the one key handle every key space
+/// produces) - only the operator names it, so this base is a template layered
+/// on the type-erased KeyedStateBackend above (the door the checkpoint walk
+/// uses), and creation goes through the free function template
 /// createKeyedStateBackend<K> declared in KeyedStateBackendFactory.h rather
 /// than a virtual: a virtual function cannot be a template. That limit
 /// shapes the state factories too: a factory that returned ValueState<K, N,
@@ -255,7 +254,7 @@ class TypedKeyedStateBackend : public KeyedStateBackend {
  public:
   /// The key-resolution door KeySelector<K>s bind to and probe through;
   /// K is this backend's key representation, the same K the states take.
-  virtual KeyIndex<K>& keyIndex() = 0;
+  virtual KeyIndex& keyIndex() = 0;
 
   /// Size of the key-group space: keyGroup = hash % maxParallelism.
   virtual uint32_t maxParallelism() const = 0;

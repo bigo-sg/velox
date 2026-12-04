@@ -22,6 +22,7 @@
 #include <folly/Range.h>
 
 #include "velox/experimental/stateful/TypeSerializer.h"
+#include "velox/experimental/stateful/state/LogicalKey.h"
 #include "velox/type/Type.h"
 #include "velox/vector/BaseVector.h"
 
@@ -35,14 +36,15 @@ struct ProbeScratch {
   virtual ~ProbeScratch() = default;
 };
 
-/// One batch's key resolution, filled by KeyIndex<K>::probe for one client.
-/// The keys are views owned by this object (the heap: the key rows the probe
-/// touched; a byte-keyed index: the encoded buffer it fills) and stay valid
-/// until the client's next probe.
-template <typename K>
+/// One batch's key resolution, filled by KeyIndex::probe for one client.
+/// The keys are the index's LogicalKeys - the heap's handles are key table
+/// rows the table pins, a byte-keyed index's handles are views into the
+/// encoded buffer this probe filled - and stay valid at least until the
+/// client's next probe; a key that must outlive that is materialized
+/// through its ops. A key must not be used after the backend's reclaim().
 struct ProbeResult {
   /// The distinct keys of the batch, in first-occurrence order.
-  std::vector<K> distinctKeys;
+  std::vector<LogicalKey> distinctKeys;
   /// For every input row, the index into distinctKeys of its key.
   std::vector<vector_size_t> distinctOf;
   /// For every distinct key, the input row that first carried it - the row
@@ -62,12 +64,11 @@ struct ProbeResult {
 };
 
 /// A key index resolves the keys of a batch: the distinct keys, which input
-/// row carries which, and the first row of each. K is the backend's key
-/// representation and only the backend names it - the heap's is a row of
-/// its key table (RowContainerStateKey), a byte-keyed backend's a view into
-/// the key bytes it encodes per batch - so every parameter and return value
-/// that carries a key is K, and nothing in the surface assumes key rows, a
-/// hash table or a persistent key space. A KeySelector<K> binds to an index
+/// row carries which, and the first row of each. Every key it hands out is
+/// a LogicalKey whose ops is the index's own - the heap's wraps key table
+/// rows, a byte-keyed index's wraps encoded bytes - so nothing in this
+/// surface assumes key rows, a hash table or a persistent key space, and
+/// nothing above it sees a physical key. A KeySelector binds to an index
 /// and contributes its key channels and its result object only.
 ///
 /// The index is pure with respect to the key space: it reports which keys a
@@ -76,7 +77,6 @@ struct ProbeResult {
 /// an operator needs to tell a first sight (+I) from a continuation
 /// (-U/+U) - restored entries exist, and an entry removed earlier is created
 /// again on its next rows().
-template <typename K>
 class KeyIndex {
  public:
   virtual ~KeyIndex() = default;
@@ -91,19 +91,16 @@ class KeyIndex {
   virtual void probe(
       vector_size_t numInput,
       std::vector<VectorPtr> keyColumns,
-      ProbeResult<K>& out) = 0;
+      ProbeResult& out) = 0;
 
   /// Copies one key column of the given keys into 'result', in the shape
   /// of RowContainer::extractColumn: for every i, result[i + resultOffset]
   /// receives key column 'keyColumn' of keys[rowNumbers[i]]. Positions
   /// index into 'keys': they may repeat or arrive out of order, a negative
   /// position writes null, and a position at or past keys.size() fails the
-  /// call. Pure with respect to the key: the heap reads the row a key
-  /// points at, a byte-keyed index decodes the column from the key's bytes
-  /// or reads it through the batch's input columns. An index with an empty
-  /// key set has nothing to read back and leaves 'result' alone.
+  /// call. Batched: one call through the index's ops per batch.
   virtual void extractKeyColumn(
-      folly::Range<const K*> keys,
+      folly::Range<const LogicalKey*> keys,
       folly::Range<const vector_size_t*> rowNumbers,
       column_index_t keyColumn,
       vector_size_t resultOffset,
@@ -118,12 +115,17 @@ class KeyIndex {
   /// derives key groups reads it from here.
   virtual uint32_t maxParallelism() const = 0;
 
+  /// The ops behind this index's keys: comparison, serde, column reads and
+  /// materialization over the index's physical key. Owned by the index;
+  /// every LogicalKey this index produces carries it.
+  virtual const LogicalKeyOps* ops() const = 0;
+
   /// Serializer over this key space: serialize(key) encodes a key,
   /// deserialize(bytes) constructs one (the heap's interns the restored key
   /// through its table's probe door, so a restored key and a runtime-probed
   /// key of the same value are the same key). Owned by the index, so its
   /// lifetime is the index owner's (the state backend).
-  virtual std::shared_ptr<TypeSerializer<K>> keySerializer() = 0;
+  virtual std::shared_ptr<TypeSerializer<LogicalKey>> keySerializer() = 0;
 };
 
 } // namespace facebook::velox::stateful
