@@ -33,6 +33,7 @@
 #include "velox/experimental/stateful/StatefulTask.h"
 #include "velox/experimental/stateful/StreamElement.h"
 #include "velox/experimental/stateful/state/HeapKeyedStateBackend.h"
+#include "velox/experimental/stateful/state/LogicalKey.h"
 #include "velox/type/Type.h"
 
 namespace facebook::velox::stateful::test {
@@ -213,8 +214,7 @@ TEST_F(StreamPartitionTest, carriesRowKindAcrossPartitions) {
 TEST_F(StreamPartitionTest, keyGroupRoutingMatchesStateOwnership) {
   constexpr uint32_t kMaxP = 128;
   constexpr int kNumPartitions = 4;
-  HeapKeyedStateBackend<RowContainerStateKey> backend(
-      {BIGINT()}, kMaxP, 0, kMaxP, pool());
+  HeapKeyedStateBackend backend({BIGINT()}, kMaxP, 0, kMaxP, pool());
   KeySelector selector(backend.keyIndex(), {0});
 
   std::vector<std::optional<int64_t>> values;
@@ -230,8 +230,8 @@ TEST_F(StreamPartitionTest, keyGroupRoutingMatchesStateOwnership) {
   auto input = makeRowVector({"c"}, {makeNullableFlatVector<int64_t>(values)});
 
   selector.probe(input);
-  const auto stateKeys = std::vector<RowContainerStateKey>(
-      selector.keys().begin(), selector.keys().end());
+  const auto stateKeys =
+      std::vector<LogicalKey>(selector.keys().begin(), selector.keys().end());
   ASSERT_EQ(values.size(), stateKeys.size());
 
   KeyGroupPartitionFunctionSpec spec(ROW({"c"}, {BIGINT()}), {0}, kMaxP);

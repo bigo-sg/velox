@@ -14,12 +14,14 @@
  * limitations under the License.
  */
 #include "velox/experimental/stateful/state/RocksDBStateBackend.h"
+
 #include <folly/json/dynamic.h>
 #include <rocksdb/db.h>
 #include <rocksdb/options.h>
 #include <cstdint>
 #include <memory>
 #include <unordered_map>
+#include "velox/common/base/Exceptions.h"
 #include "velox/experimental/stateful/state/RocksDBKeyedStateBackend.h"
 #include "velox/experimental/stateful/state/StateBackend.h"
 
@@ -29,30 +31,19 @@ std::string RocksDBStateBackend::getName() const {
   return "rocksdb";
 }
 
-std::shared_ptr<KeyedStateBackend>
-RocksDBStateBackend::createKeyedStateBackend() {
-  const std::shared_ptr<const RocksDBKeyedStateBackendParameters>
-      rocksdbStateParams =
-          std::dynamic_pointer_cast<const RocksDBKeyedStateBackendParameters>(
-              parameters_);
-  VELOX_CHECK(
-      rocksdbStateParams != nullptr,
-      "The provided parameters are not for rocksdb state backend.");
-  return std::make_shared<RocksDBKeyedStateBackend>(
-      rocksdbStateParams->getDB(),
-      rocksdbStateParams->getReadOptions(),
-      rocksdbStateParams->getWriteOptions(),
-      rocksdbStateParams->getStates(),
-      rocksdbStateParams->getColumnFamilies(),
-      rocksdbStateParams->getStateOperators(),
-      rocksdbStateParams->getStateKeys(),
-      rocksdbStateParams->getStateNamespaces(),
-      rocksdbStateParams->getStateValues());
-}
-
 folly::dynamic RocksDBStateBackend::serialize() const {
   folly::dynamic obj;
   return obj;
+}
+
+std::unique_ptr<KeyedStateBackend>
+RocksDBStateBackend::doCreateKeyedStateBackend(
+    const KeyedStateSpec& /*spec*/,
+    memory::MemoryPool* /*pool*/) const {
+  // The RocksDB engine behind the typed backend is not implemented: a
+  // declared RocksDB backend fails here, at operator initialization, as
+  // the former free factory did - never a silent fall back to the heap.
+  VELOX_UNSUPPORTED("The RocksDB keyed state backend is not implemented");
 }
 
 RocksDBKeyedStateBackendParameters::RocksDBKeyedStateBackendParameters(

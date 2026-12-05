@@ -15,7 +15,10 @@
  */
 #pragma once
 
+#include "velox/common/base/Exceptions.h"
+#include "velox/common/memory/MemoryPool.h"
 #include "velox/common/serialization/Serializable.h"
+#include "velox/experimental/stateful/KeyedStateSpec.h"
 #include "velox/experimental/stateful/state/KeyedStateBackend.h"
 
 namespace facebook::velox::stateful {
@@ -30,8 +33,6 @@ class StateBackend : public ISerializable {
       : parameters_(parameters) {}
   virtual std::string getName() const = 0;
 
-  virtual std::shared_ptr<KeyedStateBackend> createKeyedStateBackend() = 0;
-
   /// The parameters this state backend was built from. The keyed
   /// operators' initializeStateBackend reads the key-group configuration
   /// (maxParallelism and this backend's key-group sub-range) from here
@@ -41,7 +42,19 @@ class StateBackend : public ISerializable {
     return parameters_;
   }
 
+  /// Creates an operator's keyed state backend (defined below the
+  /// parameter class it reads).
+  std::unique_ptr<KeyedStateBackend> createKeyedStateBackend(
+      const KeyedStateSpec& spec,
+      memory::MemoryPool* pool) const;
+
  protected:
+  /// Builds the engine's keyed state backend; each task backend knows its
+  /// own engine only.
+  virtual std::unique_ptr<KeyedStateBackend> doCreateKeyedStateBackend(
+      const KeyedStateSpec& spec,
+      memory::MemoryPool* pool) const = 0;
+
   const std::shared_ptr<const KeyedStateBackendParameters> parameters_;
 };
 
@@ -147,5 +160,30 @@ class KeyedStateBackendParameters : public ISerializable {
   const uint32_t startKeyGroup_;
   const uint32_t numKeyGroups_;
 };
+
+/// Creates an operator's keyed state backend from the plan's key schema
+/// ('spec') and this task backend's key-group parameters - the one place
+/// those numbers exist at runtime - dispatching on the declared backend
+/// type: a declared type with no engine behind it fails here, at
+/// operator initialization, instead of silently producing another
+/// backend. Called once per operator at initializeStateBackend. The key
+/// type is fixed (LogicalKey), so this is a virtual, not a template.
+inline std::unique_ptr<KeyedStateBackend> StateBackend::createKeyedStateBackend(
+    const KeyedStateSpec& spec,
+    memory::MemoryPool* pool) const {
+  VELOX_CHECK_NOT_NULL(
+      parameters_,
+      "A state backend without parameters cannot create a keyed state backend");
+  // Global state (an empty key set) lives on key group 0, which only the
+  // subtask owning that group may host. Checked here, where the plan's
+  // key schema and the task's key-group range are both in view: a
+  // backend built elsewhere would land every probe outside its own range
+  // and fail at the first state access, far from the cause.
+  VELOX_CHECK(
+      !spec.keyTypes().empty() || parameters_->getStartKeyGroup() == 0,
+      "Global keyed state (an empty key set) must run on the subtask owning key group 0; this subtask starts at key group {}",
+      parameters_->getStartKeyGroup());
+  return doCreateKeyedStateBackend(spec, pool);
+}
 
 } // namespace facebook::velox::stateful
