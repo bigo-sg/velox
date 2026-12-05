@@ -38,7 +38,11 @@ class RocksDBStateBackend : public StateBackend {
 
   folly::dynamic serialize() const override;
 
-  std::shared_ptr<KeyedStateBackend> createKeyedStateBackend() override;
+ protected:
+  /// Fails loud until the RocksDB engine lands (see the .cpp).
+  std::unique_ptr<KeyedStateBackend> doCreateKeyedStateBackend(
+      const KeyedStateSpec& spec,
+      memory::MemoryPool* pool) const override;
 };
 
 class RocksDBKeyedStateBackendParameters : public KeyedStateBackendParameters {

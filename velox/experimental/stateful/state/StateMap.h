@@ -15,9 +15,12 @@
  */
 #pragma once
 
+#include <utility>
 #include "velox/common/base/BitUtil.h"
 #include "velox/common/base/Exceptions.h"
 #include "velox/experimental/stateful/state/KeyRowLifecycleObserver.h"
+#include "velox/experimental/stateful/state/LogicalKey.h"
+#include "velox/experimental/stateful/state/Namespace.h"
 
 #include <algorithm>
 #include <climits>
@@ -41,29 +44,32 @@ int32_t roundUpToPowerOfTwo(int32_t x) {
 }
 } // namespace
 
-/// One entry of the (K, N) -> S map. K and N are StateKey / Namespace
-/// subclasses held by value (both are cheap immutable views), compared and
-/// hashed through the interface contracts.
-template <typename K, typename N, typename S>
+/// One entry of the (key, namespace) -> state map. The key is a LogicalKey
+/// held by value (a cheap handle: the backend's physical key behind the
+/// index's ops, pinned by the index while the entry exists); the namespace
+/// is stored as an erased immutable clone, so the entry never depends on a
+/// concrete namespace type. Both are compared and hashed through the
+/// interface contracts.
+template <typename S>
 struct StateMapEntry {
-  K key_;
-  N namespace_;
+  LogicalKey key_;
+  std::shared_ptr<const Namespace> namespace_;
   S state_;
   uint64_t hash_;
-  std::shared_ptr<StateMapEntry<K, N, S>> next_;
+  std::shared_ptr<StateMapEntry<S>> next_;
   int32_t entryVersion_;
   int32_t stateVersion_;
 
   StateMapEntry(
-      const K& key,
-      const N& ns,
+      const LogicalKey& key,
+      std::shared_ptr<const Namespace> ns,
       S state,
       uint64_t hash,
-      const std::shared_ptr<StateMapEntry<K, N, S>>& next,
+      const std::shared_ptr<StateMapEntry<S>>& next,
       int32_t entryVersion,
       int32_t stateVersion)
       : key_(key),
-        namespace_(ns),
+        namespace_(std::move(ns)),
         state_(state),
         hash_(hash),
         next_(next),
@@ -71,8 +77,9 @@ struct StateMapEntry {
         stateVersion_(stateVersion) {}
 
   /// Copy-on-write copy: a fresh entry with the bumped version, taken when a
-  /// snapshot still references the old entry.
-  StateMapEntry(const StateMapEntry<K, N, S>& other, int entryVersion)
+  /// snapshot still references the old entry. The namespace clone is shared:
+  /// entries treat it as immutable.
+  StateMapEntry(const StateMapEntry<S>& other, int entryVersion)
       : StateMapEntry(
             other.key_,
             other.namespace_,
@@ -82,14 +89,14 @@ struct StateMapEntry {
             entryVersion,
             other.stateVersion_) {}
 
-  bool operator==(const StateMapEntry<K, N, S>& entry) const {
-    return key_.equals(entry.key_) && namespace_.equals(entry.namespace_) &&
+  bool operator==(const StateMapEntry<S>& entry) const {
+    return key_.equals(entry.key_) && namespace_->equals(*entry.namespace_) &&
         state_ == entry.state_;
   }
 
   uint64_t hashCode() const {
     return bits::hashMix(
-        bits::hashMix(key_.hash(), namespace_.hash()),
+        bits::hashMix(key_.hash(), namespace_->hash()),
         static_cast<uint64_t>(std::hash<S>{}(state_)));
   }
 };
@@ -97,15 +104,14 @@ struct StateMapEntry {
 /**
  * This class is relevant to Flink
  * org.apache.flink.runtime.state.heap.CopyOnWriteStateMap: single-level map
- * keyed by the composite (K, N), with entry copy-on-write under snapshot
- * versions, incremental rehash and doubling. K and N go through the
- * StateKey / Namespace contracts (equals / hash), so the map never depends
- * on a concrete key or namespace type.
- * @param <K> type of key, a StateKey subclass
- * @param <N> type of namespace, a Namespace subclass
+ * keyed by the composite (key, namespace), with entry copy-on-write under
+ * snapshot versions, incremental rehash and doubling. Keys go through the
+ * LogicalKey contract and namespaces through the Namespace contract
+ * (equals / hash), so the map never depends on a concrete key or namespace
+ * type.
  * @param <S> type of state, a nullable pointer type (miss is nullptr)
  */
-template <typename K, typename N, typename S>
+template <typename S>
 class StateMap {
 #define MIN_TRANSFERRED_PER_INCREMENTAL_REHASH 4
 #define MINIMUM_CAPACITY 4
@@ -143,19 +149,20 @@ class StateMap {
 
   /// Sets the entry-existence observer; null (the default) means no
   /// bookkeeping. The observer must outlive this map.
-  void setObserver(KeyRowLifecycleObserver<K>* observer) {
+  void setObserver(KeyRowLifecycleObserver* observer) {
     observer_ = observer;
   }
 
   /// Returns the state for (key, ns) or nullptr on a miss.
-  S get(const K& key, const N& ns) {
+  S get(const LogicalKey& key, const Namespace& ns) {
     uint64_t hash = computeHashForOperationAndDoIncrementalRehash(key, ns);
     int32_t requiredVersion = highestRequiredSnapshotVersion_;
-    std::vector<std::shared_ptr<StateMapEntry<K, N, S>>>& tab =
+    std::vector<std::shared_ptr<StateMapEntry<S>>>& tab =
         selectActiveTable(hash);
     uint64_t index = hash & (tab.size() - 1);
     for (auto e = tab[index]; e != nullptr; e = e->next_) {
-      if (e->hash_ == hash && e->key_.equals(key) && e->namespace_.equals(ns)) {
+      if (e->hash_ == hash && e->key_.equals(key) &&
+          e->namespace_->equals(ns)) {
         if (e->stateVersion_ < requiredVersion) {
           if (e->entryVersion_ < requiredVersion) {
             e = handleChainedEntryCopyOnWrite(tab, hash & (tab.size() - 1), e);
@@ -175,26 +182,39 @@ class StateMap {
     return nullptr;
   }
 
-  void put(const K& key, const N& ns, S state) {
-    std::shared_ptr<StateMapEntry<K, N, S>> e = putEntry(key, ns);
+  void put(const LogicalKey& key, const Namespace& ns, S state) {
+    std::shared_ptr<StateMapEntry<S>> e = putEntry(key, ns);
     e->state_ = state;
     e->stateVersion_ = stateMapVersion_;
   }
 
-  bool containsKey(const K& key, const N& ns) {
+  /// Same, with the namespace already cloned by the caller: a new entry
+  /// stores 'nsPtr' itself instead of cloning, so the entries of one call
+  /// - every key of one window - share a single clone. The lookup compares
+  /// through *nsPtr like the other overload.
+  void
+  put(const LogicalKey& key, std::shared_ptr<const Namespace> nsPtr, S state) {
+    std::shared_ptr<StateMapEntry<S>> e =
+        putEntry(key, *nsPtr, std::move(nsPtr));
+    e->state_ = state;
+    e->stateVersion_ = stateMapVersion_;
+  }
+
+  bool containsKey(const LogicalKey& key, const Namespace& ns) {
     uint64_t hash = computeHashForOperationAndDoIncrementalRehash(key, ns);
-    std::vector<std::shared_ptr<StateMapEntry<K, N, S>>>& tab =
+    std::vector<std::shared_ptr<StateMapEntry<S>>>& tab =
         selectActiveTable(hash);
     uint64_t index = hash & (tab.size() - 1);
     for (auto e = tab[index]; e != nullptr; e = e->next_) {
-      if (e->hash_ == hash && e->namespace_.equals(ns) && e->key_.equals(key)) {
+      if (e->hash_ == hash && e->namespace_->equals(ns) &&
+          e->key_.equals(key)) {
         return true;
       }
     }
     return false;
   }
 
-  void remove(const K& key, const N& ns) {
+  void remove(const LogicalKey& key, const Namespace& ns) {
     if (auto removed = removeEntry(key, ns); removed != nullptr && observer_) {
       observer_->onEntryRemoved(removed->key_);
     }
@@ -236,13 +256,60 @@ class StateMap {
   /// modifications prepend new entries to the live tables or copy-on-write
   /// modified entries, so the captured chains never change.
   struct StateMapSnapshot {
-    std::vector<std::shared_ptr<StateMapEntry<K, N, S>>> heads;
+    StateMapSnapshot(
+        std::vector<std::shared_ptr<StateMapEntry<S>>> snapshotHeads,
+        int32_t snapshotVersion,
+        StateMap& owner)
+        : heads(std::move(snapshotHeads)),
+          version(snapshotVersion),
+          owner_(&owner) {}
+
+    // Move-only: two owners would release the same version twice.
+    StateMapSnapshot(const StateMapSnapshot&) = delete;
+    StateMapSnapshot& operator=(const StateMapSnapshot&) = delete;
+    StateMapSnapshot(StateMapSnapshot&& other) noexcept
+        : heads(std::move(other.heads)),
+          version(other.version),
+          owner_(other.owner_) {
+      other.owner_ = nullptr;
+    }
+    StateMapSnapshot& operator=(StateMapSnapshot&& other) noexcept {
+      if (this != &other) {
+        release();
+        heads = std::move(other.heads);
+        version = other.version;
+        owner_ = other.owner_;
+        other.owner_ = nullptr;
+      }
+      return *this;
+    }
+
+    /// Releases the version back to the map, also when the stack unwinds
+    /// through a serializer that threw: an open version keeps the map
+    /// copying on write until the backend dies.
+    ~StateMapSnapshot() {
+      release();
+    }
+
+    /// Releases the version now; a second release does nothing.
+    void release() {
+      if (owner_ != nullptr) {
+        owner_->releaseSnapshot(version);
+        owner_ = nullptr;
+      }
+    }
+
+    std::vector<std::shared_ptr<StateMapEntry<S>>> heads;
     int32_t version;
+
+   private:
+    StateMap* owner_;
   };
 
   /// Must be called from the thread that modifies the map. Registers a new
   /// snapshot version (modifications copy-on-write the entries it
-  /// references until releaseSnapshot) and captures the combined bucket
+  /// references until the returned snapshot is released or destroyed) and
+  /// captures the combined bucket
   /// head array: the whole primary table, or — while rehashing — the
   /// primary segment [rehashIndex, len), the transferred segment
   /// [0, rehashIndex) and the insertion segment [len, len + rehashIndex)
@@ -252,7 +319,7 @@ class StateMap {
     highestRequiredSnapshotVersion_ = stateMapVersion_;
     snapshotVersions_.insert(stateMapVersion_);
 
-    std::vector<std::shared_ptr<StateMapEntry<K, N, S>>> heads;
+    std::vector<std::shared_ptr<StateMapEntry<S>>> heads;
     if (!isRehashing()) {
       heads = primaryTable_;
     } else {
@@ -273,11 +340,12 @@ class StateMap {
           incrementalRehashTable_.begin() + primaryLength,
           incrementalRehashTable_.begin() + primaryLength + rehashIndex);
     }
-    return StateMapSnapshot{std::move(heads), stateMapVersion_};
+    return StateMapSnapshot(std::move(heads), stateMapVersion_, *this);
   }
 
   /// Drops the snapshot version; copy-on-write for the entries it
-  /// referenced ends when the oldest open snapshot is released.
+  /// referenced ends when the oldest open snapshot is released. Called by
+  /// StateMapSnapshot's release and destructor; direct callers are tests.
   void releaseSnapshot(int32_t snapshotVersion) {
     VELOX_CHECK(
         snapshotVersions_.erase(snapshotVersion) > 0,
@@ -288,10 +356,10 @@ class StateMap {
   }
 
  private:
-  KeyRowLifecycleObserver<K>* observer_{nullptr};
-  std::vector<std::shared_ptr<StateMapEntry<K, N, S>>> primaryTable_;
-  std::vector<std::shared_ptr<StateMapEntry<K, N, S>>> incrementalRehashTable_;
-  std::vector<std::shared_ptr<StateMapEntry<K, N, S>>> empty_;
+  KeyRowLifecycleObserver* observer_{nullptr};
+  std::vector<std::shared_ptr<StateMapEntry<S>>> primaryTable_;
+  std::vector<std::shared_ptr<StateMapEntry<S>>> incrementalRehashTable_;
+  std::vector<std::shared_ptr<StateMapEntry<S>>> empty_;
   int32_t highestRequiredSnapshotVersion_{0};
   int32_t stateMapVersion_{0};
   // selectActiveTable() routes lookups using rehashIndex_; garbage here sends
@@ -303,13 +371,22 @@ class StateMap {
   uint64_t threshold_{0};
   std::set<int32_t> snapshotVersions_;
 
-  std::shared_ptr<StateMapEntry<K, N, S>> putEntry(const K& key, const N& ns) {
+  // The entry for (key, ns), created when absent. 'owned' is the caller's
+  // clone of 'ns' when it has one (the shared_ptr put above): a new entry
+  // stores it instead of cloning; absent, the entry clones as before.
+  std::shared_ptr<StateMapEntry<S>> putEntry(
+      const LogicalKey& key,
+      const Namespace& ns,
+      std::shared_ptr<const Namespace> owned = nullptr) {
+    VELOX_CHECK(
+        !key.empty(), "An empty LogicalKey (no handle) cannot enter a state");
     uint64_t hash = computeHashForOperationAndDoIncrementalRehash(key, ns);
-    std::vector<std::shared_ptr<StateMapEntry<K, N, S>>>& tab =
+    std::vector<std::shared_ptr<StateMapEntry<S>>>& tab =
         selectActiveTable(hash);
     uint64_t index = hash & (tab.size() - 1);
     for (auto e = tab[index]; e != nullptr; e = e->next_) {
-      if (e->hash_ == hash && e->key_.equals(key) && e->namespace_.equals(ns)) {
+      if (e->hash_ == hash && e->key_.equals(key) &&
+          e->namespace_->equals(ns)) {
         if (e->entryVersion_ < highestRequiredSnapshotVersion_) {
           e = handleChainedEntryCopyOnWrite(tab, index, e);
         }
@@ -320,24 +397,25 @@ class StateMap {
     if (size() > threshold_) {
       doubleCapacity();
     }
-    auto entry = addNewStateMapEntry(tab, key, ns, hash);
+    auto entry = addNewStateMapEntry(tab, key, ns, hash, std::move(owned));
     if (observer_) {
       observer_->onEntryAdded(key);
     }
     return entry;
   }
 
-  std::shared_ptr<StateMapEntry<K, N, S>> removeEntry(
-      const K& key,
-      const N& ns) {
+  std::shared_ptr<StateMapEntry<S>> removeEntry(
+      const LogicalKey& key,
+      const Namespace& ns) {
     uint64_t hash = computeHashForOperationAndDoIncrementalRehash(key, ns);
-    std::vector<std::shared_ptr<StateMapEntry<K, N, S>>>& tab =
+    std::vector<std::shared_ptr<StateMapEntry<S>>>& tab =
         selectActiveTable(hash);
     uint64_t index = hash & (tab.size() - 1);
-    for (std::shared_ptr<StateMapEntry<K, N, S>> e = tab[index], prev = nullptr;
+    for (std::shared_ptr<StateMapEntry<S>> e = tab[index], prev = nullptr;
          e != nullptr;
          prev = e, e = e->next_) {
-      if (e->hash_ == hash && e->key_.equals(key) && e->namespace_.equals(ns)) {
+      if (e->hash_ == hash && e->key_.equals(key) &&
+          e->namespace_->equals(ns)) {
         if (prev == nullptr) {
           tab[index] = e->next_;
         } else {
@@ -358,16 +436,17 @@ class StateMap {
     return nullptr;
   }
 
-  std::shared_ptr<StateMapEntry<K, N, S>> addNewStateMapEntry(
-      std::vector<std::shared_ptr<StateMapEntry<K, N, S>>>& table,
-      const K& key,
-      const N& ns,
-      uint64_t hash) {
+  std::shared_ptr<StateMapEntry<S>> addNewStateMapEntry(
+      std::vector<std::shared_ptr<StateMapEntry<S>>>& table,
+      const LogicalKey& key,
+      const Namespace& ns,
+      uint64_t hash,
+      std::shared_ptr<const Namespace> owned) {
     uint64_t index = hash & (table.size() - 1);
-    std::shared_ptr<StateMapEntry<K, N, S>> newEntry =
-        std::make_shared<StateMapEntry<K, N, S>>(
+    std::shared_ptr<StateMapEntry<S>> newEntry =
+        std::make_shared<StateMapEntry<S>>(
             key,
-            ns,
+            owned ? std::move(owned) : ns.clone(),
             nullptr,
             hash,
             table[index],
@@ -382,16 +461,15 @@ class StateMap {
     return newEntry;
   }
 
-  std::shared_ptr<StateMapEntry<K, N, S>> handleChainedEntryCopyOnWrite(
-      std::vector<std::shared_ptr<StateMapEntry<K, N, S>>>& tab,
+  std::shared_ptr<StateMapEntry<S>> handleChainedEntryCopyOnWrite(
+      std::vector<std::shared_ptr<StateMapEntry<S>>>& tab,
       uint64_t mapIdx,
-      std::shared_ptr<StateMapEntry<K, N, S>>& untilEntry) {
+      std::shared_ptr<StateMapEntry<S>>& untilEntry) {
     int32_t required = highestRequiredSnapshotVersion_;
-    std::shared_ptr<StateMapEntry<K, N, S>> current = tab[mapIdx];
-    std::shared_ptr<StateMapEntry<K, N, S>> copy = nullptr;
+    std::shared_ptr<StateMapEntry<S>> current = tab[mapIdx];
+    std::shared_ptr<StateMapEntry<S>> copy = nullptr;
     if (current->entryVersion_ < required) {
-      copy =
-          std::make_shared<StateMapEntry<K, N, S>>(*current, stateMapVersion_);
+      copy = std::make_shared<StateMapEntry<S>>(*current, stateMapVersion_);
       tab[mapIdx] = copy;
     } else {
       copy = current;
@@ -400,8 +478,8 @@ class StateMap {
     while (current != untilEntry) {
       current = current->next_;
       if (current->entryVersion_ < required) {
-        copy->next_ = std::make_shared<StateMapEntry<K, N, S>>(
-            *current, stateMapVersion_);
+        copy->next_ =
+            std::make_shared<StateMapEntry<S>>(*current, stateMapVersion_);
         copy = copy->next_;
       } else {
         copy = current;
@@ -410,21 +488,20 @@ class StateMap {
     return copy;
   }
 
-  std::vector<std::shared_ptr<StateMapEntry<K, N, S>>>& selectActiveTable(
+  std::vector<std::shared_ptr<StateMapEntry<S>>>& selectActiveTable(
       uint64_t hashCode) {
     return (hashCode & (primaryTable_.size() - 1)) >= rehashIndex_
         ? primaryTable_
         : incrementalRehashTable_;
   }
 
-  uint64_t compositeHash(const K& key, const N& ns) const {
+  uint64_t compositeHash(const LogicalKey& key, const Namespace& ns) const {
     return bits::hashMix(key.hash(), ns.hash());
   }
 
   void incrementalRehash() {
-    std::vector<std::shared_ptr<StateMapEntry<K, N, S>>>& oldMap =
-        primaryTable_;
-    std::vector<std::shared_ptr<StateMapEntry<K, N, S>>>& newMap =
+    std::vector<std::shared_ptr<StateMapEntry<S>>>& oldMap = primaryTable_;
+    std::vector<std::shared_ptr<StateMapEntry<S>>>& newMap =
         incrementalRehashTable_;
 
     size_t oldCapacity = oldMap.size();
@@ -434,12 +511,12 @@ class StateMap {
     int32_t transferred = 0;
 
     while (transferred < MIN_TRANSFERRED_PER_INCREMENTAL_REHASH) {
-      std::shared_ptr<StateMapEntry<K, N, S>> e = oldMap[rhIdx];
+      std::shared_ptr<StateMapEntry<S>> e = oldMap[rhIdx];
       while (e != nullptr) {
         if (e->entryVersion_ < requiredVersion) {
-          e = std::make_shared<StateMapEntry<K, N, S>>(*e, stateMapVersion_);
+          e = std::make_shared<StateMapEntry<S>>(*e, stateMapVersion_);
         }
-        std::shared_ptr<StateMapEntry<K, N, S>> n = e->next_;
+        std::shared_ptr<StateMapEntry<S>> n = e->next_;
         uint64_t pos = e->hash_ & newMask;
         e->next_ = newMap[pos];
         newMap[pos] = e;
@@ -468,8 +545,8 @@ class StateMap {
   }
 
   uint64_t computeHashForOperationAndDoIncrementalRehash(
-      const K& key,
-      const N& ns) {
+      const LogicalKey& key,
+      const Namespace& ns) {
     if (isRehashing()) {
       incrementalRehash();
     }
@@ -478,8 +555,7 @@ class StateMap {
 
   void doubleCapacity() {
     VELOX_CHECK(!isRehashing(), "There is already a rehash in progress.");
-    std::vector<std::shared_ptr<StateMapEntry<K, N, S>>>& oldMap =
-        primaryTable_;
+    std::vector<std::shared_ptr<StateMapEntry<S>>>& oldMap = primaryTable_;
     int oldCapacity = oldMap.size();
     if (oldCapacity == MAXIMUM_CAPACITY) {
       return;
@@ -488,7 +564,7 @@ class StateMap {
     incrementalRehashTable_ = makeTable(oldCapacity * 2);
   }
 
-  std::vector<std::shared_ptr<StateMapEntry<K, N, S>>> makeTable(
+  std::vector<std::shared_ptr<StateMapEntry<S>>> makeTable(
       uint64_t newCapacity) {
     if (newCapacity < MAXIMUM_CAPACITY) {
       threshold_ = (newCapacity >> 1) + (newCapacity >> 2);
@@ -502,7 +578,7 @@ class StateMap {
         threshold_ = MAX_ARRAY_SIZE;
       }
     }
-    std::vector<std::shared_ptr<StateMapEntry<K, N, S>>> newMap;
+    std::vector<std::shared_ptr<StateMapEntry<S>>> newMap;
     newMap.resize(newCapacity);
     return newMap;
   }

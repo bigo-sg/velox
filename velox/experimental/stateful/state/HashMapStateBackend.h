@@ -35,7 +35,13 @@ class HashMapStateBackend : public StateBackend {
     return nullptr;
   }
 
-  std::shared_ptr<KeyedStateBackend> createKeyedStateBackend() override;
+ protected:
+  /// The heap engine: a HeapKeyedStateBackend over this subtask's
+  /// key-group range. The engine header is included in the .cpp only, so
+  /// this task backend's header stays free of any engine's wiring.
+  std::unique_ptr<KeyedStateBackend> doCreateKeyedStateBackend(
+      const KeyedStateSpec& spec,
+      memory::MemoryPool* pool) const override;
 };
 
 } // namespace facebook::velox::stateful

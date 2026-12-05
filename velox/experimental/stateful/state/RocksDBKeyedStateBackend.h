@@ -24,8 +24,17 @@
 
 namespace facebook::velox::stateful {
 
+/// The RocksDB engine's keyed state backend: a declaration without an
+/// engine. Every method of the non-template KeyedStateBackend face is
+/// not-implemented until the engine lands; nothing here is reachable in
+/// production (StateBackend::createKeyedStateBackend refuses a declared
+/// RocksDB backend before any of this is built).
 class RocksDBKeyedStateBackend : public KeyedStateBackend {
  public:
+  using KeyedStateBackend::getOrCreateListState;
+  using KeyedStateBackend::getOrCreateMapState;
+  using KeyedStateBackend::getOrCreateValueState;
+
   RocksDBKeyedStateBackend(
       rocksdb::DB* db,
       const rocksdb::ReadOptions* readOptions,
@@ -65,16 +74,48 @@ class RocksDBKeyedStateBackend : public KeyedStateBackend {
   createGroupWindowAggTimerService(
       Triggerable<int64_t, TimeWindow>* triggerable) override;
 
-  // Deprecated, this maybe removed later
-  void snapshot(
-      int64_t checkpointId,
-      int64_t timestamp,
-      CheckpointOptions checkpointOptions) override;
+  // The key index and the key-group range of the non-template
+  // KeyedStateBackend face: no engine behind them yet, so not
+  // implemented - kept so the declaration compiles, not a capability.
+  KeyIndex& keyIndex() override;
 
-  void snapshot(CheckpointSink& sink) override;
+  uint32_t maxParallelism() const override;
 
-  void restore(CheckpointSource& source) override;
+  uint32_t startKeyGroup() const override;
 
+  uint32_t numKeyGroups() const override;
+
+  // The checkpoint plane is not implemented for the RocksDB backend yet;
+  // the operators' checkpoint walk fails loud here instead of silently
+  // producing an empty snapshot.
+  void onSnapshot(CheckpointSink& sink) override;
+
+  void onRestore(CheckpointSource& source) override;
+
+  // The engine half of the typed families: not implemented until the
+  // engine lands.
+  std::shared_ptr<AggregatingState> getOrCreateAggregatingStateStorage(
+      const AggregatingStateDescriptor& descriptor,
+      std::shared_ptr<NamespaceSerializer> nsSerializer) override;
+
+  std::shared_ptr<ValueStateStorage> getOrCreateValueStateStorage(
+      const StateDescriptor& descriptor,
+      TypeSerializerPtr valueSerializer,
+      std::shared_ptr<NamespaceSerializer> nsSerializer) override;
+
+  std::shared_ptr<ListStateStorage> getOrCreateListStateStorage(
+      const StateDescriptor& descriptor,
+      TypeSerializerPtr elementSerializer,
+      std::shared_ptr<NamespaceSerializer> nsSerializer) override;
+
+  std::shared_ptr<MapStateStorage> getOrCreateMapStateStorage(
+      const StateDescriptor& descriptor,
+      TypeSerializerPtr userKeySerializer,
+      TypeSerializerPtr userValueSerializer,
+      std::shared_ptr<NamespaceSerializer> nsSerializer) override;
+
+  // Same for the commit / reclaim pair: the RocksDB backend has no key
+  // table and no staging yet, so there is nothing either would do.
   void commit() override;
 
   void reclaim() override;
