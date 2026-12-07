@@ -93,9 +93,8 @@ class StatefulOperator {
   /// hands the task-level StateBackend to the operator tree. The default
   /// implementation recursively forwards the call to downstream targets;
   /// operators with keyed state override this to create their own keyed
-  /// state backend through createKeyedStateBackend<K> (the key type is a
-  /// compile-time parameter only the operator can name) and store it
-  /// erased in keyedBackend_.
+  /// state backend through StateBackend::createKeyedStateBackend and store
+  /// it in keyedBackend_.
   ///
   /// This is also where every state that goes into a checkpoint must be
   /// registered: the task runs the checkpoint walk's restoreState() right

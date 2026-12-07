@@ -32,12 +32,14 @@ class StreamOperatorStateHandler {
       : operatorId_(operatorId),
         keyedStateBackend_(std::move(keyedStateBackend)) {}
 
-  void snapshotState(int64_t checkpointId) {
-    if (keyedStateBackend_) {
-      keyedStateBackend_->snapshot(
-          operatorId_, checkpointId, CheckpointOptions::defaultOptions());
-    }
-  }
+  // The keyed backend is not checkpointed through this legacy handler: a
+  // keyed backend's checkpoint is its stream (KeyedStateBackend::snapshot
+  // (CheckpointSink&)), which the owning operator's StatefulOperator::
+  // snapshotState collects, and this pre-generic leg has no carrier for
+  // it - the heap backend's pre-generic snapshot was a no-op for the same
+  // reason. The handler is not constructed in production since operators
+  // own their keyed backends.
+  void snapshotState(int64_t /*checkpointId*/) {}
 
   void notifyCheckpointComplete(int64_t checkpointId) {
     if (keyedStateBackend_) {

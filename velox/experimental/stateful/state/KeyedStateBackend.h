@@ -15,14 +15,16 @@
  */
 #pragma once
 #include <cstdint>
+#include <memory>
+#include <string_view>
 
 #include "velox/common/base/Exceptions.h"
 #include "velox/common/memory/MemoryPool.h"
 #include "velox/experimental/stateful/InternalTimerService.h"
 #include "velox/experimental/stateful/state/CheckpointListener.h"
 #include "velox/experimental/stateful/state/CheckpointStream.h"
+#include "velox/experimental/stateful/state/KeyIndex.h"
 #include "velox/experimental/stateful/state/NamespaceSerializer.h"
-#include "velox/experimental/stateful/state/Snapshotable.h"
 #include "velox/experimental/stateful/state/State.h"
 #include "velox/experimental/stateful/state/StateDescriptor.h"
 #include "velox/experimental/stateful/state/TypedState.h"
@@ -38,19 +40,122 @@ enum class BackendPhase { kRegistering, kRestoring, kRunning, kClosed };
 // This class is relevant to Flink
 // org.apache.flink.runtime.state.KeyedStateBackend.
 ///
-// This class is relevant to Flink
-// org.apache.flink.runtime.state.KeyedStateBackend.
-class KeyedStateBackend : public Snapshotable, public CheckpointListener {
+/// The keyed state backend an operator works through: the key index and
+/// the key-group range, the typed state factories, and the checkpoint /
+/// lifecycle plane - all on one non-template class, since the key type
+/// is fixed (StateKeyHandle) and a backend is created for the operator through
+/// StateBackend::createKeyedStateBackend (with no template parameter
+/// left, creation is a virtual, not a free function template).
+///
+/// The typed factories cannot be virtual (a virtual function cannot be a
+/// template), so each family is two pieces: a virtual that creates the
+/// engine's erased storage (the namespace as a runtime serializer object,
+/// the user values as handles through the descriptor's serializers - see
+/// the *Storage classes in State.h), and a template on this face that
+/// wraps that storage in the typed state the operators call (TypedState.h)
+/// after checking the storage's registration against its own N / V.
+///
+/// Lifecycle (the task / walk drives it, the backend checks it):
+///
+///   construct (kRegistering) -> register states -> beginRestore
+///     -> restore(stream 0..N) -> completeRestore (kRunning)
+///     -> per batch commit / reclaim -> snapshot -> close (kClosed)
+///
+/// A job without a checkpoint runs beginRestore -> completeRestore too,
+/// so no backend is ever left unsealed. The checks sit on the lifecycle
+/// entry points only - restore / snapshot / close - never on a per-entry
+/// write. Repeated beginRestore (while restoring) and completeRestore
+/// (while running) are no-ops, so the walk's pairing and the restoreBytes
+/// convenience cannot double-seal.
+class KeyedStateBackend : public CheckpointListener {
  public:
   /// Virtual because owners hold the backend through base pointers: the
-  /// operator's typed face (TypedKeyedStateBackend<K> below) and the
-  /// type-erased checkpoint-walk door alike.
+  /// operator's typed face and the type-erased checkpoint-walk door alike.
   virtual ~KeyedStateBackend() = default;
 
-  // Keep the checkpoint-side snapshot(int64_t, int64_t, CheckpointOptions)
-  // visible: the streaming snapshot() below would otherwise hide it for
-  // callers going through this base class.
-  using Snapshotable::snapshot;
+  // --- Key and typed state face ---
+
+  /// The key-resolution door KeySelectors bind to and probe through; also
+  /// the source of the key serializer restore constructs keys with.
+  virtual KeyIndex& keyIndex() = 0;
+
+  /// Size of the key-group space: keyGroup = hash % maxParallelism.
+  virtual uint32_t maxParallelism() const = 0;
+
+  /// Inclusive start of this backend's key-group sub-range.
+  virtual uint32_t startKeyGroup() const = 0;
+
+  /// Number of key groups in this backend's sub-range.
+  virtual uint32_t numKeyGroups() const = 0;
+
+  /// Creates or returns the aggregating state of 'descriptor' under the
+  /// namespace type N - the namespace reaching the storage as a runtime
+  /// serializer object, in the shape of Flink's createInternalState. The
+  /// returned state's methods take const N& and forward to the storage.
+  template <typename N>
+  std::shared_ptr<TypedAggregatingState<N>> getOrCreateAggregatingState(
+      const AggregatingStateDescriptor& descriptor) {
+    return std::make_shared<TypedAggregatingState<N>>(
+        getOrCreateAggregatingStateStorage(
+            descriptor, NamespaceSerializerTraits<N>::create()),
+        descriptor.name());
+  }
+
+  /// The value / list / map families: the typed state over the engine's
+  /// erased storage, with the namespace type carried by N's serializer.
+  /// The adapter is created per call over the shared storage; a same-name
+  /// descriptor with another namespace or value type fails at the
+  /// registry's or the adapter's check.
+  template <typename N, typename V>
+  std::shared_ptr<TypedValueState<N, V>> getOrCreateValueState(
+      const ValueStateDescriptor<V>& descriptor) {
+    return std::make_shared<TypedValueState<N, V>>(
+        getOrCreateValueStateStorage(
+            descriptor,
+            descriptor.serializer(),
+            NamespaceSerializerTraits<N>::create()),
+        descriptor.serializer(),
+        descriptor.name());
+  }
+
+  template <typename N, typename T>
+  std::shared_ptr<TypedListState<N, T>> getOrCreateListState(
+      const ListStateDescriptor<T>& descriptor) {
+    return std::make_shared<TypedListState<N, T>>(
+        getOrCreateListStateStorage(
+            descriptor,
+            descriptor.serializer(),
+            NamespaceSerializerTraits<N>::create()),
+        descriptor.serializer(),
+        descriptor.name());
+  }
+
+  template <typename N, typename UK, typename UV>
+  std::shared_ptr<TypedMapState<N, UK, UV>> getOrCreateMapState(
+      const MapStateDescriptor<UK, UV>& descriptor) {
+    return std::make_shared<TypedMapState<N, UK, UV>>(
+        getOrCreateMapStateStorage(
+            descriptor,
+            descriptor.keySerializer(),
+            descriptor.valueSerializer(),
+            NamespaceSerializerTraits<N>::create()),
+        descriptor.keySerializer(),
+        descriptor.valueSerializer(),
+        descriptor.name());
+  }
+
+  // --- Batch boundary ---
+
+  /// Commits state changes this backend still holds in memory to its
+  /// storage. No-op for backends whose state is committed in place.
+  virtual void commit() = 0;
+
+  /// Releases resources no state entry refers to any more (index entries,
+  /// cached rows, ...). Callers must not hold any accessor result across
+  /// it. Implementations may make it a no-op.
+  virtual void reclaim() = 0;
+
+  // --- Checkpoint and lifecycle plane ---
 
   /// Writes the whole keyed state as a checkpoint stream to 'sink': what
   /// the stateful operators' checkpoint walk collects through
@@ -151,15 +256,9 @@ class KeyedStateBackend : public Snapshotable, public CheckpointListener {
     completeRestore();
   }
 
-  /// Commits state changes this backend still holds in memory to its
-  /// storage. No-op for backends whose state is committed in place.
-  virtual void commit() = 0;
-
-  /// Releases resources no state entry refers to any more (index entries,
-  /// cached rows, ...). Callers must not hold any accessor result across
-  /// it. Implementations may make it a no-op.
-  virtual void reclaim() = 0;
-
+  // The pre-generic interface of the base: the stateful operators still on
+  // it (window, rank, join) keep their fixed-type factories; a backend
+  // that does not serve them says so loudly.
   virtual std::shared_ptr<MapState<uint32_t, int, RowVectorPtr, int>>
   getOrCreateMapState(StateDescriptor& stateDescriptor) = 0;
 
@@ -185,6 +284,33 @@ class KeyedStateBackend : public Snapshotable, public CheckpointListener {
   virtual std::shared_ptr<InternalTimerService<int64_t, TimeWindow>>
   createGroupWindowAggTimerService(
       Triggerable<int64_t, TimeWindow>* triggerable) = 0;
+
+ protected:
+  // --- The engine half of the typed families: erased storages, created or
+  // reused by name through the backend's registry (StateRegistry.h). Not
+  // for operators: the typed templates above are the only public way to a
+  // storage. The aggregating family needs only this half: its values are
+  // opaque row handles, so its typed state is not parameterized on them.
+
+  virtual std::shared_ptr<AggregatingState> getOrCreateAggregatingStateStorage(
+      const AggregatingStateDescriptor& descriptor,
+      std::shared_ptr<NamespaceSerializer> nsSerializer) = 0;
+
+  virtual std::shared_ptr<ValueStateStorage> getOrCreateValueStateStorage(
+      const StateDescriptor& descriptor,
+      TypeSerializerPtr valueSerializer,
+      std::shared_ptr<NamespaceSerializer> nsSerializer) = 0;
+
+  virtual std::shared_ptr<ListStateStorage> getOrCreateListStateStorage(
+      const StateDescriptor& descriptor,
+      TypeSerializerPtr elementSerializer,
+      std::shared_ptr<NamespaceSerializer> nsSerializer) = 0;
+
+  virtual std::shared_ptr<MapStateStorage> getOrCreateMapStateStorage(
+      const StateDescriptor& descriptor,
+      TypeSerializerPtr userKeySerializer,
+      TypeSerializerPtr userValueSerializer,
+      std::shared_ptr<NamespaceSerializer> nsSerializer) = 0;
 
   // --- The lifecycle hooks a backend implements; the public entry points
   // above run the phase checks and call these.
@@ -220,125 +346,6 @@ class KeyedStateBackend : public Snapshotable, public CheckpointListener {
   }
 
   BackendPhase phase_{BackendPhase::kRegistering};
-};
-
-class KeyIndex;
-
-/// The K-typed face of a keyed state backend: what an operator works
-/// through without knowing which engine storage is behind it. K is the
-/// operator's key type (StateKeyHandle, the one key handle every key space
-/// produces) - only the operator names it, so this base is a template layered
-/// on the type-erased KeyedStateBackend above (the door the checkpoint walk
-/// uses), and creation goes through the free function template
-/// createKeyedStateBackend<K> declared in KeyedStateBackendFactory.h rather
-/// than a virtual: a virtual function cannot be a template. That limit
-/// shapes the state factories too: a factory that returned ValueState<K, N,
-/// V> could not be virtual, so each family is two pieces - a single
-/// virtual that creates the engine's erased storage (the namespace as a
-/// runtime serializer object, the user values as handles through the
-/// descriptor's serializers: ValueStateStorage<K> and its siblings), and a
-/// template on this face that wraps that storage in the typed state the
-/// operators call (TypedValueState<K, N, V> and its siblings). The
-/// aggregating family needs only the virtual: its values are opaque row
-/// handles, so its typed state is not parameterized on them.
-///
-/// The checkpoint and commit plane (snapshot(CheckpointSink&), restore(
-/// CheckpointSource&), commit(), reclaim() and the byte conveniences) is
-/// the erased base's: operators and the checkpoint walk reach it through
-/// the same base pointers, so the typed face repeats none of it.
-///
-/// This class is relevant to Flink
-/// org.apache.flink.runtime.state.KeyedStateBackend<K>.
-template <typename K>
-class TypedKeyedStateBackend : public KeyedStateBackend {
- public:
-  /// The key-resolution door KeySelector<K>s bind to and probe through;
-  /// K is this backend's key representation, the same K the states take.
-  virtual KeyIndex& keyIndex() = 0;
-
-  /// Size of the key-group space: keyGroup = hash % maxParallelism.
-  virtual uint32_t maxParallelism() const = 0;
-
-  /// Inclusive start of this backend's key-group sub-range.
-  virtual uint32_t startKeyGroup() const = 0;
-
-  /// Number of key groups in this backend's sub-range.
-  virtual uint32_t numKeyGroups() const = 0;
-
-  /// Creates or returns the aggregating state of 'descriptor' under the
-  /// namespace type carried by 'nsSerializer' — the namespace as a runtime
-  /// object instead of a static type, in the shape of Flink's
-  /// createInternalState, which receives the namespace serializer as an
-  /// argument. The returned state's methods take the Namespace base type.
-  virtual std::shared_ptr<AggregatingState<K>> getOrCreateAggregatingState(
-      const AggregatingStateDescriptor& descriptor,
-      std::shared_ptr<NamespaceSerializer> nsSerializer) = 0;
-
-  /// The value / list / map families, engine half: the erased storage of
-  /// 'descriptor', under the namespace type 'nsSerializer' serves, with the
-  /// user values serialized by the given serializer(s) - the descriptor's,
-  /// passed explicitly because the erased descriptor base does not carry
-  /// them. A second call with the same name returns the same storage; its
-  /// namespace schema id must match the serializer the storage was created
-  /// under, and the typed templates below check the value serializers the
-  /// same way before casting any handle.
-  virtual std::shared_ptr<ValueStateStorage<K>> getOrCreateValueStateStorage(
-      const StateDescriptor& descriptor,
-      TypeSerializerPtr valueSerializer,
-      std::shared_ptr<NamespaceSerializer> nsSerializer) = 0;
-
-  virtual std::shared_ptr<ListStateStorage<K>> getOrCreateListStateStorage(
-      const StateDescriptor& descriptor,
-      TypeSerializerPtr elementSerializer,
-      std::shared_ptr<NamespaceSerializer> nsSerializer) = 0;
-
-  virtual std::shared_ptr<MapStateStorage<K>> getOrCreateMapStateStorage(
-      const StateDescriptor& descriptor,
-      TypeSerializerPtr userKeySerializer,
-      TypeSerializerPtr userValueSerializer,
-      std::shared_ptr<NamespaceSerializer> nsSerializer) = 0;
-
-  /// The value / list / map families, operator half: the typed state over
-  /// the storage above, with the namespace type carried by N's serializer.
-  /// The adapter is created per call over the shared storage; a same-name
-  /// descriptor with another value type fails at the adapter's check.
-  template <typename N, typename V>
-  std::shared_ptr<ValueState<K, N, V>> getOrCreateValueState(
-      const ValueStateDescriptor<V>& descriptor) {
-    return std::make_shared<TypedValueState<K, N, V>>(
-        getOrCreateValueStateStorage(
-            descriptor,
-            descriptor.serializer(),
-            NamespaceSerializerTraits<N>::create()),
-        descriptor.serializer(),
-        descriptor.name());
-  }
-
-  template <typename N, typename T>
-  std::shared_ptr<ListState<K, N, T>> getOrCreateListState(
-      const ListStateDescriptor<T>& descriptor) {
-    return std::make_shared<TypedListState<K, N, T>>(
-        getOrCreateListStateStorage(
-            descriptor,
-            descriptor.serializer(),
-            NamespaceSerializerTraits<N>::create()),
-        descriptor.serializer(),
-        descriptor.name());
-  }
-
-  template <typename N, typename UK, typename UV>
-  std::shared_ptr<MapState<K, N, UK, UV>> getOrCreateMapState(
-      const MapStateDescriptor<UK, UV>& descriptor) {
-    return std::make_shared<TypedMapState<K, N, UK, UV>>(
-        getOrCreateMapStateStorage(
-            descriptor,
-            descriptor.keySerializer(),
-            descriptor.valueSerializer(),
-            NamespaceSerializerTraits<N>::create()),
-        descriptor.keySerializer(),
-        descriptor.valueSerializer(),
-        descriptor.name());
-  }
 };
 
 using KeyedStateBackendPtr = std::shared_ptr<KeyedStateBackend>;

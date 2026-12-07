@@ -17,6 +17,7 @@
 
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -31,48 +32,50 @@
 namespace facebook::velox::stateful {
 
 /// The value / list / map storages on the heap backend: the engine half of
-/// the three families (ValueStateStorage<K> and its siblings in State.h).
-/// The entries live in a StateTable per storage, keyed by (key, namespace)
-/// and reporting entry existence to the key table's lifecycle (so keys
-/// whose entries are all gone are reclaimed at the batch boundary); the
-/// user values are erased handles - a shared_ptr value aliases its
+/// the three families (ValueStateStorage and its siblings in State.h).
+/// Each storage holds the StateMeta it was created under (name, kind,
+/// namespace and value types), lives in a StateTable keyed by (key,
+/// namespace) and reports entry existence to the key table's lifecycle (so
+/// keys whose entries are all gone are reclaimed at the batch boundary);
+/// the user values are erased handles - a shared_ptr value aliases its
 /// pointee, any other value is boxed (eraseType) - serialized through the
-/// descriptor's serializer's type-erased methods, so the checkpoint bytes
-/// are those of the typed heap states that preceded these classes. The
-/// typed half the operators call is TypedValueState<K, N, V> and its
-/// siblings (TypedState.h).
-template <typename K>
-class HeapValueStateStorage : public ValueStateStorage<K> {
+/// descriptor's serializer's type-erased methods. Every entry point runs
+/// the shared namespace check. The typed half the operators call is
+/// TypedValueState<N, V> and its siblings (TypedState.h).
+class HeapValueStateStorage : public ValueStateStorage {
  public:
   HeapValueStateStorage(
-      std::shared_ptr<StateTable<K, std::shared_ptr<const void>>> stateTable,
+      StateMeta meta,
+      std::shared_ptr<StateTable<std::shared_ptr<const void>>> stateTable,
       TypeSerializerPtr valueSerializer,
-      std::shared_ptr<TypeSerializer<K>> keySerializer,
+      std::shared_ptr<TypeSerializer<StateKeyHandle>> keySerializer,
       std::shared_ptr<NamespaceSerializer> nsSerializer)
-      : stateTable_(std::move(stateTable)),
+      : ValueStateStorage(std::move(nsSerializer)),
+        stateTable_(std::move(stateTable)),
         valueSerializer_(std::move(valueSerializer)),
-        keySerializer_(std::move(keySerializer)),
-        nsSerializer_(std::move(nsSerializer)) {}
-
-  const TypeSerializerPtr& serializer() const override {
-    return valueSerializer_;
+        keySerializer_(std::move(keySerializer)) {
+    setMeta(std::move(meta));
   }
 
   /// The stored handle, nullptr on a miss (the table signals a miss with a
   /// null shared_ptr).
-  std::shared_ptr<const void> value(const K& key, const Namespace& ns)
-      override {
+  std::shared_ptr<const void> value(
+      const StateKeyHandle& key,
+      const Namespace& ns) override {
+    checkNamespace(ns);
     return stateTable_->get(key, ns);
   }
 
   void update(
-      const K& key,
+      const StateKeyHandle& key,
       const Namespace& ns,
       std::shared_ptr<const void> value) override {
+    checkNamespace(ns);
     stateTable_->put(key, nsCache_.shared(ns), std::move(value));
   }
 
-  void remove(const K& key, const Namespace& ns) override {
+  void remove(const StateKeyHandle& key, const Namespace& ns) override {
+    checkNamespace(ns);
     stateTable_->remove(key, ns);
   }
 
@@ -118,58 +121,52 @@ class HeapValueStateStorage : public ValueStateStorage<K> {
         key, ns, valueSerializer_->deserializeTypeErased(frames.payload));
   }
 
-  std::string namespaceSchemaId() const override {
-    return nsSerializer_->schemaId();
-  }
-
-  std::string valueSchemaId() const override {
-    return valueSerializer_->schemaId();
-  }
-
  private:
-  const std::shared_ptr<StateTable<K, std::shared_ptr<const void>>> stateTable_;
+  const std::shared_ptr<StateTable<std::shared_ptr<const void>>> stateTable_;
   NamespaceCloneCache nsCache_;
   const TypeSerializerPtr valueSerializer_;
-  const std::shared_ptr<TypeSerializer<K>> keySerializer_;
-  const std::shared_ptr<NamespaceSerializer> nsSerializer_;
+  const std::shared_ptr<TypeSerializer<StateKeyHandle>> keySerializer_;
 };
 
 /// The list storage: the value is a shared vector of handles, created on
 /// the first add; a missing list reads as empty, as in Flink HeapListState.
 /// The checkpoint payload of one entry is the element count followed by the
 /// length-prefixed serialization of each element.
-template <typename K>
-class HeapListStateStorage : public ListStateStorage<K> {
+class HeapListStateStorage : public ListStateStorage {
  public:
   using List = std::vector<std::shared_ptr<const void>>;
 
   HeapListStateStorage(
-      std::shared_ptr<StateTable<K, std::shared_ptr<List>>> stateTable,
+      StateMeta meta,
+      std::shared_ptr<StateTable<std::shared_ptr<List>>> stateTable,
       TypeSerializerPtr elementSerializer,
-      std::shared_ptr<TypeSerializer<K>> keySerializer,
+      std::shared_ptr<TypeSerializer<StateKeyHandle>> keySerializer,
       std::shared_ptr<NamespaceSerializer> nsSerializer)
-      : stateTable_(std::move(stateTable)),
+      : ListStateStorage(std::move(nsSerializer)),
+        stateTable_(std::move(stateTable)),
         elementSerializer_(std::move(elementSerializer)),
-        keySerializer_(std::move(keySerializer)),
-        nsSerializer_(std::move(nsSerializer)) {}
-
-  const TypeSerializerPtr& serializer() const override {
-    return elementSerializer_;
+        keySerializer_(std::move(keySerializer)) {
+    setMeta(std::move(meta));
   }
 
   std::vector<std::shared_ptr<const void>> get(
-      const K& key,
+      const StateKeyHandle& key,
       const Namespace& ns) override {
+    checkNamespace(ns);
     const auto current = stateTable_->get(key, ns);
     return current == nullptr ? List{} : *current;
   }
 
-  void add(const K& key, const Namespace& ns, std::shared_ptr<const void> value)
-      override {
+  void add(
+      const StateKeyHandle& key,
+      const Namespace& ns,
+      std::shared_ptr<const void> value) override {
+    checkNamespace(ns);
     getOrCreate(key, ns)->push_back(std::move(value));
   }
 
-  void remove(const K& key, const Namespace& ns) override {
+  void remove(const StateKeyHandle& key, const Namespace& ns) override {
+    checkNamespace(ns);
     stateTable_->remove(key, ns);
   }
 
@@ -219,14 +216,6 @@ class HeapListStateStorage : public ListStateStorage<K> {
     stateTable_->put(key, ns, std::move(list));
   }
 
-  std::string namespaceSchemaId() const override {
-    return nsSerializer_->schemaId();
-  }
-
-  std::string valueSchemaId() const override {
-    return "list<" + elementSerializer_->schemaId() + ">";
-  }
-
  private:
   std::string serializeList(const std::shared_ptr<List>& list) const {
     VELOX_CHECK_NOT_NULL(list, "Corrupt state: a stored list is null");
@@ -239,7 +228,9 @@ class HeapListStateStorage : public ListStateStorage<K> {
     return blob;
   }
 
-  std::shared_ptr<List> getOrCreate(const K& key, const Namespace& ns) {
+  std::shared_ptr<List> getOrCreate(
+      const StateKeyHandle& key,
+      const Namespace& ns) {
     if (auto current = stateTable_->get(key, ns)) {
       return current;
     }
@@ -248,11 +239,10 @@ class HeapListStateStorage : public ListStateStorage<K> {
     return fresh;
   }
 
-  const std::shared_ptr<StateTable<K, std::shared_ptr<List>>> stateTable_;
+  const std::shared_ptr<StateTable<std::shared_ptr<List>>> stateTable_;
   NamespaceCloneCache nsCache_;
   const TypeSerializerPtr elementSerializer_;
-  const std::shared_ptr<TypeSerializer<K>> keySerializer_;
-  const std::shared_ptr<NamespaceSerializer> nsSerializer_;
+  const std::shared_ptr<TypeSerializer<StateKeyHandle>> keySerializer_;
 };
 
 /// The map storage: the value is a shared map from user-key handles to
@@ -263,8 +253,7 @@ class HeapListStateStorage : public ListStateStorage<K> {
 /// stored map, so empty maps never reach a checkpoint. The checkpoint
 /// payload of one entry is the user-entry count followed by the
 /// length-prefixed serialization of each user key and user value.
-template <typename K>
-class HeapMapStateStorage : public MapStateStorage<K> {
+class HeapMapStateStorage : public MapStateStorage {
  public:
   using UserKey = std::shared_ptr<const void>;
   using UserValue = std::shared_ptr<const void>;
@@ -284,43 +273,51 @@ class HeapMapStateStorage : public MapStateStorage<K> {
   using Map = std::map<UserKey, UserValue, ErasedLess>;
 
   HeapMapStateStorage(
-      std::shared_ptr<StateTable<K, std::shared_ptr<Map>>> stateTable,
+      StateMeta meta,
+      std::shared_ptr<StateTable<std::shared_ptr<Map>>> stateTable,
       TypeSerializerPtr userKeySerializer,
       TypeSerializerPtr userValueSerializer,
-      std::shared_ptr<TypeSerializer<K>> keySerializer,
+      std::shared_ptr<TypeSerializer<StateKeyHandle>> keySerializer,
       std::shared_ptr<NamespaceSerializer> nsSerializer)
-      : stateTable_(std::move(stateTable)),
+      : MapStateStorage(std::move(nsSerializer)),
+        stateTable_(std::move(stateTable)),
         userKeySerializer_(std::move(userKeySerializer)),
         userValueSerializer_(std::move(userValueSerializer)),
-        keySerializer_(std::move(keySerializer)),
-        nsSerializer_(std::move(nsSerializer)) {}
-
-  const TypeSerializerPtr& userKeySerializer() const override {
-    return userKeySerializer_;
+        keySerializer_(std::move(keySerializer)) {
+    setMeta(std::move(meta));
   }
 
-  const TypeSerializerPtr& userValueSerializer() const override {
-    return userValueSerializer_;
-  }
-
-  UserValue get(const K& key, const Namespace& ns, const UserKey& userKey)
-      override {
+  std::optional<UserValue> get(
+      const StateKeyHandle& key,
+      const Namespace& ns,
+      const UserKey& userKey) override {
+    checkNamespace(ns);
     const auto currentMap = stateTable_->get(key, ns);
     if (currentMap == nullptr) {
-      return nullptr;
+      return std::nullopt;
     }
     const auto it = currentMap->find(userKey);
-    return it == currentMap->end() ? nullptr : it->second;
+    if (it == currentMap->end()) {
+      return std::nullopt;
+    }
+    // Engaged even when the stored value is a null handle: the user key is
+    // present, its value is null.
+    return it->second;
   }
 
-  void put(const K& key, const Namespace& ns, UserKey userKey, UserValue value)
-      override {
+  void put(
+      const StateKeyHandle& key,
+      const Namespace& ns,
+      UserKey userKey,
+      UserValue value) override {
+    checkNamespace(ns);
     (*getOrCreate(key, ns))[std::move(userKey)] = std::move(value);
   }
 
   std::vector<std::pair<UserKey, UserValue>> entries(
-      const K& key,
+      const StateKeyHandle& key,
       const Namespace& ns) override {
+    checkNamespace(ns);
     const auto currentMap = stateTable_->get(key, ns);
     if (currentMap == nullptr) {
       return {};
@@ -333,8 +330,11 @@ class HeapMapStateStorage : public MapStateStorage<K> {
     return result;
   }
 
-  void remove(const K& key, const Namespace& ns, const UserKey& userKey)
-      override {
+  void remove(
+      const StateKeyHandle& key,
+      const Namespace& ns,
+      const UserKey& userKey) override {
+    checkNamespace(ns);
     if (auto currentMap = stateTable_->get(key, ns)) {
       currentMap->erase(userKey);
       if (currentMap->empty()) {
@@ -393,15 +393,6 @@ class HeapMapStateStorage : public MapStateStorage<K> {
     stateTable_->put(key, ns, std::move(map));
   }
 
-  std::string namespaceSchemaId() const override {
-    return nsSerializer_->schemaId();
-  }
-
-  std::string valueSchemaId() const override {
-    return "map<" + userKeySerializer_->schemaId() + "," +
-        userValueSerializer_->schemaId() + ">";
-  }
-
  private:
   std::string serializeMap(const std::shared_ptr<Map>& map) const {
     VELOX_CHECK_NOT_NULL(map, "Corrupt state: a stored map is null");
@@ -416,7 +407,9 @@ class HeapMapStateStorage : public MapStateStorage<K> {
     return blob;
   }
 
-  std::shared_ptr<Map> getOrCreate(const K& key, const Namespace& ns) {
+  std::shared_ptr<Map> getOrCreate(
+      const StateKeyHandle& key,
+      const Namespace& ns) {
     if (auto currentMap = stateTable_->get(key, ns)) {
       return currentMap;
     }
@@ -425,12 +418,11 @@ class HeapMapStateStorage : public MapStateStorage<K> {
     return freshMap;
   }
 
-  const std::shared_ptr<StateTable<K, std::shared_ptr<Map>>> stateTable_;
+  const std::shared_ptr<StateTable<std::shared_ptr<Map>>> stateTable_;
   NamespaceCloneCache nsCache_;
   const TypeSerializerPtr userKeySerializer_;
   const TypeSerializerPtr userValueSerializer_;
-  const std::shared_ptr<TypeSerializer<K>> keySerializer_;
-  const std::shared_ptr<NamespaceSerializer> nsSerializer_;
+  const std::shared_ptr<TypeSerializer<StateKeyHandle>> keySerializer_;
 };
 
 } // namespace facebook::velox::stateful

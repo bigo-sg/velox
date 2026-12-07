@@ -178,9 +178,10 @@ TEST_F(CheckpointFormatTest, timestampValueEncoding) {
 
 // A full round trip of nanosecond timestamps through a list state and a
 // nullable shared value: precision survives on both sides of the checkpoint
-// and a null shared value round-trips through its flag byte.
+// and a null shared value update removes the entry (a miss reads as
+// nullopt, a stored value as an engaged optional).
 TEST_F(CheckpointFormatTest, roundTripTimestampNanosAndSharedNull) {
-  HeapKeyedStateBackend<StateKeyHandle> backendA(
+  HeapKeyedStateBackend backendA(
       {BIGINT()}, kMaxParallelism, 0, kMaxParallelism, pool());
   KeySelector selectorA(backendA.keyIndex(), {0});
   auto keysA = probeKeys(selectorA, {17, 34, 51});
@@ -203,7 +204,7 @@ TEST_F(CheckpointFormatTest, roundTripTimestampNanosAndSharedNull) {
 
   const auto bytes = backendA.snapshotBytes();
 
-  HeapKeyedStateBackend<StateKeyHandle> backendB(
+  HeapKeyedStateBackend backendB(
       {BIGINT()}, kMaxParallelism, 0, kMaxParallelism, pool());
   KeySelector selectorB(backendB.keyIndex(), {0});
   auto keysB = probeKeys(selectorB, {17, 34, 51});
@@ -229,11 +230,14 @@ TEST_F(CheckpointFormatTest, roundTripTimestampNanosAndSharedNull) {
   EXPECT_TRUE(tsListB->get(keysB[2], ns).empty());
 
   const auto restoredValue = tsValueB->value(keysB[0], ns);
-  ASSERT_NE(nullptr, restoredValue);
-  EXPECT_EQ(1700000000, restoredValue->getSeconds());
-  EXPECT_EQ(42u, restoredValue->getNanos());
-  EXPECT_EQ(nullptr, tsValueB->value(keysB[1], ns));
-  EXPECT_EQ(nullptr, tsValueB->value(keysB[2], ns));
+  // A stored value reads as an engaged optional holding the pointer.
+  ASSERT_TRUE(restoredValue.has_value());
+  ASSERT_NE(nullptr, *restoredValue);
+  EXPECT_EQ(1700000000, (*restoredValue)->getSeconds());
+  EXPECT_EQ(42u, (*restoredValue)->getNanos());
+  // A miss is nullopt - and so is a null update, which removed its entry.
+  EXPECT_FALSE(tsValueB->value(keysB[1], ns).has_value());
+  EXPECT_FALSE(tsValueB->value(keysB[2], ns).has_value());
 }
 
 // A stream written by hand, byte by byte, as another implementation of the
@@ -242,7 +246,7 @@ TEST_F(CheckpointFormatTest, roundTripTimestampNanosAndSharedNull) {
 // 42. Restoring it proves the layout — not just the writer's own calls — is
 // what the reader consumes.
 TEST_F(CheckpointFormatTest, crossProducerStreamRestores) {
-  HeapKeyedStateBackend<StateKeyHandle> backend(
+  HeapKeyedStateBackend backend(
       {BIGINT()}, kMaxParallelism, 0, kMaxParallelism, pool());
   KeySelector selector(backend.keyIndex(), {0});
   auto key = probeKeys(selector, {42})[0];
@@ -282,7 +286,7 @@ TEST_F(CheckpointFormatTest, crossProducerStreamRestores) {
 // A flipped byte anywhere before the trailer, or in the trailer itself,
 // fails the CRC check before any state is restored.
 TEST_F(CheckpointFormatTest, restoreRejectsCrcMismatch) {
-  HeapKeyedStateBackend<StateKeyHandle> backendA(
+  HeapKeyedStateBackend backendA(
       {BIGINT()}, kMaxParallelism, 0, kMaxParallelism, pool());
   KeySelector selectorA(backendA.keyIndex(), {0});
   auto keysA = probeKeys(selectorA, {42});
@@ -293,7 +297,7 @@ TEST_F(CheckpointFormatTest, restoreRejectsCrcMismatch) {
   ASSERT_GT(bytes.size(), kCheckpointHeaderSize + 4);
 
   auto makeBackendB = [&] {
-    HeapKeyedStateBackend<StateKeyHandle> backend(
+    HeapKeyedStateBackend backend(
         {BIGINT()}, kMaxParallelism, 0, kMaxParallelism, pool());
     backend.getOrCreateListState<VoidNamespace>(
         ListStateDescriptor<int64_t>("list", int64Serializer(), pool()));
@@ -313,7 +317,7 @@ TEST_F(CheckpointFormatTest, restoreRejectsCrcMismatch) {
 // layer that verifies integrity itself may strip both the flag and the
 // four trailer bytes.
 TEST_F(CheckpointFormatTest, restoreWorksWithoutCrcTrailer) {
-  HeapKeyedStateBackend<StateKeyHandle> backendA(
+  HeapKeyedStateBackend backendA(
       {BIGINT()}, kMaxParallelism, 0, kMaxParallelism, pool());
   KeySelector selectorA(backendA.keyIndex(), {0});
   auto keysA = probeKeys(selectorA, {42});
@@ -328,7 +332,7 @@ TEST_F(CheckpointFormatTest, restoreWorksWithoutCrcTrailer) {
   auto stripped = withTrailer.substr(0, withTrailer.size() - 4);
   stripped[5] = static_cast<char>(kCheckpointFlagLittleEndian);
 
-  HeapKeyedStateBackend<StateKeyHandle> backendB(
+  HeapKeyedStateBackend backendB(
       {BIGINT()}, kMaxParallelism, 0, kMaxParallelism, pool());
   KeySelector selectorB(backendB.keyIndex(), {0});
   auto keysB = probeKeys(selectorB, {42});
@@ -341,13 +345,13 @@ TEST_F(CheckpointFormatTest, restoreWorksWithoutCrcTrailer) {
 // Registering the same state id under a different value schema fails the
 // schema-table cross-check: the ids are the checkpoint's contract.
 TEST_F(CheckpointFormatTest, restoreRejectsSchemaChange) {
-  HeapKeyedStateBackend<StateKeyHandle> backendA(
+  HeapKeyedStateBackend backendA(
       {BIGINT()}, kMaxParallelism, 0, kMaxParallelism, pool());
   backendA.getOrCreateListState<VoidNamespace>(
       ListStateDescriptor<int64_t>("list", int64Serializer(), pool()));
   const auto bytes = backendA.snapshotBytes();
 
-  HeapKeyedStateBackend<StateKeyHandle> backendB(
+  HeapKeyedStateBackend backendB(
       {BIGINT()}, kMaxParallelism, 0, kMaxParallelism, pool());
   backendB.getOrCreateValueState<VoidNamespace>(
       ValueStateDescriptor<std::shared_ptr<int64_t>>(
@@ -362,13 +366,13 @@ TEST_F(CheckpointFormatTest, restoreRejectsSchemaChange) {
 // a checkpoint from a different space is rejected by equality, not by the
 // range overlap check.
 TEST_F(CheckpointFormatTest, restoreRejectsMaxParallelismChange) {
-  HeapKeyedStateBackend<StateKeyHandle> backendA(
+  HeapKeyedStateBackend backendA(
       {BIGINT()}, kMaxParallelism, 0, kMaxParallelism, pool());
   backendA.getOrCreateListState<VoidNamespace>(
       ListStateDescriptor<int64_t>("list", int64Serializer(), pool()));
   const auto bytes = backendA.snapshotBytes();
 
-  HeapKeyedStateBackend<StateKeyHandle> backendB({BIGINT()}, 64, 0, 64, pool());
+  HeapKeyedStateBackend backendB({BIGINT()}, 64, 0, 64, pool());
   backendB.getOrCreateListState<VoidNamespace>(
       ListStateDescriptor<int64_t>("list", int64Serializer(), pool()));
   EXPECT_THROW(backendB.restoreBytes(bytes), VeloxException);
@@ -377,7 +381,7 @@ TEST_F(CheckpointFormatTest, restoreRejectsMaxParallelismChange) {
 // The body's group ids must ascend from the header's startKeyGroup; a
 // stream that starts elsewhere or goes back is corruption.
 TEST_F(CheckpointFormatTest, restoreRejectsNonAscendingGroups) {
-  HeapKeyedStateBackend<StateKeyHandle> backend(
+  HeapKeyedStateBackend backend(
       {BIGINT()}, kMaxParallelism, 0, kMaxParallelism, pool());
   backend.getOrCreateListState<VoidNamespace>(
       ListStateDescriptor<int64_t>("list", int64Serializer(), pool()));
@@ -405,11 +409,12 @@ TEST_F(CheckpointFormatTest, restoreRejectsNonAscendingGroups) {
 // header, empty schema table, empty group blocks — and restores into
 // another empty backend byte-identically.
 TEST_F(CheckpointFormatTest, emptyBackendRoundTrip) {
-  HeapKeyedStateBackend<StateKeyHandle> backendA(
+  HeapKeyedStateBackend backendA(
       {BIGINT()}, kMaxParallelism, 0, kMaxParallelism, pool());
   const auto bytes = backendA.snapshotBytes();
-  // Header, the "(BIGINT)" key schema id, a zero state count, one group id
-  // per key group, the trailer.
+  // Header, the "row(BIGINT)" key schema id (the heap's key format plus
+  // the key types), a zero state count, one group id per key group, the
+  // trailer.
   ASSERT_EQ(
       kCheckpointHeaderSize + 4 + std::string("row(BIGINT)").size() + 4 +
           4 * kMaxParallelism + 4,
@@ -418,7 +423,7 @@ TEST_F(CheckpointFormatTest, emptyBackendRoundTrip) {
       checkpointCrc32(bytes.substr(0, bytes.size() - sizeof(uint32_t))));
   EXPECT_EQ(0, bytes.compare(bytes.size() - 4, 4, expectedTrailer));
 
-  HeapKeyedStateBackend<StateKeyHandle> backendB(
+  HeapKeyedStateBackend backendB(
       {BIGINT()}, kMaxParallelism, 0, kMaxParallelism, pool());
   backendB.restoreBytes(bytes);
   EXPECT_EQ(bytes, backendB.snapshotBytes());
@@ -427,7 +432,7 @@ TEST_F(CheckpointFormatTest, emptyBackendRoundTrip) {
 // Streams that are not keyed-state checkpoints — wrong magic, wrong
 // version — fail at the header, before anything is read.
 TEST_F(CheckpointFormatTest, restoreRejectsForeignMagicAndVersion) {
-  HeapKeyedStateBackend<StateKeyHandle> backend(
+  HeapKeyedStateBackend backend(
       {BIGINT()}, kMaxParallelism, 0, kMaxParallelism, pool());
   backend.getOrCreateListState<VoidNamespace>(
       ListStateDescriptor<int64_t>("list", int64Serializer(), pool()));
@@ -446,7 +451,7 @@ TEST_F(CheckpointFormatTest, restoreRejectsForeignMagicAndVersion) {
 // the same raw little-endian (seconds, nanos) encoding the value path
 // carries: one portable Timestamp encoding on both paths.
 TEST_F(CheckpointFormatTest, timestampKeyColumnRoundTrip) {
-  HeapKeyedStateBackend<StateKeyHandle> backendA(
+  HeapKeyedStateBackend backendA(
       {TIMESTAMP()}, kMaxParallelism, 0, kMaxParallelism, pool());
   KeySelector selectorA(backendA.keyIndex(), {0});
   selectorA.probe(makeRowVector(
@@ -459,7 +464,7 @@ TEST_F(CheckpointFormatTest, timestampKeyColumnRoundTrip) {
   listA->add(keysA[0], VoidNamespace(), 7);
   const auto bytes = backendA.snapshotBytes();
 
-  HeapKeyedStateBackend<StateKeyHandle> backendB(
+  HeapKeyedStateBackend backendB(
       {TIMESTAMP()}, kMaxParallelism, 0, kMaxParallelism, pool());
   KeySelector selectorB(backendB.keyIndex(), {0});
   selectorB.probe(makeRowVector(

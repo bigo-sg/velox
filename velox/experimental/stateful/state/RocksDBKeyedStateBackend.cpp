@@ -146,36 +146,36 @@ RocksDBKeyedStateBackend::getOrCreateValueState(
 std::shared_ptr<ListState<uint32_t, int64_t, RowVectorPtr>>
 RocksDBKeyedStateBackend::getOrCreateListState(
     StateDescriptor& stateDescriptor) {
-  // TODO: implement this
-  return nullptr;
+  // TODO: implement this with the engine
+  VELOX_NYI("RocksDBKeyedStateBackend does not support this legacy state yet");
 }
 
 std::shared_ptr<MapState<uint32_t, int, RowVectorPtr, int>>
 RocksDBKeyedStateBackend::getOrCreateMapState(
     StateDescriptor& stateDescriptor) {
-  // TODO: implement this
-  return nullptr;
+  // TODO: implement this with the engine
+  VELOX_NYI("RocksDBKeyedStateBackend does not support this legacy state yet");
 }
 
 std::shared_ptr<ValueState<uint32_t, TimeWindow, RowVectorPtr>>
 RocksDBKeyedStateBackend::getOrCreateGroupValueState(
     StateDescriptor& stateDescriptor) {
-  // TODO: implement this
-  return nullptr;
+  // TODO: implement this with the engine
+  VELOX_NYI("RocksDBKeyedStateBackend does not support this legacy state yet");
 }
 
 std::shared_ptr<MapState<uint32_t, int, TimeWindow, TimeWindow>>
 RocksDBKeyedStateBackend::getOrCreateGroupMapState(
     StateDescriptor& stateDescriptor) {
-  // TODO: implement this
-  return nullptr;
+  // TODO: implement this with the engine
+  VELOX_NYI("RocksDBKeyedStateBackend does not support this legacy state yet");
 }
 
 std::shared_ptr<MapState<uint32_t, int, uint32_t, RowVectorPtr>>
 RocksDBKeyedStateBackend::getOrCreateRankMapState(
     StateDescriptor& stateDescriptor) {
-  // TODO: implement this
-  return nullptr;
+  // TODO: implement this with the engine
+  VELOX_NYI("RocksDBKeyedStateBackend does not support this legacy state yet");
 }
 
 std::shared_ptr<InternalTimerService<int64_t, int64_t>>
@@ -187,23 +187,74 @@ RocksDBKeyedStateBackend::createTimerService(
 std::shared_ptr<InternalTimerService<int64_t, TimeWindow>>
 RocksDBKeyedStateBackend::createGroupWindowAggTimerService(
     Triggerable<int64_t, TimeWindow>* triggerable) {
-  // TODO: implement this
-  return nullptr;
+  // TODO: implement this with the engine
+  VELOX_NYI("RocksDBKeyedStateBackend does not support this legacy state yet");
 }
 
-void RocksDBKeyedStateBackend::snapshot(
-    int64_t checkpointId,
-    int64_t timestamp,
-    CheckpointOptions checkpointOptions) {}
+KeyIndex& RocksDBKeyedStateBackend::keyIndex() {
+  // TODO: implement this with the engine
+  VELOX_NYI("RocksDBKeyedStateBackend does not have a key index yet");
+}
+
+uint32_t RocksDBKeyedStateBackend::maxParallelism() const {
+  // TODO: implement this with the engine
+  VELOX_NYI("RocksDBKeyedStateBackend does not have a key index yet");
+}
+
+uint32_t RocksDBKeyedStateBackend::startKeyGroup() const {
+  // TODO: implement this with the engine
+  VELOX_NYI("RocksDBKeyedStateBackend does not have a key index yet");
+}
+
+uint32_t RocksDBKeyedStateBackend::numKeyGroups() const {
+  // TODO: implement this with the engine
+  VELOX_NYI("RocksDBKeyedStateBackend does not have a key index yet");
+}
 
 void RocksDBKeyedStateBackend::onSnapshot(CheckpointSink& /*sink*/) {
-  // TODO: implement this
+  // TODO: implement this with the engine
   VELOX_NYI("RocksDBKeyedStateBackend does not support snapshot yet");
 }
 
 void RocksDBKeyedStateBackend::onRestore(CheckpointSource& /*source*/) {
-  // TODO: implement this
+  // TODO: implement this with the engine
   VELOX_NYI("RocksDBKeyedStateBackend does not support restore yet");
+}
+
+std::shared_ptr<AggregatingState>
+RocksDBKeyedStateBackend::getOrCreateAggregatingStateStorage(
+    const AggregatingStateDescriptor& /*descriptor*/,
+    std::shared_ptr<NamespaceSerializer> /*nsSerializer*/) {
+  // TODO: implement this with the engine
+  VELOX_NYI("RocksDBKeyedStateBackend does not support aggregating state yet");
+}
+
+std::shared_ptr<ValueStateStorage>
+RocksDBKeyedStateBackend::getOrCreateValueStateStorage(
+    const StateDescriptor& /*descriptor*/,
+    TypeSerializerPtr /*valueSerializer*/,
+    std::shared_ptr<NamespaceSerializer> /*nsSerializer*/) {
+  // TODO: implement this with the engine
+  VELOX_NYI("RocksDBKeyedStateBackend does not support value state yet");
+}
+
+std::shared_ptr<ListStateStorage>
+RocksDBKeyedStateBackend::getOrCreateListStateStorage(
+    const StateDescriptor& /*descriptor*/,
+    TypeSerializerPtr /*elementSerializer*/,
+    std::shared_ptr<NamespaceSerializer> /*nsSerializer*/) {
+  // TODO: implement this with the engine
+  VELOX_NYI("RocksDBKeyedStateBackend does not support list state yet");
+}
+
+std::shared_ptr<MapStateStorage>
+RocksDBKeyedStateBackend::getOrCreateMapStateStorage(
+    const StateDescriptor& /*descriptor*/,
+    TypeSerializerPtr /*userKeySerializer*/,
+    TypeSerializerPtr /*userValueSerializer*/,
+    std::shared_ptr<NamespaceSerializer> /*nsSerializer*/) {
+  // TODO: implement this with the engine
+  VELOX_NYI("RocksDBKeyedStateBackend does not support map state yet");
 }
 
 void RocksDBKeyedStateBackend::commit() {
