@@ -18,48 +18,34 @@
 #include <cstdint>
 #include <memory>
 #include <string>
-#include <unordered_map>
 #include <vector>
 
-#include "velox/common/base/CompareFlags.h"
 #include "velox/common/caching/SimpleLRUCache.h"
-#include "velox/core/PlanNode.h"
-#include "velox/exec/RowContainer.h"
-#include "velox/experimental/stateful/KeySelector.h"
-#include "velox/experimental/stateful/RowKind.h"
-#include "velox/experimental/stateful/StatefulOperator.h"
-#include "velox/experimental/stateful/StatefulPlanNode.h"
+#include "velox/experimental/stateful/rank/AbstractTopNRanker.h"
 #include "velox/experimental/stateful/rank/TopNBuffer.h"
-#include "velox/experimental/stateful/state/HeapKeyedStateBackend.h"
 #include "velox/experimental/stateful/state/HeapListState.h"
-#include "velox/experimental/stateful/state/StateBackend.h"
-#include "velox/vector/DecodedVector.h"
 
 namespace facebook::velox::stateful {
 
 class AppendOnlyTopNRanker;
 
 namespace test {
+class AbstractTopNRankerTestBase;
 class AppendOnlyTopNRankerTest;
 } // namespace test
 
 /// The streaming TopN rank operator - the mirror of Flink
-/// AppendOnlyTopNFunction over an insert-only stream: grouped TopN with the
+/// AppendOnlyTopNFunction over an insert-only stream, the sibling of
+/// FastTop1Ranker under AbstractTopNRanker: grouped TopN with the
 /// row-number displacement chain, eager eviction (-D/+I) without the row
 /// number, the offset window forcing the with-number algorithm, and every
-/// rank-bearing emission gated through isInRankRange. TopN only: the Top1
-/// and FirstN native branches are out of this version's boundary (rejected
-/// at translation, with the Top1 range CHECKed here as defense in depth),
-/// and there is no checkpoint plane: the checkpoint walk snapshots nothing
-/// through the wrapped EmptyOperator.
-///
-/// The plan shape is the upstream three-piece tree: StreamRankNode ->
-/// StreamTopNNode -> TopNRowNumberNode | TopNNode. The core TopN child is
-/// the specification carrier only (its sortingKeys/sortingOrders carry the
-/// sort specification and its limit/count carries rankEnd); it is never
-/// instantiated as a batch operator. The key lives in the KeyedStateSpec
-/// of the StreamTopNNode: the Flink-side transformation stays non-keyed
-/// and this operator owns its keyed backend.
+/// rank-bearing emission gated through isInRankRange. The rank range is
+/// everything but [1,1]: the Top1 range belongs to FastTop1Ranker and is
+/// rejected at construction (the planner routes by
+/// AbstractTopNRanker::isTop1). The FirstN native branch is out of this
+/// version's boundary (rejected at translation), and there is no
+/// checkpoint plane: the checkpoint walk snapshots nothing through the
+/// wrapped EmptyOperator.
 ///
 /// Row storage is the velox RowContainer: every stored row is one container
 /// row over the full input schema, shared by the state list, the tree
@@ -69,10 +55,10 @@ class AppendOnlyTopNRankerTest;
 /// list keeps every admitted row in arrival order (write-through, the
 /// source of truth the cache miss replays) and the TopN buffers live in a
 /// bounded SimpleLRUCache keyed by the serialized key value.
-class AppendOnlyTopNRanker : public StatefulOperator {
+class AppendOnlyTopNRanker : public AbstractTopNRanker {
  public:
-  /// The first three parameters follow the upstream skeleton constructor
-  /// (operatorId, driverCtx, node); 'node' must be a StreamTopNNode.
+  /// The same four parameters as the base constructor; 'node' must be a
+  /// StreamTopNNode of a rank range beyond [1,1] (fail loud otherwise).
   AppendOnlyTopNRanker(
       int32_t operatorId,
       exec::DriverCtx* driverCtx,
@@ -81,30 +67,14 @@ class AppendOnlyTopNRanker : public StatefulOperator {
 
   void initialize() override;
 
-  void initializeStateBackend(StateBackend* stateBackend) override;
-
-  void addInput(StreamElementPtr input) override;
-
-  /// Rank emits from addInput; there is nothing to pull from the wrapped
-  /// placeholder operator, so the base advance() (getOutput-driven) would be
-  /// a no-op that only misreports sourceEmpty_ on a mid-chain operator.
-  void advance() override {}
-
   void close() override;
 
   /// State introspection for the unit tests (upper-bound, replay and
-  /// pin/release assertions).
+  /// pin/release assertions); the shared rank fixture is a friend too.
+  friend class test::AbstractTopNRankerTestBase;
   friend class test::AppendOnlyTopNRankerTest;
 
  private:
-  /// One planned changelog row: the stored container row, its target
-  /// Flink RowKind and (when outputRankNumber) the rank value it carries.
-  struct EmitRow {
-    const char* row;
-    RowKind kind;
-    int64_t rank;
-  };
-
   /// Per-key tree buffer of stored rows (TopNBuffer.h): rows ordered by the
   /// sort-key comparator, ties in arrival order.
   using Buffer = TopNBuffer::Buffer;
@@ -139,29 +109,13 @@ class AppendOnlyTopNRanker : public StatefulOperator {
     Buffer* buffer_ = nullptr;
   };
 
-  // addInput steps (numbered as in the other stateful operators).
-  void checkInputRowKinds(const StreamRecord& record) const;
+  void registerState() override;
 
-  /// Batch-decodes every input column of the current batch once; the
-  /// stores, the null-partition-key gate and the input side of every
-  /// comparison read through these.
-  void decodeInputBatch(const RowVectorPtr& input);
-
-  /// Flink keys null keys as one group; this version fails loud instead
-  /// (TODO: decide whether to align with Flink's null-key grouping in a
-  /// follow-up version).
-  void checkPartitionKeyNotNull(vector_size_t inputRow) const;
-
-  /// Allocates one container row and stores every input column of
-  /// 'inputRow' into it (the inputRowSer.copy mirror of Flink's storage
-  /// write).
-  char* storeRow(vector_size_t inputRow);
-
-  /// The serialized key value of 'key' - the cache key - memoized per
-  /// distinct key row for the current batch (one serialization per
-  /// distinct key per batch; the key row view is only valid within the
-  /// batch, so the memo is cleared at the batch boundary).
-  const std::string& keyBytesFor(const RowContainerStateKey& key);
+  /// The row-number column or an offset rank range forces the
+  /// with-row-number algorithm (the without-number eviction cannot filter
+  /// inner ranks); otherwise the without-row-number eviction.
+  void processRow(const RowContainerStateKey& key, vector_size_t inputRow)
+      override;
 
   void processTopNWithRowNumber(
       const RowContainerStateKey& key,
@@ -174,11 +128,6 @@ class AppendOnlyTopNRanker : public StatefulOperator {
   /// checkSortKeyInBufferRange (Flink TopNBuffer): empty buffer, strictly
   /// better than the worst row, or buffer not full yet.
   bool checkRange(vector_size_t inputRow, const Buffer& buffer) const;
-
-  /// Column-wise comparison of the sort-key channels (ascending x
-  /// nullsFirst per column), input-batch row against a stored container
-  /// row. Returns <0 / 0 / >0 from the input row's point of view.
-  int compareSortKeys(vector_size_t inputRow, const char* stored) const;
 
   /// Drops the rows that fell past the rank window out of the tree and the
   /// state list (the truncation of the displacement chain walk) - the row
@@ -196,56 +145,14 @@ class AppendOnlyTopNRanker : public StatefulOperator {
 
   void rewriteListState(const RowContainerStateKey& key, const Buffer& buffer);
 
-  void emit(const char* row, RowKind kind, int64_t rank);
-
-  RowVectorPtr buildEmitRowVector(const std::vector<EmitRow>& emissions);
-
-  std::shared_ptr<FlatVector<int8_t>> buildEmitRowKinds(
-      const std::vector<EmitRow>& emissions);
-
-  const std::shared_ptr<const StreamTopNNode> node_;
-  const int64_t rankStart_;
-  /// The window end read from the core TopN child (TopNRowNumberNode::limit
-  /// / TopNNode::count); the carrier is int32 and the translation rejects
-  /// a larger rank end before the plan reaches this operator.
-  const int64_t rankEnd_;
-  const bool hasOffset_;
-  const bool outputRankNumber_;
-  const bool generateUpdateBefore_;
-  /// LRU key bound: max(1, cacheSize / rankEnd) - the
-  /// AppendOnlyTopNFunction#open fold of the plan's cacheSize (the constant
-  /// rank range's default top N size equals rankEnd).
-  const size_t lruCapacity_;
-  const VoidNamespace ns_ = VoidNamespace::instance();
-
-  /// The sort-key channels resolved from the TopN child's sortingKeys
-  /// names against the input schema, and the per-channel CompareFlags
-  /// (ascending, nullsFirst) frozen from its sortingOrders.
-  const std::vector<column_index_t> sortKeyChannels_;
-  const std::vector<CompareFlags> sortFlags_;
-
-  /// The row storage of the operator: one RowContainer over the full input
-  /// schema (all input columns, nullable), operator-held, batch-living -
-  /// the state list, the tree buffers and the emissions all hold raw row
-  /// pointers into it.
-  std::unique_ptr<exec::RowContainer> container_;
-
   /// The sort-key comparator over container_ (the tree ordering); built in
   /// initialize() once container_ exists - every fresh tree buffer is
-  /// copy-constructed from it.
+  /// copy-constructed from it. TopN-only: the tree buffer is the only
+  /// consumer.
   TopNBuffer::SortKeyLess sortKeyLess_;
 
-  /// Batch-decoded input columns of the current addInput batch (filled by
-  /// decodeInputBatch, read by storeRow, the null-partition-key gate and
-  /// the input-side comparator); mutable because the const compare path
-  /// reads the batch state.
-  mutable std::vector<DecodedVector> decodedInput_;
-  std::unique_ptr<HeapKeyedStateBackend<RowContainerStateKey>> keyedBackend_;
-  std::unique_ptr<KeySelector> keySelector_;
-  /// The key serializer of the backend-owned key table: produces the
-  /// cache keys (the serialized key value, independent of the key row's
-  /// lifetime).
-  std::shared_ptr<RowContainerStateKeySerializer> keySerializer_;
+  /// The TopN state: the admitted rows in arrival order (write-through
+  /// with the buffers), the source of truth the cache miss replays.
   std::shared_ptr<ListState<RowContainerStateKey, VoidNamespace, char*>>
       listState_;
 
@@ -254,22 +161,6 @@ class AppendOnlyTopNRanker : public StatefulOperator {
   /// structure, its destructor frees tree nodes and never touches a state
   /// row, and the next touch of the key replays the list.
   std::unique_ptr<Cache> cache_;
-
-  /// The per-batch memo of the serialized key values, keyed by the key row
-  /// pointer; cleared at every batch boundary (the row views die with the
-  /// batch - the backend may reclaim key rows in reclaim()).
-  std::unordered_map<const char*, std::string> keyBytes_;
-
-  /// Changelog rows planned by the current input batch (batch-granularity
-  /// output, row-granularity semantics).
-  std::vector<EmitRow> emissions_;
-
-  /// Rows that left the window (truncation and eviction) of the current
-  /// batch, reclaimed through container_->eraseRows at the batch boundary
-  /// - after the emissions are materialized into fresh vectors, never
-  /// before (an emitted row is a raw pointer into the container; the
-  /// emission materialization must not look at a freed row).
-  std::vector<char*> pendingErases_;
 };
 
 } // namespace facebook::velox::stateful

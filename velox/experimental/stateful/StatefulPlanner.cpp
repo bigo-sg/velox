@@ -61,7 +61,9 @@
 #include "velox/experimental/stateful/WindowJoin.h"
 #include "velox/experimental/stateful/agg/AggsHandleFunction.h"
 #include "velox/experimental/stateful/agg/GroupAggregator.h"
+#include "velox/experimental/stateful/rank/AbstractTopNRanker.h"
 #include "velox/experimental/stateful/rank/AppendOnlyTopNRanker.h"
+#include "velox/experimental/stateful/rank/FastTop1Ranker.h"
 #include "velox/experimental/stateful/rank/RowTimeDeduplicateRanker.h"
 #include "velox/experimental/stateful/window/GroupWindowAggsHandler.h"
 
@@ -421,12 +423,21 @@ StatefulOperatorPtr StatefulPlanner::transformStreamRankOperator(
   VELOX_CHECK(rankNode, "Failed to cast to StreamRankNode");
 
   // The ranker node decides the path: the TopN ranker (StreamTopNNode) is
-  // the stateful AppendOnlyTopNRanker built directly - it owns its keyed
-  // backend through the node's KeyedStateSpec and emits from addInput, so
-  // the StreamKeyedOperator host does not apply; every other ranker (the
-  // deduplication node) keeps the keyed host path.
+  // the stateful rank operator built directly - it owns its keyed backend
+  // through the node's KeyedStateSpec and emits from addInput, so the
+  // StreamKeyedOperator host does not apply; every other ranker (the
+  // deduplication node) keeps the keyed host path. The rank range picks
+  // the operator class through the one identification
+  // AbstractTopNRanker::isTop1 (the Flink RankUtil.isTop1): the [1,1]
+  // range (grouped Top1) builds FastTop1Ranker, every other range builds
+  // AppendOnlyTopNRanker. The FirstN shape never reaches this point (the
+  // translation rejects it ahead of the range identification).
   if (auto topNNode =
           std::dynamic_pointer_cast<const StreamTopNNode>(rankNode->ranker())) {
+    if (AbstractTopNRanker::isTop1(*topNNode)) {
+      return std::make_unique<FastTop1Ranker>(
+          nextOperatorId(), ctx_, topNNode, std::move(targets));
+    }
     return std::make_unique<AppendOnlyTopNRanker>(
         nextOperatorId(), ctx_, topNNode, std::move(targets));
   }
