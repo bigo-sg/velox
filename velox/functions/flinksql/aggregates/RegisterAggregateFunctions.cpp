@@ -15,6 +15,7 @@
  */
 #include "velox/functions/flinksql/aggregates/RegisterAggregateFunctions.h"
 
+#include "velox/functions/flinksql/aggregates/AverageAggregate.h"
 #include "velox/functions/flinksql/aggregates/CountAggregate.h"
 
 namespace facebook::velox::aggregate::flinksql {
@@ -23,6 +24,7 @@ void registerAggregateFunctions(
     const std::string& prefix,
     bool withCompanionFunctions,
     bool overwrite) {
+  registerAverageAggregate(prefix, withCompanionFunctions, overwrite);
   registerCountAggregate(prefix, withCompanionFunctions, overwrite);
 }
 
