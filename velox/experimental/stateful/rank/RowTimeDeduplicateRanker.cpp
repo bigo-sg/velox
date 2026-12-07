@@ -14,84 +14,36 @@
  * limitations under the License.
  */
 #include "velox/experimental/stateful/rank/RowTimeDeduplicateRanker.h"
-#include <cstdint>
-#include "velox/vector/DictionaryVector.h"
+
+#include "velox/vector/BaseVector.h"
+#include "velox/vector/FlatVector.h"
 
 namespace facebook::velox::stateful {
 
-RowTimeDeduplicateRanker::RowTimeDeduplicateRanker(
-    int32_t operatorId,
-    exec::DriverCtx* driverCtx,
-    const std::shared_ptr<const core::PlanNode>& rankNode,
-    int64_t minRetentionTime,
-    int rowtimeIndex,
-    bool generateUpdateBefore,
-    bool generateInsert,
-    bool keepLastRow)
-    : exec::Operator(
-          driverCtx,
-          rankNode->outputType(),
-          operatorId,
-          rankNode->id(),
-          "RowTimeDeduplicateRanker"),
-      minRetentionTime_(minRetentionTime),
-      rowtimeIndex_(rowtimeIndex),
-      generateUpdateBefore_(generateUpdateBefore),
-      generateInsert_(generateInsert),
-      keepLastRow_(keepLastRow) {}
-
-void RowTimeDeduplicateRanker::open(StreamOperatorStateHandler* stateHandler) {
-  StateDescriptor stateDesc("deduplicate-state");
-  // TODO: support ttl
-  // StateTtlConfig ttlConfig = createTtlConfig(stateRetentionTime);
-  // if (ttlConfig.isEnabled()) {
-  //    stateDesc.enableTimeToLive(ttlConfig);
-  // }
-  state_ = stateHandler->getValueState(stateDesc);
+Timestamp RowTimeDeduplicateRanker::getStoredRowtime(const char* row) {
+  auto timestamps = BaseVector::create(TIMESTAMP(), 1, pool());
+  const char* const rows[1] = {row};
+  rows_->extractColumn(rows, 1, rowtimeIndex_, timestamps);
+  return timestamps->asFlatVector<Timestamp>()->valueAt(0);
 }
 
-RowVectorPtr RowTimeDeduplicateRanker::processElements(
-    int64_t key,
-    RowVectorPtr input) {
-  // TODO: not identically equal to Flink. Flink may generate output each row,
-  // but we only generate output once a batch.
-  RowVectorPtr preRow = state_->value(key, State::VOID_NAMESPACE);
-  RowVectorPtr output = nullptr;
-  int index = 0;
-  int outputIndex = -1;
-  if (!preRow) {
-    preRow = std::dynamic_pointer_cast<RowVector>(input->slice(0, 1));
-    index = 1;
-    outputIndex = 0;
+bool RowTimeDeduplicateRanker::isDuplicate(
+    const KeySlot& slot,
+    vector_size_t row) {
+  const auto& timestamps = decodedInput_[rowtimeIndex_];
+  const auto curTs = timestamps.valueAt<Timestamp>(row);
+  Timestamp preTs;
+  if (slot.bestRow >= 0) {
+    // The key already keeps a row of this batch.
+    preTs = timestamps.valueAt<Timestamp>(slot.bestRow);
+  } else if (slot.stateRow != nullptr) {
+    // The key keeps a row of an earlier batch.
+    preTs = getStoredRowtime(slot.stateRow);
+  } else {
+    return false; // The first row of a key is always kept.
   }
-  auto preTimestamp = preRow->childAt(rowtimeIndex_)
-                          ->as<DictionaryVector<Timestamp>>()
-                          ->valueAt(0);
-  auto tsVector =
-      input->childAt(rowtimeIndex_)->as<DictionaryVector<Timestamp>>();
-  for (auto i = index; i < input->size(); ++i) {
-    auto timestamp = tsVector->valueAt(i);
-    if ((keepLastRow_ && timestamp >= preTimestamp) ||
-        (!keepLastRow_ && timestamp < preTimestamp)) {
-      // TODO: support update before and insert.
-      outputIndex = i;
-    }
-  }
-  if (outputIndex >= 0) {
-    RowVectorPtr output =
-        std::dynamic_pointer_cast<RowVector>(input->slice(outputIndex, 1));
-    state_->update(key, State::VOID_NAMESPACE, output);
-  }
-  return output;
+  // Keep-last keeps a row that is not older; keep-first one that is older.
+  return keepLastRow_ ? curTs < preTs : curTs >= preTs;
 }
 
-void RowTimeDeduplicateRanker::close() {
-  exec::Operator::close();
-  // state_ is created in open(), which no longer runs when the wrapping
-  // operator's initializeState fails fast; it can be null at close time.
-  if (state_) {
-    state_->clear();
-    state_.reset();
-  }
-}
 } // namespace facebook::velox::stateful

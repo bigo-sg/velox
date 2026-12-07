@@ -20,6 +20,8 @@
 
 namespace facebook::velox::stateful {
 
+class KeyedStateSpec;
+
 class StatefulPlanNode : public core::PlanNode {
  public:
   StatefulPlanNode(
@@ -741,17 +743,29 @@ class DeduplicateNode : public core::PlanNode {
       int rowtimeIndex,
       bool generateUpdateBefore,
       bool generateInsert,
-      bool keepLastRow)
+      bool keepLastRow,
+      RowTypePtr inputType = nullptr,
+      std::shared_ptr<const KeyedStateSpec> keyedStateSpec = nullptr)
       : core::PlanNode(id),
         outputType_(std::move(outputType)),
+        inputType_(inputType ? std::move(inputType) : outputType_),
         minRetentionTime_(minRetentionTime),
         rowtimeIndex_(rowtimeIndex),
         generateUpdateBefore_(generateUpdateBefore),
         generateInsert_(generateInsert),
-        keepLastRow_(keepLastRow) {}
+        keepLastRow_(keepLastRow),
+        keyedStateSpec_(std::move(keyedStateSpec)) {}
 
   const RowTypePtr& outputType() const override {
     return outputType_;
+  }
+
+  const RowTypePtr& inputType() const {
+    return inputType_;
+  }
+
+  const std::shared_ptr<const KeyedStateSpec>& keyedStateSpec() const {
+    return keyedStateSpec_;
   }
 
   const std::vector<core::PlanNodePtr>& sources() const override;
@@ -788,11 +802,13 @@ class DeduplicateNode : public core::PlanNode {
   void addDetails(std::stringstream& stream) const override;
 
   const RowTypePtr outputType_;
+  const RowTypePtr inputType_;
   int64_t minRetentionTime_;
   int rowtimeIndex_;
   bool generateUpdateBefore_;
   bool generateInsert_;
   bool keepLastRow_;
+  const std::shared_ptr<const KeyedStateSpec> keyedStateSpec_;
 };
 
 class StreamTopNNode : public core::PlanNode {

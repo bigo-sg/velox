@@ -492,6 +492,14 @@ folly::dynamic DeduplicateNode::serialize() const {
   obj["generateUpdateBefore"] = generateUpdateBefore_;
   obj["generateInsert"] = generateInsert_;
   obj["keepLastRow"] = keepLastRow_;
+  obj["inputType"] = inputType_->serialize();
+  if (keyedStateSpec_) {
+    auto specObj = keyedStateSpec_->serialize();
+    // KeyedStateSpec::serialize writes only its fields; the deserialization
+    // registry dispatches on "name", so stamp it here (same as RankNode).
+    specObj["name"] = "KeyedStateSpec";
+    obj["keyedStateSpec"] = std::move(specObj);
+  }
   obj["outputType"] = outputType_->serialize();
   return obj;
 }
@@ -502,6 +510,7 @@ void DeduplicateNode::addDetails(std::stringstream& stream) const {
   stream << ", generateUpdateBefore: " << generateUpdateBefore_;
   stream << ", generateInsert: " << generateInsert_;
   stream << ", keepLastRow: " << keepLastRow_;
+  stream << ", input: " << inputType_->toString();
 }
 
 // static
@@ -510,6 +519,14 @@ core::PlanNodePtr DeduplicateNode::create(
     void* context) {
   auto planNodeId = obj["id"].asString();
   auto outputType = ISerializable::deserialize<RowType>(obj["outputType"]);
+  auto inputType = obj.count("inputType")
+      ? ISerializable::deserialize<RowType>(obj["inputType"])
+      : outputType;
+  std::shared_ptr<const KeyedStateSpec> keyedStateSpec;
+  if (obj.count("keyedStateSpec")) {
+    keyedStateSpec = ISerializable::deserialize<KeyedStateSpec>(
+        obj["keyedStateSpec"], context);
+  }
   return std::make_shared<const DeduplicateNode>(
       planNodeId,
       outputType,
@@ -517,7 +534,9 @@ core::PlanNodePtr DeduplicateNode::create(
       obj["rowtimeIndex"].asInt(),
       obj["generateUpdateBefore"].asBool(),
       obj["generateInsert"].asBool(),
-      obj["keepLastRow"].asBool());
+      obj["keepLastRow"].asBool(),
+      inputType,
+      std::move(keyedStateSpec));
 }
 
 const std::vector<core::PlanNodePtr>& StreamTopNNode::sources() const {
