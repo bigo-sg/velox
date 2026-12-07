@@ -23,6 +23,7 @@
 #include "velox/core/QueryConfig.h"
 #include "velox/functions/Macros.h"
 #include "velox/functions/flinksql/RecordClock.h"
+#include "velox/functions/flinksql/SessionTimeZone.h"
 #include "velox/functions/lib/TimeUtils.h"
 #include "velox/type/Timestamp.h"
 #include "velox/type/Type.h"
@@ -152,7 +153,10 @@ struct CurrentDateFunction {
   FOLLY_ALWAYS_INLINE void initialize(
       const std::vector<TypePtr>& /*inputTypes*/,
       const core::QueryConfig& config) {
-    timeZone_ = getTimeZoneFromConfig(config);
+    // The session timezone is intrinsic to the Flink semantics of these
+    // functions, not a presto-adjust-gated property (gluten-flink disables
+    // adjust_timestamp_to_session_timezone under the wall-as-UTC convention).
+    timeZone_ = detail::getSessionTimeZone(config);
   }
 
   FOLLY_ALWAYS_INLINE void call(out_type<Date>& result) {
@@ -171,6 +175,47 @@ struct CurrentDateFunction {
   const tz::TimeZone* timeZone_ = nullptr;
 };
 
+// DATE from a TIMESTAMP carrying a genuine instant (the gluten planner's
+// erased representation of a Timestamp_LTZ column): the calendar date of
+// the instant in the session timezone, mirroring Flink's
+// DateTimeUtils.timestampWithLocalZoneToDate. The planner routes
+// CAST(TIMESTAMP_LTZ AS DATE) here by name once
+// adjust_timestamp_to_session_timezone is off (with it on, velox's
+// CAST(... AS DATE) took the date in the session zone by accident of the
+// presto fold; with it off it takes the UTC date).
+template <typename TExec>
+struct DateFromInstantFunction {
+  VELOX_DEFINE_FUNCTION_TYPES(TExec);
+
+  // A function with arguments must declare one constant-pointer parameter
+  // per argument in initialize(); a two-parameter initialize() is silently
+  // not detected and never runs.
+  FOLLY_ALWAYS_INLINE void initialize(
+      const std::vector<TypePtr>& /*inputTypes*/,
+      const core::QueryConfig& config,
+      const arg_type<Timestamp>* /*instant*/) {
+    timeZone_ = detail::getSessionTimeZone(config);
+  }
+
+  FOLLY_ALWAYS_INLINE bool call(
+      out_type<Date>& result,
+      const arg_type<Timestamp>& instant) {
+    auto local = instant;
+    if (timeZone_ != nullptr) {
+      local.toTimezone(*timeZone_);
+    }
+    const std::chrono::
+        time_point<std::chrono::system_clock, std::chrono::milliseconds>
+            localTimepoint(std::chrono::milliseconds(local.toMillis()));
+    result = std::chrono::floor<date::days>((localTimepoint).time_since_epoch())
+                 .count();
+    return true;
+  }
+
+ private:
+  const tz::TimeZone* timeZone_ = nullptr;
+};
+
 // Flink CURRENT_TIME: the wall-clock time of day under the session time
 // zone, as the millisecond-of-day INT — the same encoding Flink RowData
 // uses for TIME, so the gluten bridge maps Flink TIME onto velox INTEGER
@@ -183,7 +228,10 @@ struct CurrentTimeFunction {
   FOLLY_ALWAYS_INLINE void initialize(
       const std::vector<TypePtr>& /*inputTypes*/,
       const core::QueryConfig& config) {
-    timeZone_ = getTimeZoneFromConfig(config);
+    // The session timezone is intrinsic to the Flink semantics of these
+    // functions, not a presto-adjust-gated property (gluten-flink disables
+    // adjust_timestamp_to_session_timezone under the wall-as-UTC convention).
+    timeZone_ = detail::getSessionTimeZone(config);
   }
 
   FOLLY_ALWAYS_INLINE void call(out_type<int32_t>& result) {

@@ -29,6 +29,7 @@
 #include "velox/common/base/Exceptions.h"
 #include "velox/core/QueryConfig.h"
 #include "velox/functions/Macros.h"
+#include "velox/functions/flinksql/SessionTimeZone.h"
 #include "velox/functions/lib/DateTimeFormatter.h"
 #include "velox/functions/lib/DateTimeFormatterBuilder.h"
 #include "velox/functions/lib/TimeUtils.h"
@@ -81,17 +82,6 @@ inline void resolveDstGap(Timestamp& timestamp, const tz::TimeZone& tz) {
   const auto offset = (wall - std::chrono::seconds(1)) - utcBefore;
   // Apply the pre-transition offset to the gap time (Java lenient).
   timestamp = Timestamp((wall - offset).count(), timestamp.getNanos());
-}
-
-// Flink renders FROM_UNIXTIME in the session timezone regardless of the
-// adjust_timestamp_to_timezone flag (that flag governs TIMESTAMP
-// storage/comparison, not rendering).
-inline const tz::TimeZone* getSessionTimeZone(const core::QueryConfig& config) {
-  const auto sessionTzName = config.sessionTimezone();
-  if (!sessionTzName.empty()) {
-    return tz::locateZone(sessionTzName);
-  }
-  return nullptr;
 }
 
 // Flink's SimpleDateFormat is lenient in two ways that velox's Joda
