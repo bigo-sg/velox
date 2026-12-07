@@ -29,7 +29,7 @@ WindowAggregator::WindowAggregator(
     std::unique_ptr<exec::Operator> localAggregator,
     std::unique_ptr<exec::Operator> globalAggregator,
     std::vector<std::unique_ptr<StatefulOperator>> targets,
-    std::unique_ptr<KeySelector<RowContainerStateKey>> keySelector,
+    std::unique_ptr<KeySelector> keySelector,
     std::unique_ptr<SliceAssigner> sliceAssigner,
     const long windowInterval,
     const bool useDayLightSaving,

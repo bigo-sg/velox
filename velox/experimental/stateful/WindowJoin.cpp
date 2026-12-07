@@ -23,8 +23,8 @@ namespace facebook::velox::stateful {
 WindowJoin::WindowJoin(
     std::unique_ptr<exec::Operator> leftInput,
     std::unique_ptr<exec::Operator> rightInput,
-    std::unique_ptr<KeySelector<RowContainerStateKey>> leftKeySelector,
-    std::unique_ptr<KeySelector<RowContainerStateKey>> rightKeySelector,
+    std::unique_ptr<KeySelector> leftKeySelector,
+    std::unique_ptr<KeySelector> rightKeySelector,
     std::unique_ptr<exec::Operator> probe,
     std::vector<std::unique_ptr<StatefulOperator>> targets,
     int leftWindowEndIndex,
@@ -96,7 +96,7 @@ void WindowJoin::advance() {
 
 void WindowJoin::processData(
     exec::Operator* input,
-    KeySelector<RowContainerStateKey>* keySelector,
+    KeySelector* keySelector,
     int windowEndIndex,
     ListState<uint32_t, int64_t, RowVectorPtr>* state) {
   auto result = input->getOutput();

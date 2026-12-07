@@ -146,7 +146,7 @@ class StateMap {
 
   /// Sets the entry-existence observer; null (the default) means no
   /// bookkeeping. The observer must outlive this map.
-  void setObserver(KeyRowLifecycleObserver<K>* observer) {
+  void setObserver(KeyRowLifecycleObserver* observer) {
     observer_ = observer;
   }
 
@@ -352,7 +352,7 @@ class StateMap {
   }
 
  private:
-  KeyRowLifecycleObserver<K>* observer_{nullptr};
+  KeyRowLifecycleObserver* observer_{nullptr};
   std::vector<std::shared_ptr<StateMapEntry<K, S>>> primaryTable_;
   std::vector<std::shared_ptr<StateMapEntry<K, S>>> incrementalRehashTable_;
   std::vector<std::shared_ptr<StateMapEntry<K, S>>> empty_;

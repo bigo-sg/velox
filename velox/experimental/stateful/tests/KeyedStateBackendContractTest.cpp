@@ -17,9 +17,9 @@
 // probing and the row handles of AggregatingState, commit() and reclaim(),
 // the restore lifecycle and the checkpoint stream through any
 // CheckpointSink / CheckpointSource, and key values read back through
-// extractKeyColumn(). The tests use the
-// backend only through this surface - no backend type appears outside the
-// type list - so a new backend plugs in by being added to the list.
+// extractKeyColumn(). The tests use the backend only through this surface -
+// no backend type appears outside the type list - so a new backend plugs in
+// by being added to the list.
 #include <gtest/gtest.h>
 
 #include <algorithm>
@@ -43,12 +43,11 @@
 #include "velox/experimental/stateful/state/CheckpointStream.h"
 #include "velox/experimental/stateful/state/HeapKeyedStateBackend.h"
 #include "velox/experimental/stateful/state/KeyedStateBackend.h"
+#include "velox/experimental/stateful/state/LogicalKey.h"
 #include "velox/experimental/stateful/state/Namespace.h"
 #include "velox/experimental/stateful/state/NamespaceSerializer.h"
 #include "velox/experimental/stateful/state/State.h"
 #include "velox/experimental/stateful/state/StateDescriptor.h"
-#include "velox/experimental/stateful/state/StateKey.h"
-#include "velox/experimental/stateful/tests/ByteBufferKeyedStateBackend.h"
 #include "velox/functions/prestosql/aggregates/RegisterAggregateFunctions.h"
 #include "velox/type/Type.h"
 #include "velox/vector/FlatVector.h"
@@ -59,12 +58,10 @@ using namespace facebook::velox;
 
 namespace facebook::velox::stateful {
 
-// The backends the contract runs against: the heap storage, which commits
-// in place, and the test-only byte-buffer storage, which commits through a
-// write-back step and so makes the commit() rules observable.
-using BackendTypes = ::testing::Types<
-    HeapKeyedStateBackend<RowContainerStateKey>,
-    ByteBufferKeyedStateBackend>;
+// The backends the contract runs against: the heap storage, whose keys are
+// key-table rows and which commits in place. A second, byte-keyed key space
+// joins the list once it exists; until then the contract runs on the heap.
+using BackendTypes = ::testing::Types<HeapKeyedStateBackend<LogicalKey>>;
 
 // The memory manager is set once per process: the typed suite below is
 // instantiated once per backend type and each instantiation runs
@@ -224,22 +221,22 @@ class KeyedStateBackendContractTest : public ::testing::TestWithParam<B>,
 
   // Probes 'values' through the production grouping path and returns the
   // resulting per-row state keys.
-  std::vector<RowContainerStateKey> probeKeys(
-      KeySelector<RowContainerStateKey>& selector,
+  std::vector<LogicalKey> probeKeys(
+      KeySelector& selector,
       const std::vector<int64_t>& values) {
     selector.probe(
         this->makeRowVector({this->template makeFlatVector<int64_t>(values)}));
     const auto keys = selector.keys();
-    return std::vector<RowContainerStateKey>(keys.begin(), keys.end());
+    return std::vector<LogicalKey>(keys.begin(), keys.end());
   }
 
-  static folly::Range<const RowContainerStateKey*> range(
-      const std::vector<RowContainerStateKey>& keys) {
-    return folly::Range<const RowContainerStateKey*>(keys.data(), keys.size());
+  static folly::Range<const LogicalKey*> range(
+      const std::vector<LogicalKey>& keys) {
+    return folly::Range<const LogicalKey*>(keys.data(), keys.size());
   }
 
   // The aggregating state of 'descriptor' under the void namespace.
-  std::shared_ptr<AggregatingState<RowContainerStateKey>> aggState(
+  std::shared_ptr<AggregatingState<LogicalKey>> aggState(
       B& backend,
       const AggregatingStateDescriptor& descriptor) {
     return backend.getOrCreateAggregatingState(
@@ -259,8 +256,8 @@ class KeyedStateBackendContractTest : public ::testing::TestWithParam<B>,
 
   // The handles of 'keys' from 'state', in key order.
   std::vector<char*> handles(
-      const std::shared_ptr<AggregatingState<RowContainerStateKey>>& state,
-      const std::vector<RowContainerStateKey>& keys) {
+      const std::shared_ptr<AggregatingState<LogicalKey>>& state,
+      const std::vector<LogicalKey>& keys) {
     std::vector<char*> rows(keys.size(), nullptr);
     state->rows(range(keys), VoidNamespace::instance(), rows.data(), nullptr);
     return rows;
@@ -269,8 +266,8 @@ class KeyedStateBackendContractTest : public ::testing::TestWithParam<B>,
   // Same, with rows()'s created report: created[i] is true when this call
   // created the entry of keys[i].
   std::vector<char*> handles(
-      const std::shared_ptr<AggregatingState<RowContainerStateKey>>& state,
-      const std::vector<RowContainerStateKey>& keys,
+      const std::shared_ptr<AggregatingState<LogicalKey>>& state,
+      const std::vector<LogicalKey>& keys,
       bool* created) {
     std::vector<char*> rows(keys.size(), nullptr);
     state->rows(range(keys), VoidNamespace::instance(), rows.data(), created);
@@ -300,7 +297,7 @@ TYPED_TEST_SUITE(KeyedStateBackendContractTest, BackendTypes);
 TYPED_TEST(KeyedStateBackendContractTest, rowsHandsOutWiredHandles) {
   SumAggregate sum;
   auto backend = this->makeBackend();
-  KeySelector<RowContainerStateKey> selector(backend->keyIndex(), {0});
+  KeySelector selector(backend->keyIndex(), {0});
   const auto keys = this->probeKeys(
       selector, {kCollisionKeyA, kCollisionKeyB, kCollisionKeyA});
   auto state = backend->getOrCreateAggregatingState(
@@ -338,7 +335,7 @@ TYPED_TEST(
     commitKeepsEntriesAndReclaimKeepsTheirKeys) {
   SumAggregate sum;
   auto backend = this->makeBackend();
-  KeySelector<RowContainerStateKey> selector(backend->keyIndex(), {0});
+  KeySelector selector(backend->keyIndex(), {0});
   const auto keys = this->probeKeys(selector, {kCollisionKeyA, kCollisionKeyB});
   auto state = backend->getOrCreateAggregatingState(
       sum.descriptor(this->pool()),
@@ -386,7 +383,7 @@ TYPED_TEST(
     checkpointStreamsThroughSinkAndSource) {
   SumAggregate sumA;
   auto backendA = this->makeBackend();
-  KeySelector<RowContainerStateKey> selectorA(backendA->keyIndex(), {0});
+  KeySelector selectorA(backendA->keyIndex(), {0});
   const auto keysA =
       this->probeKeys(selectorA, {kCollisionKeyA, kCollisionKeyB});
   auto stateA = backendA->getOrCreateAggregatingState(
@@ -407,7 +404,7 @@ TYPED_TEST(
 
   SumAggregate sumB;
   auto backendB = this->makeBackend();
-  KeySelector<RowContainerStateKey> selectorB(backendB->keyIndex(), {0});
+  KeySelector selectorB(backendB->keyIndex(), {0});
   auto stateB = backendB->getOrCreateAggregatingState(
       sumB.descriptor(this->pool()),
       NamespaceSerializerTraits<VoidNamespace>::create());
@@ -435,7 +432,7 @@ TYPED_TEST(
   // restoreBytes() takes the same stream through the convenience.
   SumAggregate sumC;
   auto backendC = this->makeBackend();
-  KeySelector<RowContainerStateKey> selectorC(backendC->keyIndex(), {0});
+  KeySelector selectorC(backendC->keyIndex(), {0});
   auto stateC = backendC->getOrCreateAggregatingState(
       sumC.descriptor(this->pool()),
       NamespaceSerializerTraits<VoidNamespace>::create());
@@ -455,7 +452,7 @@ TYPED_TEST(KeyedStateBackendContractTest, restoreMergesIntoDirtyBackend) {
   constexpr int64_t kLiveOnlyKey = 5;
   SumAggregate sumA;
   auto backendA = this->makeBackend();
-  KeySelector<RowContainerStateKey> selectorA(backendA->keyIndex(), {0});
+  KeySelector selectorA(backendA->keyIndex(), {0});
   const auto keysA =
       this->probeKeys(selectorA, {kCollisionKeyA, kCollisionKeyB});
   auto stateA = backendA->getOrCreateAggregatingState(
@@ -470,7 +467,7 @@ TYPED_TEST(KeyedStateBackendContractTest, restoreMergesIntoDirtyBackend) {
   // stream does not carry.
   SumAggregate sumB;
   auto backendB = this->makeBackend();
-  KeySelector<RowContainerStateKey> selectorB(backendB->keyIndex(), {0});
+  KeySelector selectorB(backendB->keyIndex(), {0});
   const auto keysDirty =
       this->probeKeys(selectorB, {kCollisionKeyA, kLiveOnlyKey});
   auto stateB = backendB->getOrCreateAggregatingState(
@@ -549,7 +546,7 @@ TYPED_TEST(
 TYPED_TEST(KeyedStateBackendContractTest, restoreFlushesUncommittedRows) {
   SumAggregate sumA;
   auto backendA = this->makeBackend();
-  KeySelector<RowContainerStateKey> selectorA(backendA->keyIndex(), {0});
+  KeySelector selectorA(backendA->keyIndex(), {0});
   const auto keysA =
       this->probeKeys(selectorA, {kCollisionKeyA, kCollisionKeyB});
   auto stateA = backendA->getOrCreateAggregatingState(
@@ -564,7 +561,7 @@ TYPED_TEST(KeyedStateBackendContractTest, restoreFlushesUncommittedRows) {
   // storage this is exactly the row the next rows() would hand back.
   SumAggregate sumB;
   auto backendB = this->makeBackend();
-  KeySelector<RowContainerStateKey> selectorB(backendB->keyIndex(), {0});
+  KeySelector selectorB(backendB->keyIndex(), {0});
   const auto keysStaged = this->probeKeys(selectorB, {kCollisionKeyA});
   auto stateB = backendB->getOrCreateAggregatingState(
       sumB.descriptor(this->pool()),
@@ -597,7 +594,7 @@ TYPED_TEST(KeyedStateBackendContractTest, restoreFlushesUncommittedRows) {
 TYPED_TEST(KeyedStateBackendContractTest, rowsReportsCreatedEntries) {
   SumAggregate sumA;
   auto backendA = this->makeBackend();
-  KeySelector<RowContainerStateKey> selectorA(backendA->keyIndex(), {0});
+  KeySelector selectorA(backendA->keyIndex(), {0});
   const auto keysA =
       this->probeKeys(selectorA, {kCollisionKeyA, kCollisionKeyB});
   auto stateA = backendA->getOrCreateAggregatingState(
@@ -616,7 +613,7 @@ TYPED_TEST(KeyedStateBackendContractTest, rowsReportsCreatedEntries) {
 
   SumAggregate sumB;
   auto backendB = this->makeBackend();
-  KeySelector<RowContainerStateKey> selectorB(backendB->keyIndex(), {0});
+  KeySelector selectorB(backendB->keyIndex(), {0});
   auto stateB = backendB->getOrCreateAggregatingState(
       sumB.descriptor(this->pool()),
       NamespaceSerializerTraits<VoidNamespace>::create());
@@ -643,7 +640,7 @@ TYPED_TEST(
     restoreSkipsKeyGroupsOutsideTheBackendRange) {
   SumAggregate sumA;
   auto backendA = this->makeBackend();
-  KeySelector<RowContainerStateKey> selectorA(backendA->keyIndex(), {0});
+  KeySelector selectorA(backendA->keyIndex(), {0});
   const auto keysA =
       this->probeKeys(selectorA, {kCollisionKeyA, kCollisionKeyB});
   ASSERT_NE(keysA[0].keyGroup(), keysA[1].keyGroup());
@@ -658,7 +655,7 @@ TYPED_TEST(
   // The backend owns A's key group alone.
   SumAggregate sumB;
   auto backendB = this->makeBackend(keysA[0].keyGroup(), 1);
-  KeySelector<RowContainerStateKey> selectorB(backendB->keyIndex(), {0});
+  KeySelector selectorB(backendB->keyIndex(), {0});
   auto stateB = backendB->getOrCreateAggregatingState(
       sumB.descriptor(this->pool()),
       NamespaceSerializerTraits<VoidNamespace>::create());
@@ -743,7 +740,7 @@ TYPED_TEST(KeyedStateBackendContractTest, closeReleasesAndLifecycleIsChecked) {
 // behind the index.
 TYPED_TEST(KeyedStateBackendContractTest, extractKeyColumnReadsKeyValues) {
   auto backend = this->makeBackend();
-  KeySelector<RowContainerStateKey> selector(backend->keyIndex(), {0});
+  KeySelector selector(backend->keyIndex(), {0});
   this->probeKeys(selector, {kCollisionKeyA, kCollisionKeyB, kCollisionKeyA});
   const auto distinct = selector.distinctKeys();
   ASSERT_EQ(2, distinct.size());
@@ -782,7 +779,7 @@ TYPED_TEST(KeyedStateBackendContractTest, extractKeyColumnReadsKeyValues) {
 // and a checkpoint round trip through both backends.
 TYPED_TEST(KeyedStateBackendContractTest, valueStateRoundTrips) {
   auto backendA = this->makeBackend();
-  KeySelector<RowContainerStateKey> selectorA(backendA->keyIndex(), {0});
+  KeySelector selectorA(backendA->keyIndex(), {0});
   const auto keysA =
       this->probeKeys(selectorA, {kCollisionKeyA, kCollisionKeyB});
   auto stateA = backendA->template getOrCreateValueState<VoidNamespace>(
@@ -801,7 +798,7 @@ TYPED_TEST(KeyedStateBackendContractTest, valueStateRoundTrips) {
   const auto bytes = backendA->snapshotBytes();
 
   auto backendB = this->makeBackend();
-  KeySelector<RowContainerStateKey> selectorB(backendB->keyIndex(), {0});
+  KeySelector selectorB(backendB->keyIndex(), {0});
   auto stateB = backendB->template getOrCreateValueState<VoidNamespace>(
       ValueStateDescriptor<std::shared_ptr<int64_t>>(
           "value", this->sharedInt64Serializer(), this->pool()));
@@ -818,7 +815,7 @@ TYPED_TEST(KeyedStateBackendContractTest, valueStateRoundTrips) {
 // drops the list, and the elements round-trip through a checkpoint.
 TYPED_TEST(KeyedStateBackendContractTest, listStateRoundTrips) {
   auto backendA = this->makeBackend();
-  KeySelector<RowContainerStateKey> selectorA(backendA->keyIndex(), {0});
+  KeySelector selectorA(backendA->keyIndex(), {0});
   const auto keysA =
       this->probeKeys(selectorA, {kCollisionKeyA, kCollisionKeyB});
   auto stateA = backendA->template getOrCreateListState<VoidNamespace>(
@@ -834,7 +831,7 @@ TYPED_TEST(KeyedStateBackendContractTest, listStateRoundTrips) {
   const auto bytes = backendA->snapshotBytes();
 
   auto backendB = this->makeBackend();
-  KeySelector<RowContainerStateKey> selectorB(backendB->keyIndex(), {0});
+  KeySelector selectorB(backendB->keyIndex(), {0});
   auto stateB = backendB->template getOrCreateListState<VoidNamespace>(
       ListStateDescriptor<int64_t>(
           "list", this->int64Serializer(), this->pool()));
@@ -851,7 +848,7 @@ TYPED_TEST(KeyedStateBackendContractTest, listStateRoundTrips) {
 // key order.
 TYPED_TEST(KeyedStateBackendContractTest, mapStateRoundTrips) {
   auto backendA = this->makeBackend();
-  KeySelector<RowContainerStateKey> selectorA(backendA->keyIndex(), {0});
+  KeySelector selectorA(backendA->keyIndex(), {0});
   const auto keysA =
       this->probeKeys(selectorA, {kCollisionKeyA, kCollisionKeyB});
   auto stateA = backendA->template getOrCreateMapState<VoidNamespace>(
@@ -876,7 +873,7 @@ TYPED_TEST(KeyedStateBackendContractTest, mapStateRoundTrips) {
   const auto bytes = backendA->snapshotBytes();
 
   auto backendB = this->makeBackend();
-  KeySelector<RowContainerStateKey> selectorB(backendB->keyIndex(), {0});
+  KeySelector selectorB(backendB->keyIndex(), {0});
   auto stateB = backendB->template getOrCreateMapState<VoidNamespace>(
       MapStateDescriptor<int64_t, int64_t>(
           "map",

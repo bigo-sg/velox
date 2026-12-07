@@ -27,7 +27,7 @@ class StreamKeyedOperator : public StatefulOperator {
  public:
   StreamKeyedOperator(
       std::unique_ptr<exec::Operator> processor,
-      std::unique_ptr<KeySelector<RowContainerStateKey>> keySelector,
+      std::unique_ptr<KeySelector> keySelector,
       std::vector<std::unique_ptr<StatefulOperator>> targets);
 
   void initialize() override;
@@ -52,7 +52,7 @@ class StreamKeyedOperator : public StatefulOperator {
   }
 
  private:
-  const std::unique_ptr<KeySelector<RowContainerStateKey>> keySelector_;
+  const std::unique_ptr<KeySelector> keySelector_;
   KeyedProcessFunction* processor_;
   std::string name_;
 
