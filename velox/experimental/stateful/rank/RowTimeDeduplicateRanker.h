@@ -14,58 +14,23 @@
  * limitations under the License.
  */
 #pragma once
-#include <cstdint>
 
-#include "velox/exec/Operator.h"
-#include "velox/experimental/stateful/functions/KeyedProcessFunction.h"
+#include "velox/experimental/stateful/rank/DeduplicateRankerBase.h"
 
 namespace facebook::velox::stateful {
 
-/// This class is relevant to Flink RowTimeDeduplicateFunction.
-class RowTimeDeduplicateRanker : public exec::Operator,
-                                 public KeyedProcessFunction {
+/// Rowtime deduplicate state machine: keeps the row with the smallest or
+/// largest rowtime per key and emits INSERT / UPDATE_BEFORE / UPDATE_AFTER.
+class RowTimeDeduplicateRanker : public DeduplicateRankerBase {
  public:
-  RowTimeDeduplicateRanker(
-      int32_t operatorId,
-      exec::DriverCtx* driverCtx,
-      const std::shared_ptr<const core::PlanNode>& rankNode,
-      int64_t minRetentionTime,
-      int rowtimeIndex,
-      bool generateUpdateBefore,
-      bool generateInsert,
-      bool keepLastRow);
+  using DeduplicateRankerBase::DeduplicateRankerBase;
 
-  bool needsInput() const override { return false; }
-
-  void addInput(RowVectorPtr input) override {
-    // No-op: input is fed through StatefulOperator::addInput(StreamElementPtr).
-  }
-
-  RowVectorPtr getOutput() override {
-    return nullptr;
-  }
-
-  exec::BlockingReason isBlocked(ContinueFuture* /*future*/) override {
-    return exec::BlockingReason::kNotBlocked;
-  }
-
-  bool isFinished() override {
-    return false;
-  }
-
-  void open(StreamOperatorStateHandler* stateHandler) override;
-
-  RowVectorPtr processElements(int64_t key, RowVectorPtr input) override;
-
-  void close() override;
+ protected:
+  bool isDuplicate(const KeySlot& slot, vector_size_t row) override;
 
  private:
-  std::shared_ptr<ValueState<int64_t, int64_t, RowVectorPtr>> state_;
-  int64_t minRetentionTime_;
-  int rowtimeIndex_;
-  bool generateUpdateBefore_;
-  bool generateInsert_;
-  bool keepLastRow_;
+  /// Reads the rowtime of a row kept in the row container.
+  Timestamp getStoredRowtime(const char* row);
 };
 
 } // namespace facebook::velox::stateful

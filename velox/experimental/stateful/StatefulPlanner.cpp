@@ -43,6 +43,7 @@
 #include "velox/experimental/stateful/EmptyOperator.h"
 #include "velox/experimental/stateful/GroupWindowAggregator.h"
 #include "velox/experimental/stateful/KeySelector.h"
+#include "velox/experimental/stateful/KeyedStateSpec.h"
 #include "velox/experimental/stateful/LocalWindowAggregator.h"
 #include "velox/experimental/stateful/RowKind.h"
 #include "velox/experimental/stateful/SchemaWithRowKindNode.h"
@@ -63,6 +64,7 @@
 #include "velox/experimental/stateful/agg/GroupAggregator.h"
 #include "velox/experimental/stateful/rank/AppendOnlyTopNRanker.h"
 #include "velox/experimental/stateful/rank/RowTimeDeduplicateRanker.h"
+#include "velox/experimental/stateful/rank/StreamDeduplicateOperator.h"
 #include "velox/experimental/stateful/window/GroupWindowAggsHandler.h"
 
 namespace facebook::velox::stateful {
@@ -411,15 +413,53 @@ StatefulOperatorPtr StatefulPlanner::transformGroupWindowAggregationOperator(
       windowAggNode->isEventTime());
 }
 
-StatefulOperatorPtr StatefulPlanner::transformStreamRankOperator(
-    const StatefulPlanNode& planNode) {
+StatefulOperatorPtr StatefulPlanner::transformDeduplicateOperator(
+    const StatefulPlanNode& planNode,
+    const std::shared_ptr<const DeduplicateNode>& dedupNode) {
   std::vector<StatefulOperatorPtr> targets =
       transformStatefulOperators(planNode.targets());
 
+  // Deduplicate: operator-owned keyed state with a typed backend. The key
+  // schema is carried by DeduplicateNode itself; do not reach into the
+  // generic HashPartitionFunctionSpec.
+  auto keyedStateSpec = dedupNode->keyedStateSpec();
+  VELOX_CHECK_NOT_NULL(
+      keyedStateSpec, "DeduplicateNode requires a keyedStateSpec");
+  auto keyChannels = keyedStateSpec->keyChannels();
+  auto keyTypes = keyedStateSpec->keyTypes();
+  auto ranker = std::make_unique<RowTimeDeduplicateRanker>(
+      nextOperatorId(),
+      ctx_,
+      dedupNode,
+      dedupNode->inputType(),
+      dedupNode->minRetentionTime(),
+      dedupNode->rowtimeIndex(),
+      dedupNode->generateUpdateBefore(),
+      dedupNode->generateInsert(),
+      dedupNode->keepLastRow());
+  return std::make_unique<StreamDeduplicateOperator>(
+      std::move(ranker),
+      std::move(keyChannels),
+      std::move(keyTypes),
+      std::move(targets));
+}
+
+StatefulOperatorPtr StatefulPlanner::transformStreamRankOperator(
+    const StatefulPlanNode& planNode) {
   auto rankNode =
       std::dynamic_pointer_cast<const StreamRankNode>(planNode.node());
   VELOX_CHECK(rankNode, "Failed to cast to StreamRankNode");
 
+  if (auto dedupNode = std::dynamic_pointer_cast<const DeduplicateNode>(
+          rankNode->ranker())) {
+    return transformDeduplicateOperator(planNode, dedupNode);
+  }
+
+  std::vector<StatefulOperatorPtr> targets =
+      transformStatefulOperators(planNode.targets());
+
+  // TopN: legacy StreamKeyedOperator path (not yet migrated to operator-owned
+  // keyed state).
   auto op = transformOperator(rankNode->ranker());
 
   std::unique_ptr<KeySelector> keySelector = std::make_unique<KeySelector>(
@@ -668,18 +708,6 @@ std::unique_ptr<exec::Operator> StatefulPlanner::transformOperator(
         std::make_unique<AggsHandleFunction>(), // TODO: not complete yet
         0,
         aggsHandlerNode->generateUpdateBefore());
-  } else if (
-      auto deduplicateNode =
-          std::dynamic_pointer_cast<const DeduplicateNode>(planNode)) {
-    return std::make_unique<RowTimeDeduplicateRanker>(
-        nextOperatorId(),
-        ctx_,
-        deduplicateNode,
-        deduplicateNode->minRetentionTime(),
-        deduplicateNode->rowtimeIndex(),
-        deduplicateNode->generateUpdateBefore(),
-        deduplicateNode->generateInsert(),
-        deduplicateNode->keepLastRow());
   } else if (
       auto topNNode =
           std::dynamic_pointer_cast<const StreamTopNNode>(planNode)) {
