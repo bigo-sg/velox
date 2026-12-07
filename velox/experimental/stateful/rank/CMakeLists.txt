@@ -15,8 +15,10 @@
 velox_add_library(
   velox_stateful_rank
   OBJECT
+  AbstractTopNRanker.cpp
   AppendOnlyTopNRanker.cpp
   CompactRowValue.cpp
+  FastTop1Ranker.cpp
   RowTimeDeduplicateRanker.cpp)
 
 # The row values are the upstream CompactRow encoding (velox_row_fast).
