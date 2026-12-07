@@ -231,6 +231,8 @@ class HeapAggregatingState : public AggregatingState<K> {
   void snapshotKeyGroup(int32_t keyGroupId, CheckpointWriter& writer) override {
     auto& map =
         stateTable_->stateMapForKeyGroup(static_cast<uint32_t>(keyGroupId));
+    // The snapshot object releases its version on destruction (also on an
+    // exception mid-loop).
     auto snapshot = map.createSnapshot();
     const auto countPosition = writer.writeInt32Placeholder();
     int32_t entryCount = 0;
@@ -245,7 +247,6 @@ class HeapAggregatingState : public AggregatingState<K> {
       }
     }
     writer.patchInt32(countPosition, entryCount);
-    map.releaseSnapshot(snapshot.version);
   }
 
   void restoreEntry(int32_t keyGroupId, CheckpointReader& reader) override {

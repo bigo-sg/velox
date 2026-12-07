@@ -16,6 +16,8 @@
 #pragma once
 #include <cstdint>
 
+#include "velox/common/base/Exceptions.h"
+#include "velox/common/memory/MemoryPool.h"
 #include "velox/experimental/stateful/InternalTimerService.h"
 #include "velox/experimental/stateful/state/CheckpointListener.h"
 #include "velox/experimental/stateful/state/CheckpointStream.h"
@@ -29,6 +31,13 @@
 
 namespace facebook::velox::stateful {
 
+/// Where a backend is in its life. The lifecycle entry points (restore /
+/// snapshot / close) check it; per-entry writes do not.
+enum class BackendPhase { kRegistering, kRestoring, kRunning, kClosed };
+
+// This class is relevant to Flink
+// org.apache.flink.runtime.state.KeyedStateBackend.
+///
 // This class is relevant to Flink
 // org.apache.flink.runtime.state.KeyedStateBackend.
 class KeyedStateBackend : public Snapshotable, public CheckpointListener {
@@ -43,34 +52,84 @@ class KeyedStateBackend : public Snapshotable, public CheckpointListener {
   // callers going through this base class.
   using Snapshotable::snapshot;
 
-  /// Writes the whole keyed state as a checkpoint stream to 'sink'. The
-  /// backend commits its in-memory changes (commit()) and releases dead
-  /// resources (reclaim()) first, so the stream reflects every state entry
-  /// and no dead key row sits across the barrier. Implementations must
-  /// write through the sink and must not require the stream to be buffered
-  /// in full.
-  virtual void snapshot(CheckpointSink& sink) = 0;
+  /// Writes the whole keyed state as a checkpoint stream to 'sink': what
+  /// the stateful operators' checkpoint walk collects through
+  /// StatefulOperator::snapshotState - byte-level checkpointing owned by
+  /// the backend, not the operator. The backend commits its in-memory
+  /// changes (commit()) and releases dead resources (reclaim()) first, so
+  /// the stream reflects every state entry and no dead key row sits across
+  /// the barrier. Allowed while registering or running; refused while
+  /// restoring or after close. Implementations must write through the sink
+  /// and must not require the stream to be buffered in full.
+  virtual void snapshot(CheckpointSink& sink) {
+    VELOX_CHECK(
+        phase_ == BackendPhase::kRegistering ||
+            phase_ == BackendPhase::kRunning,
+        "A keyed state backend cannot snapshot while {}",
+        phaseName(phase_));
+    onSnapshot(sink);
+  }
+
+  /// Enters the restoring phase. A no-op while already restoring; refused
+  /// once the backend is running (production restore happens at
+  /// initialization, before any input) or closed.
+  virtual void beginRestore() {
+    VELOX_CHECK(
+        phase_ == BackendPhase::kRegistering ||
+            phase_ == BackendPhase::kRestoring,
+        "A keyed state backend cannot begin a restore while {}",
+        phaseName(phase_));
+    if (phase_ == BackendPhase::kRegistering) {
+      phase_ = BackendPhase::kRestoring;
+      onBeginRestore();
+    }
+  }
 
   /// Reads a checkpoint stream produced by snapshot(CheckpointSink&) back
-  /// into the backend, merging its entries into the states registered
-  /// before the call (as in Flink): an entry in the stream overwrites a
-  /// live entry of the same key, and a live entry the stream does not carry
-  /// is left alone. Implementations land their uncommitted changes first
-  /// (commit()), as snapshot() does: the merge must see every live entry,
-  /// and no uncommitted row may shadow a restored one. Handles handed out
-  /// before restore do not survive it. Implementations must consume the
-  /// stream through 'source' and must not require it to be buffered in
-  /// full.
-  virtual void restore(CheckpointSource& source) = 0;
+  /// into the states registered before the call (an entry in the stream
+  /// overwrites a live entry of the same key, a live entry the stream
+  /// does not carry is left alone). Only valid between beginRestore and
+  /// completeRestore; the walk calls it once per assigned stream, a
+  /// covering stream at a time, and the pieces of a scale-down in
+  /// sequence. Handles handed out before restore do not survive it.
+  /// Implementations must consume the stream through 'source' and must not
+  /// require it to be buffered in full.
+  virtual void restore(CheckpointSource& source) {
+    VELOX_CHECK(
+        phase_ == BackendPhase::kRestoring,
+        "A keyed state backend can only restore between beginRestore and completeRestore, not while {}",
+        phaseName(phase_));
+    onRestore(source);
+  }
 
-  /// Commits state changes this backend still holds in memory to its
-  /// storage. No-op for backends whose state is committed in place.
-  virtual void commit() = 0;
+  /// Leaves the restoring phase: the backend is running. A no-op while
+  /// already running; refused before beginRestore or after close.
+  virtual void completeRestore() {
+    VELOX_CHECK(
+        phase_ == BackendPhase::kRestoring || phase_ == BackendPhase::kRunning,
+        "A keyed state backend cannot complete a restore while {}",
+        phaseName(phase_));
+    if (phase_ == BackendPhase::kRestoring) {
+      phase_ = BackendPhase::kRunning;
+      onCompleteRestore();
+    }
+  }
 
-  /// Releases resources no state entry refers to any more (index entries,
-  /// cached rows, ...). Callers must not hold any accessor result across
-  /// it. Implementations may make it a no-op.
-  virtual void reclaim() = 0;
+  /// Releases the backend's resources (storages, key table, ...). Valid in
+  /// any phase and idempotent: an operator's close() and its destructor
+  /// both call it, and the second call finds nothing to do. Nothing but
+  /// close() is allowed afterwards.
+  virtual void close() {
+    if (phase_ == BackendPhase::kClosed) {
+      return;
+    }
+    phase_ = BackendPhase::kClosed;
+    onClose();
+  }
+
+  BackendPhase phase() const {
+    return phase_;
+  }
 
   /// Convenience: writes the checkpoint stream into an in-memory buffer and
   /// returns it. Backends whose state is fully resident materialize the
@@ -81,11 +140,25 @@ class KeyedStateBackend : public Snapshotable, public CheckpointListener {
     return sink.finish();
   }
 
-  /// Convenience: feeds the given stream to restore(CheckpointSource&).
+  /// Convenience for a single stream outside the walk (tests, tools):
+  /// feeds the given stream to restore(CheckpointSource&) between its own
+  /// beginRestore / completeRestore pair. The walk pairs the stream
+  /// restores itself and calls restore(CheckpointSource&) directly.
   void restoreBytes(std::string_view bytes) {
+    beginRestore();
     BufferCheckpointSource source(bytes);
     restore(source);
+    completeRestore();
   }
+
+  /// Commits state changes this backend still holds in memory to its
+  /// storage. No-op for backends whose state is committed in place.
+  virtual void commit() = 0;
+
+  /// Releases resources no state entry refers to any more (index entries,
+  /// cached rows, ...). Callers must not hold any accessor result across
+  /// it. Implementations may make it a no-op.
+  virtual void reclaim() = 0;
 
   virtual std::shared_ptr<MapState<uint32_t, int, RowVectorPtr, int>>
   getOrCreateMapState(StateDescriptor& stateDescriptor) = 0;
@@ -112,6 +185,41 @@ class KeyedStateBackend : public Snapshotable, public CheckpointListener {
   virtual std::shared_ptr<InternalTimerService<int64_t, TimeWindow>>
   createGroupWindowAggTimerService(
       Triggerable<int64_t, TimeWindow>* triggerable) = 0;
+
+  // --- The lifecycle hooks a backend implements; the public entry points
+  // above run the phase checks and call these.
+
+  /// The snapshot body: commit, reclaim, write the stream.
+  virtual void onSnapshot(CheckpointSink& sink) = 0;
+
+  /// The restore body for one stream.
+  virtual void onRestore(CheckpointSource& source) = 0;
+
+  /// Runs once when the backend enters the restoring phase.
+  virtual void onBeginRestore() {}
+
+  /// Runs once when the backend leaves the restoring phase.
+  virtual void onCompleteRestore() {}
+
+  /// Releases the backend's resources; runs once, from close().
+  virtual void onClose() {}
+
+ private:
+  static const char* phaseName(BackendPhase phase) {
+    switch (phase) {
+      case BackendPhase::kRegistering:
+        return "registering";
+      case BackendPhase::kRestoring:
+        return "restoring";
+      case BackendPhase::kRunning:
+        return "running";
+      case BackendPhase::kClosed:
+        return "closed";
+    }
+    return "unknown";
+  }
+
+  BackendPhase phase_{BackendPhase::kRegistering};
 };
 
 template <typename K>

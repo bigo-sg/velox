@@ -65,16 +65,24 @@ class RocksDBKeyedStateBackend : public KeyedStateBackend {
   createGroupWindowAggTimerService(
       Triggerable<int64_t, TimeWindow>* triggerable) override;
 
-  // Deprecated, this maybe removed later
+  // Deprecated, this maybe removed later. The using-declaration keeps the
+  // base's streaming snapshot(CheckpointSink&) visible next to it.
+  using KeyedStateBackend::snapshot;
   void snapshot(
       int64_t checkpointId,
       int64_t timestamp,
       CheckpointOptions checkpointOptions) override;
 
-  void snapshot(CheckpointSink& sink) override;
+  // The checkpoint plane is not implemented for the RocksDB backend yet;
+  // the operators' checkpoint walk fails loud here instead of silently
+  // producing an empty snapshot. The phase checks and the restore pairing
+  // live in the base; these are the body hooks the base calls.
+  void onSnapshot(CheckpointSink& sink) override;
 
-  void restore(CheckpointSource& source) override;
+  void onRestore(CheckpointSource& source) override;
 
+  // Same for the commit / reclaim pair: the RocksDB backend has no key
+  // table and no staging yet, so there is nothing either would do.
   void commit() override;
 
   void reclaim() override;
