@@ -16,6 +16,7 @@
 #pragma once
 
 #include <cstdint>
+#include <memory>
 
 namespace facebook::velox::stateful {
 
@@ -24,6 +25,12 @@ namespace facebook::velox::stateful {
 /// namespace type N. Orthogonal to StateKey: the namespace must be stripped
 /// out of the key RowContainer because it is dynamically generated (window
 /// ids are not known up front) and cannot be probed jointly with the key.
+///
+/// The namespace crosses engine boundaries as this runtime contract, not as
+/// a static type: state storages erase their namespace dimension to
+/// Namespace and hold entries' namespaces as immutable clones, so a state
+/// handle created through one namespace type never depends on that type at
+/// storage level.
 class Namespace {
  public:
   virtual ~Namespace() = default;
@@ -37,16 +44,48 @@ class Namespace {
 
   /// Identifies the namespace kind - the domain concept the namespace
   /// belongs to (the void namespace, a time window, ...). Every namespace
-  /// type declares its kind next to its class, as a constant numbered from
-  /// 1; 0 is reserved. The kind is a process-stable number (it may be
-  /// recorded in checkpoint metadata next to the serializer's schema id),
-  /// and a backend that mixes namespace kinds across its states checks it
-  /// at the state's entry points: a namespace of another kind handed to a
-  /// state fails there instead of probing with it.
+  /// type declares its kind next to its class as a static constant
+  /// `static constexpr uint32_t kKind`, numbered from 1 (0 is reserved),
+  /// and `kind()` returns that constant: the kind is a property of the
+  /// type, readable without an instance (TypedNamespaceSerializer<N> reads
+  /// N::kKind, so a namespace type need not be default-constructible). The
+  /// kind is a process-stable number (it may be recorded in checkpoint
+  /// metadata next to the serializer's schema id), and a backend that
+  /// mixes namespace kinds across its states checks it at the state's
+  /// entry points: a namespace of another kind handed to a state fails
+  /// there instead of probing with it.
   virtual uint32_t kind() const = 0;
+
+  /// An owning immutable copy safe to store in a state entry; stateless
+  /// namespaces return a shared singleton.
+  virtual std::shared_ptr<const Namespace> clone() const = 0;
 };
 
 /// Kind of VoidNamespace.
+/// One namespace clone per call, for a storage whose entries hold clones:
+/// every key of one call carries the same namespace (a batch under one
+/// window), so the storage clones it once and hands the entries the shared
+/// pointer instead of cloning per entry - the void namespace's clone is a
+/// singleton and pays nothing either way, a window namespace's is an
+/// allocation per entry. The next call with the same namespace reuses the
+/// clone; reset() drops it (on clear, with the entries).
+class NamespaceCloneCache {
+ public:
+  std::shared_ptr<const Namespace> shared(const Namespace& ns) {
+    if (!last_ || !last_->equals(ns)) {
+      last_ = ns.clone();
+    }
+    return last_;
+  }
+
+  void reset() {
+    last_.reset();
+  }
+
+ private:
+  std::shared_ptr<const Namespace> last_;
+};
+
 constexpr uint32_t kVoidNamespaceKind = 1;
 
 /// Namespace for non-window operators (GroupAggregator etc.). All instances
@@ -57,6 +96,8 @@ constexpr uint32_t kVoidNamespaceKind = 1;
 /// (the window), not after a storage type.
 class VoidNamespace : public Namespace {
  public:
+  static constexpr uint32_t kKind = kVoidNamespaceKind;
+
   static const VoidNamespace& instance() {
     static VoidNamespace kInstance;
     return kInstance;
@@ -73,7 +114,13 @@ class VoidNamespace : public Namespace {
   }
 
   uint32_t kind() const override {
-    return kVoidNamespaceKind;
+    return kKind;
+  }
+
+  std::shared_ptr<const Namespace> clone() const override {
+    static const std::shared_ptr<const VoidNamespace> kShared =
+        std::make_shared<VoidNamespace>();
+    return kShared;
   }
 };
 

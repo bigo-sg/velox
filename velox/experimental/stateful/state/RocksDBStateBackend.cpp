@@ -29,27 +29,6 @@ std::string RocksDBStateBackend::getName() const {
   return "rocksdb";
 }
 
-std::shared_ptr<KeyedStateBackend>
-RocksDBStateBackend::createKeyedStateBackend() {
-  const std::shared_ptr<const RocksDBKeyedStateBackendParameters>
-      rocksdbStateParams =
-          std::dynamic_pointer_cast<const RocksDBKeyedStateBackendParameters>(
-              parameters_);
-  VELOX_CHECK(
-      rocksdbStateParams != nullptr,
-      "The provided parameters are not for rocksdb state backend.");
-  return std::make_shared<RocksDBKeyedStateBackend>(
-      rocksdbStateParams->getDB(),
-      rocksdbStateParams->getReadOptions(),
-      rocksdbStateParams->getWriteOptions(),
-      rocksdbStateParams->getStates(),
-      rocksdbStateParams->getColumnFamilies(),
-      rocksdbStateParams->getStateOperators(),
-      rocksdbStateParams->getStateKeys(),
-      rocksdbStateParams->getStateNamespaces(),
-      rocksdbStateParams->getStateValues());
-}
-
 folly::dynamic RocksDBStateBackend::serialize() const {
   folly::dynamic obj;
   return obj;

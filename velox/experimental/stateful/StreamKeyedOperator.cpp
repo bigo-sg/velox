@@ -19,7 +19,7 @@ namespace facebook::velox::stateful {
 
 StreamKeyedOperator::StreamKeyedOperator(
     std::unique_ptr<exec::Operator> processor,
-    std::unique_ptr<KeySelector> keySelector,
+    std::unique_ptr<KeySelector<RowContainerStateKey>> keySelector,
     std::vector<std::unique_ptr<StatefulOperator>> targets)
     : StatefulOperator(std::move(processor), std::move(targets)),
       keySelector_(std::move(keySelector)),

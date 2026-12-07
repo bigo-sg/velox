@@ -20,7 +20,6 @@
 #include <memory>
 #include <sstream>
 #include <string>
-#include <type_traits>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -61,12 +60,40 @@ namespace facebook::velox::stateful {
 /// contract test pins. The payload bytes are the heap format (one
 /// [length + presto-serde bytes] frame per accumulator); the test double
 /// shares the encode/decode code rather than the layout being a contract.
+/// The double's checkpoint plane over its states: every state (the
+/// aggregating one and the value / list / map storages below) writes its
+/// committed entries under the backend's loop and reads the ones of its own
+/// key groups back, through these three; the double keeps them rather than
+/// the heap's per-key-group snapshotKeyGroup / restoreEntry because its
+/// entries are addressed by key bytes alone and tagged with the key group.
+class ByteBufferState : public State {
+ public:
+  ~ByteBufferState() override = default;
+
+  /// Lands whatever the state staged into its committed bytes; a no-op for
+  /// the states that commit in place.
+  virtual void commit() = 0;
+
+  /// Writes every committed entry - the key-group tag and the entry frames
+  /// (empty namespace, key bytes, payload bytes) - under an int32 count.
+  virtual void writeEntries(CheckpointWriter& writer) const = 0;
+
+  /// Reads one entry, storing it only when its key group is one of the
+  /// backend's [backendStartKeyGroup, +backendNumKeyGroups).
+  virtual void readEntry(
+      CheckpointReader& reader,
+      uint32_t backendStartKeyGroup,
+      uint32_t backendNumKeyGroups) = 0;
+};
+
 class ByteBufferAggregatingState
-    : public AggregatingState<RowContainerStateKey, VoidNamespace> {
+    : public AggregatingState<RowContainerStateKey>,
+      public ByteBufferState {
  public:
   ByteBufferAggregatingState(
       const AggregatingStateDescriptor& descriptor,
       std::shared_ptr<TypeSerializer<RowContainerStateKey>> keySerializer,
+      std::shared_ptr<NamespaceSerializer> nsSerializer,
       KeyRowLifecycleObserver<RowContainerStateKey>* keyLifecycle)
       : staging_(std::make_unique<exec::RowContainer>(
             std::vector<TypePtr>{},
@@ -83,8 +110,17 @@ class ByteBufferAggregatingState
         pool_(descriptor.memoryPool()),
         keySerializer_(std::move(keySerializer)),
         keyLifecycle_(keyLifecycle),
+        nsSerializer_(std::move(nsSerializer)),
+        nsKind_(nsSerializer_->kind()),
         valueSchemaId_(
             "presto-agg:" + spillTypesSchema(descriptor.spillTypes())) {
+    // The byte map addresses entries by key alone, which holds for the void
+    // namespace only: it is the single namespace of a state, so a key names
+    // one entry.
+    VELOX_CHECK_EQ(
+        nsKind_,
+        kVoidNamespaceKind,
+        "The byte-buffer backend stores aggregating state under the void namespace only");
     // The wiring the contract asks of a state: each aggregate function
     // points at its accumulator column of the row storage.
     const auto& aggregates = descriptor.aggregates();
@@ -103,21 +139,22 @@ class ByteBufferAggregatingState
 
   void rows(
       folly::Range<const RowContainerStateKey*> keys,
-      const VoidNamespace& /* ns */,
+      const Namespace& ns,
       char** outRows,
       bool* created) override {
+    checkNamespace(ns);
     for (size_t i = 0; i < keys.size(); ++i) {
       outRows[i] = stagedRow(keys[i], created ? created + i : nullptr);
     }
   }
 
-  char* row(const RowContainerStateKey& key, const VoidNamespace& /* ns */)
-      override {
+  char* row(const RowContainerStateKey& key, const Namespace& ns) override {
+    checkNamespace(ns);
     return stagedRow(key);
   }
 
-  void remove(const RowContainerStateKey& key, const VoidNamespace& /* ns */)
-      override {
+  void remove(const RowContainerStateKey& key, const Namespace& ns) override {
+    checkNamespace(ns);
     const auto keyBytes = keySerializer_->serialize(key);
     if (!hasEntry(keyBytes)) {
       return;
@@ -138,7 +175,7 @@ class ByteBufferAggregatingState
   /// Writes the staged rows into the byte map and drops the staging rows:
   /// from here on the entries live in committed form, and every handle
   /// handed out before is invalid.
-  void commit() {
+  void commit() override {
     for (const auto& [keyBytes, row] : staged_) {
       storage_[keyBytes] = serializeRow(row);
     }
@@ -156,7 +193,7 @@ class ByteBufferAggregatingState
   /// probe; the heap backend skips whole key-group blocks the same way). In
   /// the byte order of the map (the contract test does not rely on a
   /// particular order).
-  void writeEntries(CheckpointWriter& writer) const {
+  void writeEntries(CheckpointWriter& writer) const override {
     const auto countPosition = writer.writeInt32Placeholder();
     int32_t entryCount = 0;
     for (const auto& [keyBytes, payload] : storage_) {
@@ -179,7 +216,7 @@ class ByteBufferAggregatingState
   void readEntry(
       CheckpointReader& reader,
       uint32_t backendStartKeyGroup,
-      uint32_t backendNumKeyGroups) {
+      uint32_t backendNumKeyGroups) override {
     const auto keyGroup = reader.readUInt32();
     const auto frames = readEntryFrames(reader);
     if (keyGroup < backendStartKeyGroup ||
@@ -203,7 +240,7 @@ class ByteBufferAggregatingState
   }
 
   std::string namespaceSchemaId() const override {
-    return nsSerializer_.schemaId();
+    return nsSerializer_->schemaId();
   }
 
   std::string valueSchemaId() const override {
@@ -211,6 +248,16 @@ class ByteBufferAggregatingState
   }
 
  private:
+  /// The use-time guard of the runtime namespace, as on the heap state.
+  void checkNamespace(const Namespace& ns) const {
+    VELOX_CHECK_EQ(
+        ns.kind(),
+        nsKind_,
+        "This state holds namespaces of kind {} and cannot take one of kind {}",
+        nsKind_,
+        ns.kind());
+  }
+
   /// The staging row for 'key': an already staged row as is, a committed
   /// entry materialized back into a row (fresh accumulators, then the
   /// stored intermediates merged in), or a fresh row for a new entry.
@@ -339,7 +386,8 @@ class ByteBufferAggregatingState
   memory::MemoryPool* pool_;
   std::shared_ptr<TypeSerializer<RowContainerStateKey>> keySerializer_;
   KeyRowLifecycleObserver<RowContainerStateKey>* keyLifecycle_;
-  VoidNamespaceSerializer nsSerializer_;
+  std::shared_ptr<NamespaceSerializer> nsSerializer_;
+  const uint32_t nsKind_;
   const std::string valueSchemaId_;
 };
 
@@ -357,7 +405,415 @@ class ByteBufferAggregatingState
 /// restore feeds a wider stream.
 /// Aggregating state under the void namespace only; everything else on the
 /// interface is not-implemented, as on the heap backend.
-class ByteBufferKeyedStateBackend : public KeyedStateBackend {
+/// The value / list / map storages on the double, the engine half of the
+/// three families (ValueStateStorage<RowContainerStateKey> and its
+/// siblings). The committed entries are a byte map from key bytes to
+/// payload bytes - the heap format, produced through the descriptor's
+/// serializer's type-erased methods - so these states commit in place and
+/// hold nothing staged: the write-back step the aggregating state exercises
+/// needs row handles, which these families do not hand out. Entries are
+/// addressed by key alone, which holds for the void namespace only.
+class ByteBufferEntries {
+ public:
+  virtual ~ByteBufferEntries() = default;
+
+ protected:
+  explicit ByteBufferEntries(
+      std::shared_ptr<TypeSerializer<RowContainerStateKey>> keySerializer,
+      KeyRowLifecycleObserver<RowContainerStateKey>* keyLifecycle)
+      : keySerializer_(std::move(keySerializer)), keyLifecycle_(keyLifecycle) {}
+
+  // Stores the entry, reporting the key's first entry to the key table's
+  // lifecycle (the key row is kept while any entry refers to it).
+  void store(const std::string& keyBytes, std::string payload) {
+    if (storage_.count(keyBytes) == 0) {
+      keyLifecycle_->onEntryAdded(keySerializer_->deserialize(keyBytes));
+    }
+    storage_[keyBytes] = std::move(payload);
+  }
+
+  // Drops the entry, reporting the key's last one; a miss is a no-op.
+  void drop(const std::string& keyBytes) {
+    if (storage_.erase(keyBytes) > 0) {
+      keyLifecycle_->onEntryRemoved(keySerializer_->deserialize(keyBytes));
+    }
+  }
+
+  std::shared_ptr<TypeSerializer<RowContainerStateKey>> keySerializer_;
+  KeyRowLifecycleObserver<RowContainerStateKey>* const keyLifecycle_;
+  std::map<std::string, std::string> storage_;
+};
+
+template <typename Derived>
+class ByteBufferStateBase : public Derived,
+                            public ByteBufferState,
+                            public ByteBufferEntries {
+ public:
+  void commit() override {}
+
+  void writeEntries(CheckpointWriter& writer) const override {
+    const auto countPosition = writer.writeInt32Placeholder();
+    int32_t entryCount = 0;
+    for (const auto& [keyBytes, payload] : storage_) {
+      writer.writeUInt32(keySerializer_->deserialize(keyBytes).keyGroup());
+      writeEntryFrames(writer, std::string_view(), keyBytes, payload);
+      ++entryCount;
+    }
+    writer.patchInt32(countPosition, entryCount);
+  }
+
+  void readEntry(
+      CheckpointReader& reader,
+      uint32_t backendStartKeyGroup,
+      uint32_t backendNumKeyGroups) override {
+    const auto keyGroup = reader.readUInt32();
+    const auto frames = readEntryFrames(reader);
+    if (keyGroup < backendStartKeyGroup ||
+        keyGroup >= backendStartKeyGroup + backendNumKeyGroups) {
+      return;
+    }
+    const auto key = keySerializer_->deserialize(frames.key);
+    VELOX_CHECK_EQ(
+        key.keyGroup(),
+        keyGroup,
+        "Corrupt checkpoint: entry key belongs to key group {}, its tag says {}",
+        key.keyGroup(),
+        keyGroup);
+    store(std::string(frames.key), std::string(frames.payload));
+  }
+
+ protected:
+  ByteBufferStateBase(
+      std::shared_ptr<TypeSerializer<RowContainerStateKey>> keySerializer,
+      KeyRowLifecycleObserver<RowContainerStateKey>* keyLifecycle)
+      : ByteBufferEntries(std::move(keySerializer), keyLifecycle) {}
+};
+
+class ByteBufferValueStateStorage
+    : public ByteBufferStateBase<ValueStateStorage<RowContainerStateKey>> {
+ public:
+  ByteBufferValueStateStorage(
+      TypeSerializerPtr valueSerializer,
+      std::shared_ptr<NamespaceSerializer> nsSerializer,
+      std::shared_ptr<TypeSerializer<RowContainerStateKey>> keySerializer,
+      KeyRowLifecycleObserver<RowContainerStateKey>* keyLifecycle)
+      : ByteBufferStateBase(std::move(keySerializer), keyLifecycle),
+        valueSerializer_(std::move(valueSerializer)),
+        nsSerializer_(std::move(nsSerializer)),
+        nsKind_(nsSerializer_->kind()) {}
+
+  const TypeSerializerPtr& serializer() const override {
+    return valueSerializer_;
+  }
+
+  std::shared_ptr<const void> value(
+      const RowContainerStateKey& key,
+      const Namespace& ns) override {
+    checkNamespace(ns);
+    const auto it = storage_.find(keySerializer_->serialize(key));
+    return it == storage_.end()
+        ? nullptr
+        : valueSerializer_->deserializeTypeErased(it->second);
+  }
+
+  void update(
+      const RowContainerStateKey& key,
+      const Namespace& ns,
+      std::shared_ptr<const void> value) override {
+    checkNamespace(ns);
+    store(
+        keySerializer_->serialize(key),
+        valueSerializer_->serializeTypeErased(value));
+  }
+
+  void remove(const RowContainerStateKey& key, const Namespace& ns) override {
+    checkNamespace(ns);
+    drop(keySerializer_->serialize(key));
+  }
+
+  void clear() override {
+    for (const auto& [keyBytes, payload] : storage_) {
+      keyLifecycle_->onEntryRemoved(keySerializer_->deserialize(keyBytes));
+    }
+    storage_.clear();
+  }
+
+  std::string namespaceSchemaId() const override {
+    return nsSerializer_->schemaId();
+  }
+
+  std::string valueSchemaId() const override {
+    return valueSerializer_->schemaId();
+  }
+
+ private:
+  void checkNamespace(const Namespace& ns) const {
+    VELOX_CHECK_EQ(
+        ns.kind(),
+        nsKind_,
+        "This state stores entries under the namespace kind {} only",
+        nsKind_);
+  }
+
+  const TypeSerializerPtr valueSerializer_;
+  const std::shared_ptr<NamespaceSerializer> nsSerializer_;
+  const uint32_t nsKind_;
+};
+
+/// The list payload is the heap format: the element count followed by the
+/// length-prefixed serialization of each element.
+class ByteBufferListStateStorage
+    : public ByteBufferStateBase<ListStateStorage<RowContainerStateKey>> {
+ public:
+  ByteBufferListStateStorage(
+      TypeSerializerPtr elementSerializer,
+      std::shared_ptr<NamespaceSerializer> nsSerializer,
+      std::shared_ptr<TypeSerializer<RowContainerStateKey>> keySerializer,
+      KeyRowLifecycleObserver<RowContainerStateKey>* keyLifecycle)
+      : ByteBufferStateBase(std::move(keySerializer), keyLifecycle),
+        elementSerializer_(std::move(elementSerializer)),
+        nsSerializer_(std::move(nsSerializer)),
+        nsKind_(nsSerializer_->kind()) {}
+
+  const TypeSerializerPtr& serializer() const override {
+    return elementSerializer_;
+  }
+
+  std::vector<std::shared_ptr<const void>> get(
+      const RowContainerStateKey& key,
+      const Namespace& ns) override {
+    checkNamespace(ns);
+    const auto it = storage_.find(keySerializer_->serialize(key));
+    if (it == storage_.end()) {
+      return {};
+    }
+    CheckpointReader reader(it->second.data(), it->second.size());
+    const auto size = reader.readInt32();
+    std::vector<std::shared_ptr<const void>> elements;
+    elements.reserve(size);
+    for (int32_t i = 0; i < size; ++i) {
+      elements.push_back(
+          elementSerializer_->deserializeTypeErased(reader.readBytes()));
+    }
+    return elements;
+  }
+
+  void add(
+      const RowContainerStateKey& key,
+      const Namespace& ns,
+      std::shared_ptr<const void> value) override {
+    checkNamespace(ns);
+    // The payload is rewritten whole: the count, then every element.
+    auto elements = get(key, ns);
+    elements.push_back(std::move(value));
+    std::string blob;
+    CheckpointWriter writer(blob);
+    writer.writeInt32(static_cast<int32_t>(elements.size()));
+    for (const auto& element : elements) {
+      writer.writeBytes(elementSerializer_->serializeTypeErased(element));
+    }
+    store(keySerializer_->serialize(key), std::move(blob));
+  }
+
+  void remove(const RowContainerStateKey& key, const Namespace& ns) override {
+    checkNamespace(ns);
+    drop(keySerializer_->serialize(key));
+  }
+
+  void clear() override {
+    for (const auto& [keyBytes, payload] : storage_) {
+      keyLifecycle_->onEntryRemoved(keySerializer_->deserialize(keyBytes));
+    }
+    storage_.clear();
+  }
+
+  std::string namespaceSchemaId() const override {
+    return nsSerializer_->schemaId();
+  }
+
+  std::string valueSchemaId() const override {
+    return "list<" + elementSerializer_->schemaId() + ">";
+  }
+
+ private:
+  void checkNamespace(const Namespace& ns) const {
+    VELOX_CHECK_EQ(
+        ns.kind(),
+        nsKind_,
+        "This state stores entries under the namespace kind {} only",
+        nsKind_);
+  }
+
+  const TypeSerializerPtr elementSerializer_;
+  const std::shared_ptr<NamespaceSerializer> nsSerializer_;
+  const uint32_t nsKind_;
+};
+
+/// The map payload is the heap format: the user-entry count followed by
+/// the length-prefixed serialization of each user key and user value, in
+/// the user key serializer's order (lessTypeErased).
+class ByteBufferMapStateStorage
+    : public ByteBufferStateBase<MapStateStorage<RowContainerStateKey>> {
+ public:
+  using UserKey = std::shared_ptr<const void>;
+  using UserValue = std::shared_ptr<const void>;
+
+  /// The user-key order through the serializer, as the heap storage's.
+  struct ErasedLess {
+    explicit ErasedLess(TypeSerializerPtr serializer)
+        : serializer_(std::move(serializer)) {}
+    bool operator()(const UserKey& a, const UserKey& b) const {
+      return serializer_->lessTypeErased(a, b);
+    }
+    const TypeSerializerPtr serializer_;
+  };
+
+  using Map = std::map<UserKey, UserValue, ErasedLess>;
+
+  ByteBufferMapStateStorage(
+      TypeSerializerPtr userKeySerializer,
+      TypeSerializerPtr userValueSerializer,
+      std::shared_ptr<NamespaceSerializer> nsSerializer,
+      std::shared_ptr<TypeSerializer<RowContainerStateKey>> keySerializer,
+      KeyRowLifecycleObserver<RowContainerStateKey>* keyLifecycle)
+      : ByteBufferStateBase(std::move(keySerializer), keyLifecycle),
+        userKeySerializer_(std::move(userKeySerializer)),
+        userValueSerializer_(std::move(userValueSerializer)),
+        nsSerializer_(std::move(nsSerializer)),
+        nsKind_(nsSerializer_->kind()) {}
+
+  const TypeSerializerPtr& userKeySerializer() const override {
+    return userKeySerializer_;
+  }
+
+  const TypeSerializerPtr& userValueSerializer() const override {
+    return userValueSerializer_;
+  }
+
+  UserValue get(
+      const RowContainerStateKey& key,
+      const Namespace& ns,
+      const UserKey& userKey) override {
+    checkNamespace(ns);
+    const auto it = storage_.find(keySerializer_->serialize(key));
+    if (it == storage_.end()) {
+      return nullptr;
+    }
+    auto map = deserializeMap(it->second);
+    const auto entry = map->find(userKey);
+    return entry == map->end() ? nullptr : entry->second;
+  }
+
+  void put(
+      const RowContainerStateKey& key,
+      const Namespace& ns,
+      UserKey userKey,
+      UserValue value) override {
+    checkNamespace(ns);
+    const auto keyBytes = keySerializer_->serialize(key);
+    const auto it = storage_.find(keyBytes);
+    auto map = it == storage_.end()
+        ? std::make_shared<Map>(ErasedLess(userKeySerializer_))
+        : deserializeMap(it->second);
+    (*map)[std::move(userKey)] = std::move(value);
+    store(keyBytes, serializeMap(*map));
+  }
+
+  std::vector<std::pair<UserKey, UserValue>> entries(
+      const RowContainerStateKey& key,
+      const Namespace& ns) override {
+    checkNamespace(ns);
+    const auto it = storage_.find(keySerializer_->serialize(key));
+    if (it == storage_.end()) {
+      return {};
+    }
+    auto map = deserializeMap(it->second);
+    std::vector<std::pair<UserKey, UserValue>> result;
+    result.reserve(map->size());
+    for (auto& [userKey, userValue] : *map) {
+      result.emplace_back(userKey, userValue);
+    }
+    return result;
+  }
+
+  void remove(
+      const RowContainerStateKey& key,
+      const Namespace& ns,
+      const UserKey& userKey) override {
+    checkNamespace(ns);
+    const auto keyBytes = keySerializer_->serialize(key);
+    const auto it = storage_.find(keyBytes);
+    if (it == storage_.end()) {
+      return;
+    }
+    auto map = deserializeMap(it->second);
+    map->erase(userKey);
+    if (map->empty()) {
+      drop(keyBytes);
+    } else {
+      store(keyBytes, serializeMap(*map));
+    }
+  }
+
+  void clear() override {
+    for (const auto& [keyBytes, payload] : storage_) {
+      keyLifecycle_->onEntryRemoved(keySerializer_->deserialize(keyBytes));
+    }
+    storage_.clear();
+  }
+
+  std::string namespaceSchemaId() const override {
+    return nsSerializer_->schemaId();
+  }
+
+  std::string valueSchemaId() const override {
+    return "map<" + userKeySerializer_->schemaId() + "," +
+        userValueSerializer_->schemaId() + ">";
+  }
+
+ private:
+  void checkNamespace(const Namespace& ns) const {
+    VELOX_CHECK_EQ(
+        ns.kind(),
+        nsKind_,
+        "This state stores entries under the namespace kind {} only",
+        nsKind_);
+  }
+
+  std::string serializeMap(const Map& map) const {
+    std::string blob;
+    CheckpointWriter writer(blob);
+    writer.writeInt32(static_cast<int32_t>(map.size()));
+    for (const auto& [userKey, userValue] : map) {
+      writer.writeBytes(userKeySerializer_->serializeTypeErased(userKey));
+      writer.writeBytes(userValueSerializer_->serializeTypeErased(userValue));
+    }
+    return blob;
+  }
+
+  std::shared_ptr<Map> deserializeMap(const std::string& blob) const {
+    CheckpointReader reader(blob.data(), blob.size());
+    const auto size = reader.readInt32();
+    VELOX_CHECK_GE(size, 0, "Corrupt state: negative map size {}", size);
+    auto map = std::make_shared<Map>(ErasedLess(userKeySerializer_));
+    for (int32_t i = 0; i < size; ++i) {
+      auto userKey =
+          userKeySerializer_->deserializeTypeErased(reader.readBytes());
+      auto userValue =
+          userValueSerializer_->deserializeTypeErased(reader.readBytes());
+      map->emplace(std::move(userKey), std::move(userValue));
+    }
+    return map;
+  }
+
+  const TypeSerializerPtr userKeySerializer_;
+  const TypeSerializerPtr userValueSerializer_;
+  const std::shared_ptr<NamespaceSerializer> nsSerializer_;
+  const uint32_t nsKind_;
+};
+
+class ByteBufferKeyedStateBackend
+    : public TypedKeyedStateBackend<RowContainerStateKey> {
  public:
   ByteBufferKeyedStateBackend(
       std::vector<TypePtr> keyTypes,
@@ -369,7 +825,7 @@ class ByteBufferKeyedStateBackend : public KeyedStateBackend {
             std::move(keyTypes),
             maxParallelism,
             pool)),
-        keySerializer_(keyTable_->keySerializer()),
+        keySerializer_(keyTable_->rowKeySerializer()),
         maxParallelism_(maxParallelism),
         startKeyGroup_(startKeyGroup),
         numKeyGroups_(numKeyGroups) {
@@ -382,12 +838,20 @@ class ByteBufferKeyedStateBackend : public KeyedStateBackend {
         maxParallelism);
   }
 
-  KeyIndex& keyIndex() {
+  KeyIndex<RowContainerStateKey>& keyIndex() override {
     return *keyTable_;
   }
 
-  uint32_t maxParallelism() const {
+  uint32_t maxParallelism() const override {
     return maxParallelism_;
+  }
+
+  uint32_t startKeyGroup() const override {
+    return startKeyGroup_;
+  }
+
+  uint32_t numKeyGroups() const override {
+    return numKeyGroups_;
   }
 
   std::shared_ptr<MapState<uint32_t, int, RowVectorPtr, int>>
@@ -458,28 +922,107 @@ class ByteBufferKeyedStateBackend : public KeyedStateBackend {
     keyTable_->advance();
   }
 
-  /// Same shape as the heap entry; the byte map is written for the void
-  /// namespace only.
-  template <typename N>
-  std::shared_ptr<AggregatingState<RowContainerStateKey, N>>
-  getOrCreateAggregatingState(const AggregatingStateDescriptor& descriptor) {
-    static_assert(
-        std::is_same_v<N, VoidNamespace>,
-        "The byte-buffer backend stores aggregating state under the void namespace only");
+  /// Same shape as the heap entry: the namespace arrives as its runtime
+  /// serializer; the byte map is written for the void namespace only.
+  std::shared_ptr<AggregatingState<RowContainerStateKey>>
+  getOrCreateAggregatingState(
+      const AggregatingStateDescriptor& descriptor,
+      std::shared_ptr<NamespaceSerializer> nsSerializer) override {
     if (auto it = states_.find(descriptor.name()); it != states_.end()) {
-      return std::static_pointer_cast<
-          AggregatingState<RowContainerStateKey, N>>(it->second);
+      checkNamespaceSchema(descriptor, it->second, nsSerializer);
+      return std::dynamic_pointer_cast<ByteBufferAggregatingState>(it->second);
     }
     auto state = std::make_shared<ByteBufferAggregatingState>(
-        descriptor, keySerializer_, keyTable_->keyLifecycle());
+        descriptor,
+        keySerializer_,
+        std::move(nsSerializer),
+        keyTable_->keyLifecycle());
     states_.emplace(descriptor.name(), state);
     return state;
+  }
+
+  // The typed-face templates over the storages below; brought into scope
+  // because the pre-generic virtuals of the same names above would
+  // otherwise hide them.
+  using TypedKeyedStateBackend<RowContainerStateKey>::getOrCreateValueState;
+  using TypedKeyedStateBackend<RowContainerStateKey>::getOrCreateListState;
+  using TypedKeyedStateBackend<RowContainerStateKey>::getOrCreateMapState;
+
+  // The value / list / map families, engine half: the committed bytes are
+  // the heap format, so a checkpoint round-trips across the two backends.
+  std::shared_ptr<ValueStateStorage<RowContainerStateKey>>
+  getOrCreateValueStateStorage(
+      const StateDescriptor& descriptor,
+      TypeSerializerPtr valueSerializer,
+      std::shared_ptr<NamespaceSerializer> nsSerializer) override {
+    if (auto it = states_.find(descriptor.name()); it != states_.end()) {
+      checkNamespaceSchema(descriptor, it->second, nsSerializer);
+      return std::dynamic_pointer_cast<ByteBufferValueStateStorage>(it->second);
+    }
+    auto state = std::make_shared<ByteBufferValueStateStorage>(
+        std::move(valueSerializer),
+        std::move(nsSerializer),
+        keySerializer_,
+        keyTable_->keyLifecycle());
+    states_.emplace(descriptor.name(), state);
+    return state;
+  }
+
+  std::shared_ptr<ListStateStorage<RowContainerStateKey>>
+  getOrCreateListStateStorage(
+      const StateDescriptor& descriptor,
+      TypeSerializerPtr elementSerializer,
+      std::shared_ptr<NamespaceSerializer> nsSerializer) override {
+    if (auto it = states_.find(descriptor.name()); it != states_.end()) {
+      checkNamespaceSchema(descriptor, it->second, nsSerializer);
+      return std::dynamic_pointer_cast<ByteBufferListStateStorage>(it->second);
+    }
+    auto state = std::make_shared<ByteBufferListStateStorage>(
+        std::move(elementSerializer),
+        std::move(nsSerializer),
+        keySerializer_,
+        keyTable_->keyLifecycle());
+    states_.emplace(descriptor.name(), state);
+    return state;
+  }
+
+  std::shared_ptr<MapStateStorage<RowContainerStateKey>>
+  getOrCreateMapStateStorage(
+      const StateDescriptor& descriptor,
+      TypeSerializerPtr userKeySerializer,
+      TypeSerializerPtr userValueSerializer,
+      std::shared_ptr<NamespaceSerializer> nsSerializer) override {
+    if (auto it = states_.find(descriptor.name()); it != states_.end()) {
+      checkNamespaceSchema(descriptor, it->second, nsSerializer);
+      return std::dynamic_pointer_cast<ByteBufferMapStateStorage>(it->second);
+    }
+    auto state = std::make_shared<ByteBufferMapStateStorage>(
+        std::move(userKeySerializer),
+        std::move(userValueSerializer),
+        std::move(nsSerializer),
+        keySerializer_,
+        keyTable_->keyLifecycle());
+    states_.emplace(descriptor.name(), state);
+    return state;
+  }
+
+  // A state re-requested by name must have been created under the same
+  // namespace type as the serializer handed now.
+  static void checkNamespaceSchema(
+      const StateDescriptor& descriptor,
+      const std::shared_ptr<ByteBufferState>& state,
+      const std::shared_ptr<NamespaceSerializer>& nsSerializer) {
+    VELOX_CHECK_EQ(
+        state->namespaceSchemaId(),
+        nsSerializer->schemaId(),
+        "State '{}' is already registered under a different namespace type",
+        descriptor.name());
   }
 
   void snapshot(CheckpointSink& sink) override {
     commit();
     reclaim();
-    std::vector<std::pair<std::string, ByteBufferAggregatingState*>> states;
+    std::vector<std::pair<std::string, ByteBufferState*>> states;
     for (const auto& [name, state] : states_) {
       states.emplace_back(name, state.get());
     }
@@ -568,7 +1111,7 @@ class ByteBufferKeyedStateBackend : public KeyedStateBackend {
         "Checkpoint key schema does not match this backend's key serializer");
     const auto stateCount = reader.readUInt32();
     std::vector<std::string> stateIds;
-    std::vector<ByteBufferAggregatingState*> statesById;
+    std::vector<ByteBufferState*> statesById;
     for (uint32_t id = 0; id < stateCount; ++id) {
       const std::string stateId(reader.readBytes());
       const auto nsSchemaId = reader.readBytes();
@@ -613,8 +1156,7 @@ class ByteBufferKeyedStateBackend : public KeyedStateBackend {
   const uint32_t maxParallelism_;
   const uint32_t startKeyGroup_;
   const uint32_t numKeyGroups_;
-  std::unordered_map<std::string, std::shared_ptr<ByteBufferAggregatingState>>
-      states_;
+  std::unordered_map<std::string, std::shared_ptr<ByteBufferState>> states_;
 };
 
 } // namespace facebook::velox::stateful

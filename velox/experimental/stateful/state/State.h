@@ -20,8 +20,12 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <utility>
+#include <vector>
 #include "velox/common/base/Exceptions.h"
+#include "velox/experimental/stateful/TypeSerializer.h"
 #include "velox/experimental/stateful/state/CheckpointStream.h"
+#include "velox/experimental/stateful/state/Namespace.h"
 #include "velox/vector/ComplexVector.h"
 
 namespace facebook::velox::stateful {
@@ -101,7 +105,13 @@ void checkEntryKeyGroup(const K& key, int32_t keyGroupId) {
 /// input rows fed to addRawInput) or be deduplicated (distinct use for join
 /// build / rank / sorted aggregation). A single implementation covers both
 /// granularities; repeated keys return the same row pointer.
-template <typename K, typename N>
+///
+/// The namespace dimension rides the runtime Namespace contract: methods
+/// take the namespace base type, and creation receives the namespace
+/// serializer as a runtime object, in the shape of Flink's
+/// createInternalState. Neither an operator nor a backend then depends on a
+/// concrete namespace type at compile time.
+template <typename K>
 class AggregatingState : public State {
  public:
   /// Batch lookup of value row handles under namespace 'ns'. outRows[i]
@@ -116,17 +126,17 @@ class AggregatingState : public State {
   /// across batches for zero allocation on the hot path).
   virtual void rows(
       folly::Range<const K*> keys,
-      const N& ns,
+      const Namespace& ns,
       char** outRows,
       bool* created) = 0;
 
   /// Single-key lookup, e.g. for timer callbacks. Same miss semantics as
   /// rows().
-  virtual char* row(const K& key, const N& ns) = 0;
+  virtual char* row(const K& key, const Namespace& ns) = 0;
 
   /// Drops the entry of (key, ns); a miss is a no-op. Any handle to the
   /// dropped row is invalid afterwards.
-  virtual void remove(const K& key, const N& ns) = 0;
+  virtual void remove(const K& key, const Namespace& ns) = 0;
 };
 
 // This class is relevant to Flink org.apache.flink.api.common.MapState.
@@ -183,6 +193,85 @@ class ValueState : public State {
   virtual void update(const K& key, const N& ns, const V& value) = 0;
 
   virtual void remove(const K& key, const N& ns) = 0;
+};
+
+// The engine-facing half of the value / list / map families, the
+// counterpart of the typed interfaces above: the namespace rides the
+// runtime Namespace contract (as AggregatingState's does) and the user
+// values ride type erasure - shared_ptr<void> handles produced and consumed
+// through the descriptor's serializer (TypeSerializer<D>, see
+// serializeTypeErased in TypeSerializer.h) - so a backend creates and
+// serves the storage without knowing the user types at compile time. The
+// typed face hands operators the TypedValueState / TypedListState /
+// TypedMapState adapters over it (TypedState.h). Relevant to Flink's
+// StateTable<K, N, S>, whose S is described at runtime by a serializer.
+// Every storage names the serializer it was created under: an adapter
+// checks it once against its own value type before casting handles.
+template <typename K>
+class ValueStateStorage : public State {
+ public:
+  virtual const TypeSerializerPtr& serializer() const = 0;
+
+  /// The value under (key, ns) as an erased handle, nullptr on a miss.
+  virtual std::shared_ptr<const void> value(
+      const K& key,
+      const Namespace& ns) = 0;
+
+  virtual void update(
+      const K& key,
+      const Namespace& ns,
+      std::shared_ptr<const void> value) = 0;
+
+  virtual void remove(const K& key, const Namespace& ns) = 0;
+};
+
+template <typename K>
+class ListStateStorage : public State {
+ public:
+  virtual const TypeSerializerPtr& serializer() const = 0;
+
+  virtual std::vector<std::shared_ptr<const void>> get(
+      const K& key,
+      const Namespace& ns) = 0;
+
+  virtual void
+  add(const K& key, const Namespace& ns, std::shared_ptr<const void> value) = 0;
+
+  virtual void remove(const K& key, const Namespace& ns) = 0;
+};
+
+template <typename K>
+class MapStateStorage : public State {
+ public:
+  virtual const TypeSerializerPtr& userKeySerializer() const = 0;
+
+  virtual const TypeSerializerPtr& userValueSerializer() const = 0;
+
+  /// nullptr when no map is stored under (key, ns) or the user key is
+  /// absent. 'userKey' here and in remove() is a lookup handle - the caller
+  /// may pass a view (viewType) that it keeps alive for the call, so the
+  /// storage compares it and never keeps it; put() stores its handle.
+  virtual std::shared_ptr<const void> get(
+      const K& key,
+      const Namespace& ns,
+      const std::shared_ptr<const void>& userKey) = 0;
+
+  virtual void put(
+      const K& key,
+      const Namespace& ns,
+      std::shared_ptr<const void> userKey,
+      std::shared_ptr<const void> value) = 0;
+
+  /// The user entries in the storage's user-key order, the order the user
+  /// key serializer's lessTypeErased defines.
+  virtual std::vector<
+      std::pair<std::shared_ptr<const void>, std::shared_ptr<const void>>>
+  entries(const K& key, const Namespace& ns) = 0;
+
+  virtual void remove(
+      const K& key,
+      const Namespace& ns,
+      const std::shared_ptr<const void>& userKey) = 0;
 };
 
 } // namespace facebook::velox::stateful
