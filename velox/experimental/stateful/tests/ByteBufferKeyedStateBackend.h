@@ -153,6 +153,22 @@ class ByteBufferAggregatingState
     return stagedRow(key);
   }
 
+  int32_t numOperatorColumns() const override {
+    return 0;
+  }
+
+  int64_t readOperatorColumn(const char* /* row */, int32_t /* column */)
+      const override {
+    VELOX_NYI("The byte-buffer test double declares no operator columns");
+  }
+
+  void writeOperatorColumn(
+      char* /* row */,
+      int32_t /* column */,
+      int64_t /* value */) override {
+    VELOX_NYI("The byte-buffer test double declares no operator columns");
+  }
+
   void remove(const RowContainerStateKey& key, const Namespace& ns) override {
     checkNamespace(ns);
     const auto keyBytes = keySerializer_->serialize(key);
