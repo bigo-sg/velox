@@ -43,11 +43,11 @@ namespace facebook::velox::stateful {
 /// aggregation (one constant key): every row shares the backend's one key
 /// row, whose key group is 0, so the operator must run on the subtask that
 /// owns key group 0 - in practice parallelism 1, which the planner decides.
-/// The creation entry (KeyedStateBackendFactory.h) checks this when the
-/// backend is built and fails there otherwise.
-class KeyedStateSpec : public ISerializable {
+/// The creation entry (StateBackend::createKeyedStateBackend) checks this when
+/// the backend is built and fails there otherwise.
+class StateKeySpec : public ISerializable {
  public:
-  KeyedStateSpec(
+  StateKeySpec(
       std::vector<column_index_t> keyChannels,
       std::vector<TypePtr> keyTypes)
       : keyChannels_(std::move(keyChannels)), keyTypes_(std::move(keyTypes)) {
@@ -72,7 +72,7 @@ class KeyedStateSpec : public ISerializable {
     return obj;
   }
 
-  static std::shared_ptr<const KeyedStateSpec> create(
+  static std::shared_ptr<const StateKeySpec> create(
       const folly::dynamic& obj,
       void* /*context*/) {
     std::vector<column_index_t> keyChannels;
@@ -86,7 +86,7 @@ class KeyedStateSpec : public ISerializable {
     for (const auto& type : obj["keyTypes"]) {
       keyTypes.push_back(Type::create(type));
     }
-    return std::make_shared<KeyedStateSpec>(
+    return std::make_shared<StateKeySpec>(
         std::move(keyChannels), std::move(keyTypes));
   }
 

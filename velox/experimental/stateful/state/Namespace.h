@@ -61,7 +61,6 @@ class Namespace {
   virtual std::shared_ptr<const Namespace> clone() const = 0;
 };
 
-/// Kind of VoidNamespace.
 /// One namespace clone per call, for a storage whose entries hold clones:
 /// every key of one call carries the same namespace (a batch under one
 /// window), so the storage clones it once and hands the entries the shared
@@ -86,6 +85,7 @@ class NamespaceCloneCache {
   std::shared_ptr<const Namespace> last_;
 };
 
+/// Kind of VoidNamespace.
 constexpr uint32_t kVoidNamespaceKind = 1;
 
 /// Namespace for non-window operators (GroupAggregator etc.). All instances

@@ -28,12 +28,13 @@ namespace facebook::velox::stateful {
 /// and the bucket index is key.keyGroup() - startKeyGroup, so the bucket
 /// index is the key group and snapshotting can stream bucket by bucket
 /// without recomputing hashes. Layer 2 is a StateMap keyed by the composite
-/// (K, N), with the namespace erased to the Namespace contract. All
+/// (key, namespace), with the namespace erased to the Namespace contract. All
 /// StateMaps are created eagerly at construction, as in Flink
-/// org.apache.flink.runtime.state.heap.StateTable.
-/// @param <K> type of key, a StateKey subclass
+/// org.apache.flink.runtime.state.heap.StateTable. Keys are LogicalKeys of
+/// the backend's key index; the bucket index comes from the key's cached
+/// key group.
 /// @param <S> type of state, a nullable pointer type (miss is nullptr)
-template <typename K, typename S>
+template <typename S>
 class StateTable {
  public:
   /// 'observer', when set, is notified of every entry existence change in
@@ -51,21 +52,22 @@ class StateTable {
   }
 
   /// Returns the state for (key, ns) or nullptr on a miss.
-  S get(const K& key, const Namespace& ns) {
+  S get(const LogicalKey& key, const Namespace& ns) {
     return bucket(key).get(key, ns);
   }
 
-  void put(const K& key, const Namespace& ns, S state) {
+  void put(const LogicalKey& key, const Namespace& ns, S state) {
     bucket(key).put(key, ns, state);
   }
 
   /// Same, with the caller's clone of the namespace: the new entry stores
   /// it instead of cloning (see StateMap::put).
-  void put(const K& key, std::shared_ptr<const Namespace> nsPtr, S state) {
+  void
+  put(const LogicalKey& key, std::shared_ptr<const Namespace> nsPtr, S state) {
     bucket(key).put(key, std::move(nsPtr), std::move(state));
   }
 
-  void remove(const K& key, const Namespace& ns) {
+  void remove(const LogicalKey& key, const Namespace& ns) {
     bucket(key).remove(key, ns);
   }
 
@@ -96,7 +98,7 @@ class StateTable {
 
   /// Returns the StateMap of one key group; the snapshot path streams
   /// bucket by bucket. 'keyGroup' must be inside the sub-range.
-  StateMap<K, S>& stateMapForKeyGroup(uint32_t keyGroup) {
+  StateMap<S>& stateMapForKeyGroup(uint32_t keyGroup) {
     VELOX_CHECK(
         keyGroup >= startKeyGroup_ &&
             keyGroup < startKeyGroup_ + buckets_.size(),
@@ -108,11 +110,11 @@ class StateTable {
   }
 
  private:
-  StateMap<K, S>& bucket(const K& key) {
+  StateMap<S>& bucket(const LogicalKey& key) {
     return stateMapForKeyGroup(static_cast<uint32_t>(key.keyGroup()));
   }
 
   const uint32_t startKeyGroup_;
-  std::vector<StateMap<K, S>> buckets_;
+  std::vector<StateMap<S>> buckets_;
 };
 } // namespace facebook::velox::stateful

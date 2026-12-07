@@ -37,6 +37,12 @@ class RocksDBStateBackend : public StateBackend {
   std::string getName() const override;
 
   folly::dynamic serialize() const override;
+
+ protected:
+  /// Fails loud until the RocksDB engine lands (see the .cpp).
+  std::unique_ptr<KeyedStateBackend> doCreateKeyedStateBackend(
+      const StateKeySpec& spec,
+      memory::MemoryPool* pool) const override;
 };
 
 class RocksDBKeyedStateBackendParameters : public KeyedStateBackendParameters {

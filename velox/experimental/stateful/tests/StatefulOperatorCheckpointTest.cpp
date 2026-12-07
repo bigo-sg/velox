@@ -32,14 +32,12 @@
 #include "velox/exec/Values.h"
 #include "velox/exec/tests/utils/OperatorTestBase.h"
 #include "velox/experimental/stateful/KeySelector.h"
-#include "velox/experimental/stateful/KeyedStateSpec.h"
+#include "velox/experimental/stateful/StateKeySpec.h"
 #include "velox/experimental/stateful/StatefulTask.h"
 #include "velox/experimental/stateful/TypeSerializer.h"
 #include "velox/experimental/stateful/state/CheckpointStream.h"
 #include "velox/experimental/stateful/state/HashMapStateBackend.h"
 #include "velox/experimental/stateful/state/KeyedStateBackend.h"
-#include "velox/experimental/stateful/state/KeyedStateBackendFactory.h"
-#include "velox/experimental/stateful/state/LogicalKey.h"
 #include "velox/experimental/stateful/state/Namespace.h"
 #include "velox/experimental/stateful/state/StateBackend.h"
 #include "velox/experimental/stateful/state/StateDescriptor.h"
@@ -164,9 +162,7 @@ class CheckpointSpyOperator : public exec::Operator {
 class KeyedSpyOperator : public StatefulOperator {
  public:
   using Value = std::shared_ptr<int64_t>;
-  // The typed factory of the K-typed face hands out the legacy ValueState
-  // interface (a miss reads as the null pointer).
-  using ValueStateHandle = ValueState<LogicalKey, VoidNamespace, Value>;
+  using ValueState = TypedValueState<VoidNamespace, Value>;
 
   KeyedSpyOperator(
       exec::DriverCtx* driverCtx,
@@ -183,20 +179,16 @@ class KeyedSpyOperator : public StatefulOperator {
             std::make_shared<ValueSerializer<int64_t>>())) {}
 
   void initializeStateBackend(StateBackend* stateBackend) override {
-    auto backend = createKeyedStateBackend<LogicalKey>(
-        *stateBackend, KeyedStateSpec({0}, {BIGINT()}), pool_);
-    // The typed face stays reachable for the probe; the base keeps the
-    // erased pointer the walk uses.
-    typedBackend_ = backend.get();
-    value_ = backend->getOrCreateValueState<VoidNamespace, Value>(
+    keyedBackend_ = stateBackend->createKeyedStateBackend(
+        StateKeySpec({0}, {BIGINT()}), pool_);
+    value_ = keyedBackend_->getOrCreateValueState<VoidNamespace, Value>(
         ValueStateDescriptor<Value>("value", serializer_, pool_));
-    keyedBackend_ = std::move(backend);
     StatefulOperator::initializeStateBackend(stateBackend);
   }
 
   /// Stores 'value' under the key of row 'row' of 'input'.
   void store(const RowVectorPtr& input, vector_size_t row, int64_t value) {
-    KeySelector selector(typedBackend_->keyIndex(), {0});
+    KeySelector selector(keyedBackend_->keyIndex(), {0});
     selector.probe(input);
     value_->update(
         selector.keys()[row],
@@ -206,14 +198,14 @@ class KeyedSpyOperator : public StatefulOperator {
 
   // The value under the key of row 0 of 'input', nullopt on a miss.
   std::optional<int64_t> read(const RowVectorPtr& input) {
-    KeySelector selector(typedBackend_->keyIndex(), {0});
+    KeySelector selector(keyedBackend_->keyIndex(), {0});
     selector.probe(input);
     const auto value =
         value_->value(selector.keys()[0], VoidNamespace::instance());
-    if (!value) {
+    if (!value.has_value()) {
       return std::nullopt;
     }
-    return *value;
+    return **value;
   }
 
   KeyedStateBackend* backend() const {
@@ -223,8 +215,7 @@ class KeyedSpyOperator : public StatefulOperator {
  private:
   memory::MemoryPool* pool_;
   TypeSerializerPtr serializer_;
-  TypedKeyedStateBackend<LogicalKey>* typedBackend_{nullptr};
-  std::shared_ptr<ValueStateHandle> value_;
+  std::shared_ptr<ValueState> value_;
 };
 
 /// A three-level chain of plain StatefulOperators over spy operators:

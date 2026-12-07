@@ -34,6 +34,14 @@ class HashMapStateBackend : public StateBackend {
   folly::dynamic serialize() const override {
     return nullptr;
   }
+
+ protected:
+  /// The heap engine: a HeapKeyedStateBackend over this subtask's
+  /// key-group range. The engine header is included in the .cpp only, so
+  /// this task backend's header stays free of any engine's wiring.
+  std::unique_ptr<KeyedStateBackend> doCreateKeyedStateBackend(
+      const StateKeySpec& spec,
+      memory::MemoryPool* pool) const override;
 };
 
 } // namespace facebook::velox::stateful

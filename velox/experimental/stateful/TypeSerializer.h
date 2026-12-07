@@ -19,6 +19,7 @@
 #include <memory>
 #include <sstream>
 #include <type_traits>
+#include <typeindex>
 #include <typeinfo>
 #include <vector>
 #include "velox/common/memory/MemoryPool.h"
@@ -66,6 +67,13 @@ struct is_less_comparable<
 /// - restoreTypeRef: the read form, for the typed methods' const D& - a
 ///   shared_ptr D is materialized as above, any other D is referenced in
 ///   place. No copy in either case.
+///
+/// These are value semantics: a stored handle is an owning copy or a share
+/// of an immutable value, and nothing writes a handle back into a storage.
+/// They are not a mutable lease on stored state (no dirty tracking; the
+/// const_pointer_cast in restoreType only drops the handle's const for a
+/// shared_ptr owner). A write-back backend that wants "borrow, mutate,
+/// commit" needs an explicit mutate / commit interface, not these erasers.
 template <typename D>
 std::shared_ptr<const void> eraseType(const D& value) {
   if constexpr (is_shared_ptr_v<D>) {
@@ -121,6 +129,14 @@ class TypeBaseSerializer {
     VELOX_NYI("This serializer does not declare a schema id");
   }
 
+  /// The C++ type behind the handles this serializer produces and
+  /// consumes (typeid of TypeSerializer<D>'s D): the in-process half of a
+  /// state's type identity, compared by the registry on same-name reuse
+  /// and never written into a checkpoint.
+  virtual std::type_index runtimeType() const {
+    VELOX_NYI("This serializer does not declare its runtime type");
+  }
+
   /// The type-erased form of the typed methods TypeSerializer<D> declares
   /// (it implements these through its D): a holder of values as
   /// shared_ptr<void> handles - a storage that does not know D -
@@ -151,6 +167,11 @@ class TypeSerializer : public TypeBaseSerializer {
  public:
   TypeSerializer() : TypeBaseSerializer() {}
   ~TypeSerializer() override = default;
+
+  std::type_index runtimeType() const override {
+    return typeid(D);
+  }
+
   /// Serialize the given value to char array.
   virtual std::string serialize(const D& data) = 0;
 

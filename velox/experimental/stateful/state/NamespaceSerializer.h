@@ -17,6 +17,8 @@
 
 #include <memory>
 #include <string>
+#include <typeindex>
+#include <typeinfo>
 #include "velox/experimental/stateful/TypeSerializer.h"
 #include "velox/experimental/stateful/state/Namespace.h"
 
@@ -57,11 +59,23 @@ class NamespaceSerializer : public TypeBaseSerializer {
       std::string_view bytes) = 0;
 
   /// The namespace kind this serializer serves (Namespace::kind()). A state
-  /// remembers it at creation and admits only namespaces of that kind, so
-  /// a namespace of another kind fails at the state's entry points instead
-  /// of being probed with; the schema id above stays for checkpoint
-  /// metadata.
+  /// admits only namespaces of its serializer's kind, so a namespace of
+  /// another kind fails at the state's entry points instead of being probed
+  /// with; the schema id above stays for checkpoint metadata.
   virtual uint32_t kind() const = 0;
+
+  /// The entry-point guard every state runs before it probes, updates or
+  /// removes with a namespace: a namespace of another kind fails here. One
+  /// rule for the aggregating state and the value / list / map storages
+  /// alike, so none of them carries its own copy.
+  void check(const Namespace& ns) const {
+    VELOX_CHECK_EQ(
+        ns.kind(),
+        kind(),
+        "This state holds namespaces of kind {} and cannot take one of kind {}",
+        kind(),
+        ns.kind());
+  }
 };
 
 /// The N-typed binding of NamespaceSerializer: wraps a TypeSerializer<N>,
@@ -77,6 +91,13 @@ class TypedNamespaceSerializer : public NamespaceSerializer {
     return serializer_->schemaId();
   }
 
+  // The C++ type behind the namespaces this serializer serves: N itself,
+  // so a registry can tell two namespace types with one serialized layout
+  // apart.
+  std::type_index runtimeType() const override {
+    return typeid(N);
+  }
+
   // The kind is a property of the type (Namespace::kKind), read without
   // an instance: a namespace type need not be default-constructible - a
   // window namespace has no meaningful default. A type without kKind fails
@@ -88,8 +109,18 @@ class TypedNamespaceSerializer : public NamespaceSerializer {
     return N::kKind;
   }
 
+  // The cold path, taken once per entry at snapshot: the kind check is the
+  // same one the states run, and the checked narrow behind it catches a
+  // namespace whose type claims this kind without being N.
   std::string serialize(const Namespace& ns) override {
-    return serializer_->serialize(static_cast<const N&>(ns));
+    check(ns);
+    const auto* typed = dynamic_cast<const N*>(&ns);
+    VELOX_CHECK_NOT_NULL(
+        typed,
+        "Namespace kind {} does not belong to namespace type {}",
+        N::kKind,
+        typeid(N).name());
+    return serializer_->serialize(*typed);
   }
 
   std::shared_ptr<const Namespace> deserialize(

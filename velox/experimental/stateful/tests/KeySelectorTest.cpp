@@ -371,7 +371,7 @@ TEST_F(KeySelectorTest, unsupportedKeyTypeFailsAtConstruction) {
 // scratch: one selector's cached results (keys, distinct mapping) survive
 // the other's probes, and both see the same rows through the shared table.
 TEST_F(KeySelectorTest, boundSelectorsDoNotDisturbEachOther) {
-  HeapKeyedStateBackend<LogicalKey> backend({BIGINT()}, 128, 0, 128, pool());
+  HeapKeyedStateBackend backend({BIGINT()}, 128, 0, 128, pool());
   KeySelector selectorA(backend.keyIndex(), {0});
   KeySelector selectorB(backend.keyIndex(), {0});
 
@@ -402,7 +402,7 @@ TEST_F(KeySelectorTest, boundSelectorsDoNotDisturbEachOther) {
 // The key serializer belongs to the bound table (the backend), not to any
 // selector: one instance serves every bound selector across their probes.
 TEST_F(KeySelectorTest, keySerializerIsOwnedByTheTable) {
-  HeapKeyedStateBackend<LogicalKey> backend({BIGINT()}, 128, 0, 128, pool());
+  HeapKeyedStateBackend backend({BIGINT()}, 128, 0, 128, pool());
   EXPECT_EQ(
       backend.keyIndex().keySerializer().get(),
       backend.keyIndex().keySerializer().get());
