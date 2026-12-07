@@ -27,9 +27,7 @@
 #include "velox/experimental/stateful/TypeSerializer.h"
 #include "velox/experimental/stateful/state/CheckpointStream.h"
 #include "velox/experimental/stateful/state/HeapAggregatingState.h"
-#include "velox/experimental/stateful/state/HeapListState.h"
-#include "velox/experimental/stateful/state/HeapMapState.h"
-#include "velox/experimental/stateful/state/HeapValueState.h"
+#include "velox/experimental/stateful/state/HeapStateStorage.h"
 #include "velox/experimental/stateful/state/KeyIndex.h"
 #include "velox/experimental/stateful/state/KeyTable.h"
 #include "velox/experimental/stateful/state/KeyedStateBackend.h"
@@ -40,11 +38,13 @@
 namespace facebook::velox::stateful {
 
 /// Heap-backed keyed state storage, generic on the key type K (a StateKey
-/// subclass); the namespace type N is a template parameter of the getOrCreate
-/// methods, as in Flink AbstractKeyedStateBackend<K>. Header-only because
-/// every member of the generic API is a template (a virtual function cannot
-/// be a template, so the generic API is non-virtual; it is called through
-/// the concrete backend type held by the operator).
+/// subclass), as in Flink AbstractKeyedStateBackend<K>. The namespace is a
+/// runtime object on the aggregating plane: getOrCreateAggregatingState is
+/// a virtual of TypedKeyedStateBackend<K> taking the namespace serializer,
+/// so an operator never downcasts to this class for it. The value / list /
+/// map families are still class templates over N (a virtual function
+/// cannot be a template) and sit below the typed interface until their
+/// operators migrate.
 ///
 /// The backend owns its key table (KeyTable, built at construction from the
 /// plan-declared key types) and is instantiated over RowContainerStateKey,
@@ -66,7 +66,11 @@ namespace facebook::velox::stateful {
 /// typed state API: its state factory methods do not fit (K, N) and are
 /// overridden as not-implemented until the stateful operators migrate.
 template <typename K>
-class HeapKeyedStateBackend : public KeyedStateBackend {
+class HeapKeyedStateBackend : public TypedKeyedStateBackend<K> {
+  // The heap backend's key space is its key table's rows: K is that row
+  // view, which is also what its states and serializer are typed on.
+  static_assert(std::is_same_v<K, RowContainerStateKey>);
+
  public:
   /// 'keyTypes' are the key column types as declared by the plan; the key
   /// table (the key RowContainer, the hash table behind probe, the stable
@@ -102,19 +106,19 @@ class HeapKeyedStateBackend : public KeyedStateBackend {
 
   /// The backend-owned key table; KeySelectors bind to it and probe
   /// through their own scratch, restore goes through its private door.
-  KeyIndex& keyIndex() {
+  KeyIndex<K>& keyIndex() override {
     return *keyTable_;
   }
 
-  uint32_t maxParallelism() const {
+  uint32_t maxParallelism() const override {
     return maxParallelism_;
   }
 
-  uint32_t startKeyGroup() const {
+  uint32_t startKeyGroup() const override {
     return startKeyGroup_;
   }
 
-  uint32_t numKeyGroups() const {
+  uint32_t numKeyGroups() const override {
     return numKeyGroups_;
   }
 
@@ -176,7 +180,8 @@ class HeapKeyedStateBackend : public KeyedStateBackend {
   }
 
   // The pre-generic snapshot plane stays a no-op until the stateful
-  // operators migrate; the typed plane is snapshot() / restore() below.
+  // operators migrate; the streaming plane is snapshot(CheckpointSink&) /
+  // restore(CheckpointSource&) below.
   void snapshot(
       int64_t /*checkpointId*/,
       int64_t /*timestamp*/,
@@ -186,67 +191,106 @@ class HeapKeyedStateBackend : public KeyedStateBackend {
 
   void notifyCheckpointAborted(int64_t /*checkpointId*/) override {}
 
+  // The typed-face templates (getOrCreateValueState<N, V> and siblings)
+  // over the storages below; brought into scope because the pre-generic
+  // virtuals of the same names above would otherwise hide them.
+  using TypedKeyedStateBackend<K>::getOrCreateValueState;
+  using TypedKeyedStateBackend<K>::getOrCreateListState;
+  using TypedKeyedStateBackend<K>::getOrCreateMapState;
+
   // --- Typed state API ---
 
-  /// Returns the AggregatingState handle for the descriptor, creating the state
-  /// table and the handle on the first call; a second call with the same
-  /// name returns the same handle.
-  template <typename N>
-  std::shared_ptr<AggregatingState<K, N>> getOrCreateAggregatingState(
-      const AggregatingStateDescriptor& descriptor) {
-    if (auto state = findState<AggregatingState<K, N>>(descriptor.name())) {
+  /// Returns the aggregating state of 'descriptor' under the namespace
+  /// type carried by 'nsSerializer', creating the state table and the
+  /// handle on the first call; a second call with the same name returns
+  /// the same state, and its namespace schema id must match the serializer
+  /// the state was created under.
+  std::shared_ptr<AggregatingState<K>> getOrCreateAggregatingState(
+      const AggregatingStateDescriptor& descriptor,
+      std::shared_ptr<NamespaceSerializer> nsSerializer) override {
+    if (auto state = findState<AggregatingState<K>>(descriptor.name())) {
+      VELOX_CHECK_EQ(
+          state->namespaceSchemaId(),
+          nsSerializer->schemaId(),
+          "State '{}' is already registered under a different namespace type",
+          descriptor.name());
       return state;
     }
-    auto state = std::make_shared<HeapAggregatingState<K, N>>(
-        std::make_shared<StateTable<K, N, char*>>(
+    auto state = std::make_shared<HeapAggregatingState<K>>(
+        std::make_shared<StateTable<K, char*>>(
             startKeyGroup_, numKeyGroups_, keyTable_->keyLifecycle()),
         descriptor,
-        keySerializer_);
+        keySerializer_,
+        std::move(nsSerializer));
     createdStates_.emplace(descriptor.name(), state);
     return state;
   }
 
-  template <typename N, typename V>
-  std::shared_ptr<ValueState<K, N, V>> getOrCreateValueState(
-      const ValueStateDescriptor<V>& descriptor) {
-    if (auto state = findState<ValueState<K, N, V>>(descriptor.name())) {
+  // The value / list / map families, engine half (the typed templates on
+  // the typed face wrap these): one erased storage per name, its StateTable
+  // reporting entry existence to the key table's lifecycle like the
+  // aggregating state's. A second call with the same name returns the
+  // storage, under the same namespace-type check; the value serializers
+  // are checked against it by the typed adapter.
+  std::shared_ptr<ValueStateStorage<K>> getOrCreateValueStateStorage(
+      const StateDescriptor& descriptor,
+      TypeSerializerPtr valueSerializer,
+      std::shared_ptr<NamespaceSerializer> nsSerializer) override {
+    if (auto state = findState<ValueStateStorage<K>>(descriptor.name())) {
+      checkNamespaceSchema(
+          descriptor, state->namespaceSchemaId(), nsSerializer);
       return state;
     }
-    auto state = std::make_shared<HeapValueState<K, N, V>>(
-        std::make_shared<StateTable<K, N, V>>(
+    auto state = std::make_shared<HeapValueStateStorage<K>>(
+        std::make_shared<StateTable<K, std::shared_ptr<const void>>>(
             startKeyGroup_, numKeyGroups_, keyTable_->keyLifecycle()),
-        descriptor,
-        keySerializer_);
+        std::move(valueSerializer),
+        keySerializer_,
+        std::move(nsSerializer));
     createdStates_.emplace(descriptor.name(), state);
     return state;
   }
 
-  template <typename N, typename T>
-  std::shared_ptr<ListState<K, N, T>> getOrCreateListState(
-      const ListStateDescriptor<T>& descriptor) {
-    if (auto state = findState<ListState<K, N, T>>(descriptor.name())) {
+  std::shared_ptr<ListStateStorage<K>> getOrCreateListStateStorage(
+      const StateDescriptor& descriptor,
+      TypeSerializerPtr elementSerializer,
+      std::shared_ptr<NamespaceSerializer> nsSerializer) override {
+    if (auto state = findState<ListStateStorage<K>>(descriptor.name())) {
+      checkNamespaceSchema(
+          descriptor, state->namespaceSchemaId(), nsSerializer);
       return state;
     }
-    auto state = std::make_shared<HeapListState<K, N, T>>(
-        std::make_shared<StateTable<K, N, std::shared_ptr<std::vector<T>>>>(
+    auto state = std::make_shared<HeapListStateStorage<K>>(
+        std::make_shared<StateTable<
+            K,
+            std::shared_ptr<typename HeapListStateStorage<K>::List>>>(
             startKeyGroup_, numKeyGroups_, keyTable_->keyLifecycle()),
-        descriptor,
-        keySerializer_);
+        std::move(elementSerializer),
+        keySerializer_,
+        std::move(nsSerializer));
     createdStates_.emplace(descriptor.name(), state);
     return state;
   }
 
-  template <typename N, typename UK, typename UV>
-  std::shared_ptr<MapState<K, N, UK, UV>> getOrCreateMapState(
-      const MapStateDescriptor<UK, UV>& descriptor) {
-    if (auto state = findState<MapState<K, N, UK, UV>>(descriptor.name())) {
+  std::shared_ptr<MapStateStorage<K>> getOrCreateMapStateStorage(
+      const StateDescriptor& descriptor,
+      TypeSerializerPtr userKeySerializer,
+      TypeSerializerPtr userValueSerializer,
+      std::shared_ptr<NamespaceSerializer> nsSerializer) override {
+    if (auto state = findState<MapStateStorage<K>>(descriptor.name())) {
+      checkNamespaceSchema(
+          descriptor, state->namespaceSchemaId(), nsSerializer);
       return state;
     }
-    auto state = std::make_shared<HeapMapState<K, N, UK, UV>>(
-        std::make_shared<StateTable<K, N, std::shared_ptr<std::map<UK, UV>>>>(
+    auto state = std::make_shared<HeapMapStateStorage<K>>(
+        std::make_shared<StateTable<
+            K,
+            std::shared_ptr<typename HeapMapStateStorage<K>::Map>>>(
             startKeyGroup_, numKeyGroups_, keyTable_->keyLifecycle()),
-        descriptor,
-        keySerializer_);
+        std::move(userKeySerializer),
+        std::move(userValueSerializer),
+        keySerializer_,
+        std::move(nsSerializer));
     createdStates_.emplace(descriptor.name(), state);
     return state;
   }
@@ -459,6 +503,19 @@ class HeapKeyedStateBackend : public KeyedStateBackend {
   /// Returns the cached handle registered under 'name' when it is of the
   /// requested type, nullptr when the name is unknown; a type mismatch
   /// fails: one name is one state.
+  // A state re-requested by name must have been created under the same
+  // namespace type as the serializer handed now.
+  static void checkNamespaceSchema(
+      const StateDescriptor& descriptor,
+      const std::string& stateSchemaId,
+      const std::shared_ptr<NamespaceSerializer>& nsSerializer) {
+    VELOX_CHECK_EQ(
+        stateSchemaId,
+        nsSerializer->schemaId(),
+        "State '{}' is already registered under a different namespace type",
+        descriptor.name());
+  }
+
   template <typename S>
   std::shared_ptr<S> findState(const std::string& name) {
     auto it = createdStates_.find(name);
@@ -481,36 +538,5 @@ class HeapKeyedStateBackend : public KeyedStateBackend {
   // Handle registry, by state name; each handle owns its state table.
   std::unordered_map<std::string, StatePtr> createdStates_;
 };
-
-/// Creates one keyed operator's backend, dispatched on the task backend's
-/// declared type. The plan contributes the key schema (the KeyedStateSpec),
-/// the task backend's parameters the key-group configuration - the one
-/// place those numbers exist at runtime. K is the operator's key type (a
-/// StateKey subclass) - only the operator can name it, so this entry is a
-/// free template and never a virtual member of StateBackend: a virtual
-/// function cannot be a template, so no factory on the base can hand out
-/// the typed backend. A declared type with no engine behind it fails
-/// here, at operator initialization, instead of silently producing a
-/// heap backend. The pre-generic factory on StateBackend stays for the
-/// not-yet-migrated operators; this entry is the door for the typed ones.
-template <typename K>
-std::unique_ptr<HeapKeyedStateBackend<K>> createKeyedStateBackend(
-    const StateBackend& stateBackend,
-    const KeyedStateSpec& spec,
-    memory::MemoryPool* pool) {
-  const auto& parameters = stateBackend.parameters();
-  switch (parameters->getBackendType()) {
-    case StateBackendType::HEAP:
-      return std::make_unique<HeapKeyedStateBackend<K>>(
-          spec.keyTypes(),
-          parameters->getMaxParallelism(),
-          parameters->getStartKeyGroup(),
-          parameters->getNumKeyGroups(),
-          pool);
-    case StateBackendType::ROCKSDB:
-      VELOX_UNSUPPORTED("The RocksDB keyed state backend is not implemented");
-  }
-  VELOX_UNREACHABLE();
-}
 
 } // namespace facebook::velox::stateful

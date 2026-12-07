@@ -41,6 +41,7 @@
 #include "velox/experimental/stateful/state/HeapKeyedStateBackend.h"
 #include "velox/experimental/stateful/state/KeySerializer.h"
 #include "velox/experimental/stateful/state/KeyTable.h"
+#include "velox/experimental/stateful/state/KeyedStateBackendFactory.h"
 #include "velox/experimental/stateful/state/Namespace.h"
 #include "velox/experimental/stateful/state/NamespaceSerializer.h"
 #include "velox/experimental/stateful/state/RocksDBStateBackend.h"
@@ -80,7 +81,7 @@ class StateBackendTest : public testing::Test, public test::VectorTestBase {
   // Probes 'values' through the production grouping path and returns the
   // resulting per-row state keys.
   std::vector<RowContainerStateKey> probeKeys(
-      KeySelector& selector,
+      KeySelector<RowContainerStateKey>& selector,
       const std::vector<std::optional<int64_t>>& values) {
     selector.probe(makeInput(values));
     auto keys = selector.keys();
@@ -92,11 +93,8 @@ class StateBackendTest : public testing::Test, public test::VectorTestBase {
   // tests reach it through the concrete handle to assert how many
   // accumulator rows are resident.
   static exec::RowContainer* valueRows(
-      const std::shared_ptr<
-          AggregatingState<RowContainerStateKey, VoidNamespace>>& state) {
-    return static_cast<
-               HeapAggregatingState<RowContainerStateKey, VoidNamespace>&>(
-               *state)
+      const std::shared_ptr<AggregatingState<RowContainerStateKey>>& state) {
+    return static_cast<HeapAggregatingState<RowContainerStateKey>&>(*state)
         .valueRows();
   }
 
@@ -107,6 +105,13 @@ class StateBackendTest : public testing::Test, public test::VectorTestBase {
   static exec::RowContainer* keyRows(
       HeapKeyedStateBackend<RowContainerStateKey>& backend) {
     return static_cast<KeyTable&>(backend.keyIndex()).keyRows();
+  }
+
+  // The key rows currently in the backend's table: the observable for
+  // reclamation (keyRows()->numRows() counts allocations and never shrinks).
+  static int64_t liveKeyRows(
+      HeapKeyedStateBackend<RowContainerStateKey>& backend) {
+    return static_cast<KeyTable&>(backend.keyIndex()).numLiveKeyRows();
   }
 
   // Hand-built key container for tests that control hashes and key groups
@@ -328,7 +333,7 @@ TEST_F(StateBackendTest, stateMapBasics) {
   auto keyB = lab.key(kCollisionKeyB);
   const VoidNamespace ns;
 
-  StateMap<RowContainerStateKey, VoidNamespace, char*> map;
+  StateMap<RowContainerStateKey, char*> map;
   char valueA{'a'};
   char valueB{'b'};
 
@@ -358,7 +363,7 @@ TEST_F(StateBackendTest, stateMapKeyEqualityByValue) {
   ASSERT_TRUE(keyA1.equals(keyA2));
   const VoidNamespace ns;
 
-  StateMap<RowContainerStateKey, VoidNamespace, char*> map;
+  StateMap<RowContainerStateKey, char*> map;
   char value{'v'};
   map.put(keyA1, ns, &value);
   EXPECT_EQ(&value, map.get(keyA2, ns));
@@ -370,7 +375,7 @@ TEST_F(StateBackendTest, stateMapKeyEqualityByValue) {
 TEST_F(StateBackendTest, stateMapGrowsAndRehashes) {
   KeyLab lab(pool());
   const VoidNamespace ns;
-  StateMap<RowContainerStateKey, VoidNamespace, char*> map;
+  StateMap<RowContainerStateKey, char*> map;
 
   constexpr int kNumKeys = 300;
   std::vector<RowContainerStateKey> keys;
@@ -403,7 +408,7 @@ TEST_F(StateBackendTest, stateMapSnapshotIsolation) {
   auto key2 = lab.key(2);
   auto key3 = lab.key(3);
   const VoidNamespace ns;
-  StateMap<RowContainerStateKey, VoidNamespace, char*> map(8);
+  StateMap<RowContainerStateKey, char*> map(8);
   char a{'a'}, b{'b'}, x{'x'}, c{'c'};
   map.put(key1, ns, &a);
   map.put(key2, ns, &b);
@@ -437,7 +442,7 @@ TEST_F(StateBackendTest, stateMapSnapshotIsolation) {
 TEST_F(StateBackendTest, stateMapSnapshotDuringIncrementalRehash) {
   KeyLab lab(pool());
   const VoidNamespace ns;
-  StateMap<RowContainerStateKey, VoidNamespace, char*> map(8);
+  StateMap<RowContainerStateKey, char*> map(8);
 
   std::vector<RowContainerStateKey> keys;
   std::vector<char> values;
@@ -490,7 +495,7 @@ TEST_F(StateBackendTest, stateTableBucketsBySubRange) {
     maxGroup = std::max<uint32_t>(maxGroup, key.keyGroup());
   }
 
-  StateTable<RowContainerStateKey, VoidNamespace, char*> table(
+  StateTable<RowContainerStateKey, char*> table(
       minGroup, maxGroup - minGroup + 1);
   EXPECT_EQ(minGroup, table.startKeyGroup());
   EXPECT_EQ(maxGroup - minGroup + 1, table.numKeyGroups());
@@ -529,14 +534,13 @@ TEST_F(StateBackendTest, stateTableBucketsBySubRange) {
 // Storage-level regression for the collision pair through the state table.
 TEST_F(StateBackendTest, stateTableCollisionPairStaysApart) {
   KeyTable keyTable({BIGINT()}, kMaxParallelism, pool());
-  KeySelector selector(keyTable, {0});
+  KeySelector<RowContainerStateKey> selector(keyTable, {0});
   auto keys =
       probeKeys(selector, {kCollisionKeyA, kCollisionKeyB, kCollisionKeyA});
   ASSERT_EQ(3, keys.size());
 
   const VoidNamespace ns;
-  StateTable<RowContainerStateKey, VoidNamespace, char*> table(
-      0, kMaxParallelism);
+  StateTable<RowContainerStateKey, char*> table(0, kMaxParallelism);
   char valueA{'a'};
   char valueB{'b'};
   table.put(keys[0], ns, &valueA);
@@ -548,23 +552,27 @@ TEST_F(StateBackendTest, stateTableCollisionPairStaysApart) {
 
 // AggregatingState: misses materialize + initialize fresh value rows, duplicate
 // keys share a row, the collision pair accumulates independently, and the
-// handle is idempotent per descriptor name. Accumulation runs through a real
+// state is idempotent per descriptor name. Accumulation runs through a real
 // partial sum(BIGINT) aggregate over the accumulator-layout value rows.
 TEST_F(StateBackendTest, backendAggregatingState) {
   SumAggregate sum;
   HeapKeyedStateBackend<RowContainerStateKey> backend(
       {BIGINT()}, kMaxParallelism, 0, kMaxParallelism, pool());
-  KeySelector selector(backend.keyIndex(), {0});
+  KeySelector<RowContainerStateKey> selector(backend.keyIndex(), {0});
   auto keys =
       probeKeys(selector, {kCollisionKeyA, kCollisionKeyB, kCollisionKeyA});
   ASSERT_EQ(3, keys.size());
 
-  auto state = backend.getOrCreateAggregatingState<VoidNamespace>(
-      sum.descriptor(pool()));
+  auto state = backend.getOrCreateAggregatingState(
+      sum.descriptor(pool()),
+      NamespaceSerializerTraits<VoidNamespace>::create());
+  // Same name returns the same engine state; identity is asserted on the
+  // value container.
   EXPECT_EQ(
-      state.get(),
-      backend.getOrCreateAggregatingState<VoidNamespace>(sum.descriptor(pool()))
-          .get());
+      valueRows(state),
+      valueRows(backend.getOrCreateAggregatingState(
+          sum.descriptor(pool()),
+          NamespaceSerializerTraits<VoidNamespace>::create())));
 
   std::vector<char*> rows(keys.size(), nullptr);
   state->rows(
@@ -610,12 +618,13 @@ TEST_F(StateBackendTest, aggregatingStateRemoveReclaimsValueRow) {
   SumAggregate sum;
   HeapKeyedStateBackend<RowContainerStateKey> backend(
       {BIGINT()}, kMaxParallelism, 0, kMaxParallelism, pool());
-  KeySelector selector(backend.keyIndex(), {0});
+  KeySelector<RowContainerStateKey> selector(backend.keyIndex(), {0});
   auto keys = probeKeys(selector, {kCollisionKeyA, kCollisionKeyB});
   const VoidNamespace ns;
 
-  auto state = backend.getOrCreateAggregatingState<VoidNamespace>(
-      sum.descriptor(pool()));
+  auto state = backend.getOrCreateAggregatingState(
+      sum.descriptor(pool()),
+      NamespaceSerializerTraits<VoidNamespace>::create());
   auto* rowA = state->row(keys[0], ns);
   state->row(keys[1], ns);
   const auto rowsBefore = valueRows(state)->numRows();
@@ -639,12 +648,13 @@ TEST_F(StateBackendTest, aggregatingStateClearReclaimsValueRows) {
   SumAggregate sum;
   HeapKeyedStateBackend<RowContainerStateKey> backend(
       {BIGINT()}, kMaxParallelism, 0, kMaxParallelism, pool());
-  KeySelector selector(backend.keyIndex(), {0});
+  KeySelector<RowContainerStateKey> selector(backend.keyIndex(), {0});
   auto keys = probeKeys(selector, {kCollisionKeyA, kCollisionKeyB});
   const VoidNamespace ns;
 
-  auto state = backend.getOrCreateAggregatingState<VoidNamespace>(
-      sum.descriptor(pool()));
+  auto state = backend.getOrCreateAggregatingState(
+      sum.descriptor(pool()),
+      NamespaceSerializerTraits<VoidNamespace>::create());
   auto* rowA = state->row(keys[0], ns);
   auto* rowB = state->row(keys[1], ns);
   const auto rowsBefore = valueRows(state)->numRows();
@@ -666,20 +676,22 @@ TEST_F(StateBackendTest, aggregatingStateRestoreOverwriteReleasesOldRow) {
   SumAggregate sumA;
   HeapKeyedStateBackend<RowContainerStateKey> backendA(
       {BIGINT()}, kMaxParallelism, 0, kMaxParallelism, pool());
-  KeySelector selectorA(backendA.keyIndex(), {0});
+  KeySelector<RowContainerStateKey> selectorA(backendA.keyIndex(), {0});
   auto keysA = probeKeys(selectorA, {kCollisionKeyA});
   const VoidNamespace ns;
-  auto stateA = backendA.getOrCreateAggregatingState<VoidNamespace>(
-      sumA.descriptor(pool()));
+  auto stateA = backendA.getOrCreateAggregatingState(
+      sumA.descriptor(pool()),
+      NamespaceSerializerTraits<VoidNamespace>::create());
   sumA.add(stateA->row(keysA[0], ns), makeNullableFlatVector<int64_t>({7}));
   const auto bytes = backendA.snapshotBytes();
 
   SumAggregate sumB;
   HeapKeyedStateBackend<RowContainerStateKey> backendB(
       {BIGINT()}, kMaxParallelism, 0, kMaxParallelism, pool());
-  KeySelector selectorB(backendB.keyIndex(), {0});
-  auto stateB = backendB.getOrCreateAggregatingState<VoidNamespace>(
-      sumB.descriptor(pool()));
+  KeySelector<RowContainerStateKey> selectorB(backendB.keyIndex(), {0});
+  auto stateB = backendB.getOrCreateAggregatingState(
+      sumB.descriptor(pool()),
+      NamespaceSerializerTraits<VoidNamespace>::create());
   backendB.restoreBytes(bytes);
   const auto rowsAfterFirstRestore = valueRows(stateB)->numRows();
   ASSERT_EQ(1, rowsAfterFirstRestore);
@@ -691,13 +703,119 @@ TEST_F(StateBackendTest, aggregatingStateRestoreOverwriteReleasesOldRow) {
   EXPECT_EQ(7, sumB.valueOf(stateB->row(keysB[0], ns), pool()));
 }
 
+// A namespace that clones the way a window's does - a fresh object, not a
+// singleton - and counts its clones, so the per-call sharing is observable.
+struct CloneCountingNs : public Namespace {
+  // No default constructor, as a window namespace: the kind is the type's.
+  static constexpr uint32_t kKind = 7;
+
+  explicit CloneCountingNs(int64_t sliceEnd) : sliceEnd_(sliceEnd) {}
+  bool equals(const Namespace& other) const override {
+    return other.kind() == kind() &&
+        static_cast<const CloneCountingNs&>(other).sliceEnd_ == sliceEnd_;
+  }
+  uint64_t hash() const override {
+    return static_cast<uint64_t>(sliceEnd_) * 0x9E3779B97F4A7C15ULL;
+  }
+  uint32_t kind() const override {
+    return kKind;
+  }
+  std::shared_ptr<const Namespace> clone() const override {
+    ++cloneCount();
+    return std::make_shared<CloneCountingNs>(*this);
+  }
+  int64_t sliceEnd_;
+  static int64_t& cloneCount() {
+    static int64_t count = 0;
+    return count;
+  }
+};
+
+class CloneCountingNsSerializer : public TypeSerializer<CloneCountingNs> {
+ public:
+  std::string schemaId() const override {
+    return "test-ns(i64)";
+  }
+  std::string serialize(const CloneCountingNs& ns) override {
+    return littleEndianBytes(ns.sliceEnd_);
+  }
+  CloneCountingNs deserialize(std::string_view bytes) override {
+    return CloneCountingNs(littleEndianValue<int64_t>(bytes));
+  }
+};
+
+} // namespace
+
+// The trait is specialized where it is declared, for the test's namespace
+// type (visible here through the enclosing namespace).
+template <>
+struct NamespaceSerializerTraits<CloneCountingNs> {
+  static std::shared_ptr<NamespaceSerializer> create() {
+    return std::make_shared<TypedNamespaceSerializer<CloneCountingNs>>(
+        std::make_shared<CloneCountingNsSerializer>());
+  }
+};
+
+namespace {
+
+// The entries of one call share one namespace clone: a batch under a
+// window, and the next call under the same window, clone the namespace
+// once; another window clones once more; restore hands the deserialized
+// namespace to the entry without a clone. The void namespace's clone is a
+// singleton, so this needs a window-like namespace to be observable.
+TEST_F(StateBackendTest, aggregatingStateClonesTheNamespaceOncePerCall) {
+  SumAggregate sum;
+  HeapKeyedStateBackend<RowContainerStateKey> backend(
+      {BIGINT()}, kMaxParallelism, 0, kMaxParallelism, pool());
+  KeySelector<RowContainerStateKey> selector(backend.keyIndex(), {0});
+  const auto keys = probeKeys(selector, {1, 2, 3});
+  ASSERT_EQ(3, keys.size());
+  auto state = backend.getOrCreateAggregatingState(
+      sum.descriptor(pool()),
+      NamespaceSerializerTraits<CloneCountingNs>::create());
+
+  CloneCountingNs::cloneCount() = 0;
+  std::vector<char*> rows(3, nullptr);
+  bool created[3] = {false, false, false};
+  state->rows(
+      folly::Range<const RowContainerStateKey*>(keys.data(), keys.size()),
+      CloneCountingNs(7),
+      rows.data(),
+      created);
+  EXPECT_EQ(1, CloneCountingNs::cloneCount());
+  state->row(keys[0], CloneCountingNs(7));
+  EXPECT_EQ(1, CloneCountingNs::cloneCount());
+  state->row(keys[0], CloneCountingNs(8));
+  EXPECT_EQ(2, CloneCountingNs::cloneCount());
+  const auto bytes = backend.snapshotBytes();
+
+  SumAggregate sumB;
+  HeapKeyedStateBackend<RowContainerStateKey> backendB(
+      {BIGINT()}, kMaxParallelism, 0, kMaxParallelism, pool());
+  KeySelector<RowContainerStateKey> selectorB(backendB.keyIndex(), {0});
+  const auto keysB = probeKeys(selectorB, {1, 2, 3});
+  auto stateB = backendB.getOrCreateAggregatingState(
+      sumB.descriptor(pool()),
+      NamespaceSerializerTraits<CloneCountingNs>::create());
+  CloneCountingNs::cloneCount() = 0;
+  backendB.restoreBytes(bytes);
+  // The entries restored under the window exist without one clone each: a
+  // lookup under that window finds them and clones nothing; the first new
+  // entry under another window clones once.
+  EXPECT_EQ(0, CloneCountingNs::cloneCount());
+  ASSERT_NE(nullptr, stateB->row(keysB[1], CloneCountingNs(7)));
+  EXPECT_EQ(0, CloneCountingNs::cloneCount());
+  ASSERT_NE(nullptr, stateB->row(keysB[2], CloneCountingNs(9)));
+  EXPECT_EQ(1, CloneCountingNs::cloneCount());
+}
+
 // Value / List / Map states on the same backend: Flink read semantics
 // (miss is default), overwrite on map put, and the collision pair stays
 // independent in each.
 TEST_F(StateBackendTest, backendValueListMapStates) {
   HeapKeyedStateBackend<RowContainerStateKey> backend(
       {BIGINT()}, kMaxParallelism, 0, kMaxParallelism, pool());
-  KeySelector selector(backend.keyIndex(), {0});
+  KeySelector<RowContainerStateKey> selector(backend.keyIndex(), {0});
   auto keys = probeKeys(selector, {kCollisionKeyA, kCollisionKeyB, 999});
   const auto& keyA = keys[0];
   const auto& keyB = keys[1];
@@ -790,13 +908,14 @@ TEST_F(StateBackendTest, snapshotRestoreRoundTrip) {
   SumAggregate sumA;
   HeapKeyedStateBackend<RowContainerStateKey> backendA(
       {BIGINT()}, kMaxParallelism, 0, kMaxParallelism, pool());
-  KeySelector selectorA(backendA.keyIndex(), {0});
+  KeySelector<RowContainerStateKey> selectorA(backendA.keyIndex(), {0});
   auto keysA =
       probeKeys(selectorA, {kCollisionKeyA, kCollisionKeyB, kCollisionKeyA});
   ASSERT_EQ(3, keysA.size());
 
-  auto aggregatingState = backendA.getOrCreateAggregatingState<VoidNamespace>(
-      sumA.descriptor(pool()));
+  auto aggregatingState = backendA.getOrCreateAggregatingState(
+      sumA.descriptor(pool()),
+      NamespaceSerializerTraits<VoidNamespace>::create());
   auto valueState = backendA.getOrCreateValueState<VoidNamespace>(
       ValueStateDescriptor<std::shared_ptr<int64_t>>(
           "value", sharedInt64Serializer(), pool()));
@@ -837,11 +956,12 @@ TEST_F(StateBackendTest, snapshotRestoreRoundTrip) {
   SumAggregate sumB;
   HeapKeyedStateBackend<RowContainerStateKey> backendB(
       {BIGINT()}, kMaxParallelism, 0, kMaxParallelism, pool());
-  KeySelector selectorB(backendB.keyIndex(), {0});
+  KeySelector<RowContainerStateKey> selectorB(backendB.keyIndex(), {0});
   auto keysB =
       probeKeys(selectorB, {kCollisionKeyA, kCollisionKeyB, kCollisionKeyA});
-  auto aggregatingStateB = backendB.getOrCreateAggregatingState<VoidNamespace>(
-      sumB.descriptor(pool()));
+  auto aggregatingStateB = backendB.getOrCreateAggregatingState(
+      sumB.descriptor(pool()),
+      NamespaceSerializerTraits<VoidNamespace>::create());
   auto valueStateB = backendB.getOrCreateValueState<VoidNamespace>(
       ValueStateDescriptor<std::shared_ptr<int64_t>>(
           "value", sharedInt64Serializer(), pool()));
@@ -887,12 +1007,13 @@ TEST_F(StateBackendTest, aggregatingStateMultipleAggregatesRoundTrip) {
   SumAvgMin aggsA;
   HeapKeyedStateBackend<RowContainerStateKey> backendA(
       {BIGINT()}, kMaxParallelism, 0, kMaxParallelism, pool());
-  KeySelector selectorA(backendA.keyIndex(), {0});
+  KeySelector<RowContainerStateKey> selectorA(backendA.keyIndex(), {0});
   auto keysA = probeKeys(selectorA, {kCollisionKeyA, kCollisionKeyB});
   ASSERT_EQ(2, keysA.size());
 
-  auto stateA = backendA.getOrCreateAggregatingState<VoidNamespace>(
-      aggsA.descriptor(pool()));
+  auto stateA = backendA.getOrCreateAggregatingState(
+      aggsA.descriptor(pool()),
+      NamespaceSerializerTraits<VoidNamespace>::create());
   std::vector<char*> rows(keysA.size(), nullptr);
   stateA->rows(
       folly::Range<const RowContainerStateKey*>(keysA.data(), keysA.size()),
@@ -911,10 +1032,11 @@ TEST_F(StateBackendTest, aggregatingStateMultipleAggregatesRoundTrip) {
   SumAvgMin aggsB;
   HeapKeyedStateBackend<RowContainerStateKey> backendB(
       {BIGINT()}, kMaxParallelism, 0, kMaxParallelism, pool());
-  KeySelector selectorB(backendB.keyIndex(), {0});
+  KeySelector<RowContainerStateKey> selectorB(backendB.keyIndex(), {0});
   auto keysB = probeKeys(selectorB, {kCollisionKeyA, kCollisionKeyB});
-  auto stateB = backendB.getOrCreateAggregatingState<VoidNamespace>(
-      aggsB.descriptor(pool()));
+  auto stateB = backendB.getOrCreateAggregatingState(
+      aggsB.descriptor(pool()),
+      NamespaceSerializerTraits<VoidNamespace>::create());
   backendB.restoreBytes(bytes);
   EXPECT_EQ(2, aggsB.initCount);
   EXPECT_EQ(2, aggsB.mergeCount);
@@ -951,7 +1073,7 @@ TEST_F(StateBackendTest, snapshotRestoreEmptyStates) {
 
   HeapKeyedStateBackend<RowContainerStateKey> backendB(
       {BIGINT()}, kMaxParallelism, 0, kMaxParallelism, pool());
-  KeySelector selectorB(backendB.keyIndex(), {0});
+  KeySelector<RowContainerStateKey> selectorB(backendB.keyIndex(), {0});
   auto valueState = backendB.getOrCreateValueState<VoidNamespace>(
       ValueStateDescriptor<std::shared_ptr<int64_t>>(
           "value", sharedInt64Serializer(), pool()));
@@ -1067,7 +1189,7 @@ TEST_F(StateBackendTest, restoreRejectsZeroKeyGroupCount) {
 TEST_F(StateBackendTest, restoreRejectsEntryOutsideItsKeyGroupBlock) {
   HeapKeyedStateBackend<RowContainerStateKey> backendA(
       {BIGINT()}, kMaxParallelism, 0, kMaxParallelism, pool());
-  KeySelector selectorA(backendA.keyIndex(), {0});
+  KeySelector<RowContainerStateKey> selectorA(backendA.keyIndex(), {0});
   auto listState = backendA.getOrCreateListState<VoidNamespace>(
       ListStateDescriptor<int64_t>("list", int64Serializer(), pool()));
 
@@ -1135,7 +1257,7 @@ TEST_F(StateBackendTest, restorePicksSubRange) {
       0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
   HeapKeyedStateBackend<RowContainerStateKey> backendA(
       {BIGINT()}, kMaxParallelism, 0, kMaxParallelism, pool());
-  KeySelector selectorA(backendA.keyIndex(), {0});
+  KeySelector<RowContainerStateKey> selectorA(backendA.keyIndex(), {0});
   auto keysA = probeKeys(selectorA, inputs);
   // Split the probed values by the half of the key-group space their keys
   // hash to, through the production grouping path.
@@ -1166,7 +1288,7 @@ TEST_F(StateBackendTest, restorePicksSubRange) {
   // The upper half as its own backend, as a doubled parallelism would cut it.
   HeapKeyedStateBackend<RowContainerStateKey> backendB(
       {BIGINT()}, kMaxParallelism, 64, 64, pool());
-  KeySelector selectorB(backendB.keyIndex(), {0});
+  KeySelector<RowContainerStateKey> selectorB(backendB.keyIndex(), {0});
   auto keysB = probeKeys(selectorB, inputs);
   auto valueStateB = backendB.getOrCreateValueState<VoidNamespace>(
       ValueStateDescriptor<std::shared_ptr<int64_t>>(
@@ -1192,11 +1314,11 @@ TEST_F(StateBackendTest, restoreAccumulatesStreams) {
   // parallelism would cut it; each owns its key table.
   HeapKeyedStateBackend<RowContainerStateKey> backendLow(
       {BIGINT()}, kMaxParallelism, 0, 64, pool());
-  KeySelector selectorLow(backendLow.keyIndex(), {0});
+  KeySelector<RowContainerStateKey> selectorLow(backendLow.keyIndex(), {0});
   auto keysLow = probeKeys(selectorLow, inputs);
   HeapKeyedStateBackend<RowContainerStateKey> backendHigh(
       {BIGINT()}, kMaxParallelism, 64, 64, pool());
-  KeySelector selectorHigh(backendHigh.keyIndex(), {0});
+  KeySelector<RowContainerStateKey> selectorHigh(backendHigh.keyIndex(), {0});
   auto keysHigh = probeKeys(selectorHigh, inputs);
   // Split the probed values by the half of the key-group space their keys
   // hash to, through the production grouping path.
@@ -1232,7 +1354,7 @@ TEST_F(StateBackendTest, restoreAccumulatesStreams) {
 
   HeapKeyedStateBackend<RowContainerStateKey> backendB(
       {BIGINT()}, kMaxParallelism, 0, kMaxParallelism, pool());
-  KeySelector selectorB(backendB.keyIndex(), {0});
+  KeySelector<RowContainerStateKey> selectorB(backendB.keyIndex(), {0});
   auto keysB = probeKeys(selectorB, inputs);
   auto valueStateB = backendB.getOrCreateValueState<VoidNamespace>(
       ValueStateDescriptor<std::shared_ptr<int64_t>>(
@@ -1254,14 +1376,14 @@ TEST_F(StateBackendTest, restoreAccumulatesStreams) {
 
 // Restore probes the backend's key table through its private door: a
 // selector bound to the same table keeps its cached probe results and its
-// newGroups clean, and a restored key resolves to the very row a runtime
-// probe resolves to.
+// cached results clean, and a restored key resolves to the very row a
+// runtime probe resolves to.
 TEST_F(StateBackendTest, restoreDoesNotDisturbBoundSelectors) {
   const VoidNamespace ns;
 
   HeapKeyedStateBackend<RowContainerStateKey> backendX(
       {BIGINT()}, kMaxParallelism, 0, kMaxParallelism, pool());
-  KeySelector selectorX(backendX.keyIndex(), {0});
+  KeySelector<RowContainerStateKey> selectorX(backendX.keyIndex(), {0});
   auto keysX = probeKeys(selectorX, {42});
   auto listX = backendX.getOrCreateListState<VoidNamespace>(
       ListStateDescriptor<int64_t>("list", int64Serializer(), pool()));
@@ -1270,9 +1392,9 @@ TEST_F(StateBackendTest, restoreDoesNotDisturbBoundSelectors) {
 
   HeapKeyedStateBackend<RowContainerStateKey> backendY(
       {BIGINT()}, kMaxParallelism, 0, kMaxParallelism, pool());
-  KeySelector selectorY(backendY.keyIndex(), {0});
+  KeySelector<RowContainerStateKey> selectorY(backendY.keyIndex(), {0});
   auto keysY = probeKeys(selectorY, {7});
-  ASSERT_EQ(1, selectorY.newGroups().size());
+  ASSERT_EQ(1, liveKeyRows(backendY));
   auto listY = backendY.getOrCreateListState<VoidNamespace>(
       ListStateDescriptor<int64_t>("list", int64Serializer(), pool()));
 
@@ -1280,14 +1402,15 @@ TEST_F(StateBackendTest, restoreDoesNotDisturbBoundSelectors) {
   // results of its last probe were not touched by it.
   backendY.restoreBytes(bytes);
   EXPECT_EQ(1, selectorY.keys().size());
-  EXPECT_EQ(1, selectorY.newGroups().size());
   EXPECT_EQ(1, selectorY.distinctKeys().size());
+  EXPECT_EQ(1, selectorY.distinctOf().size());
   EXPECT_EQ(keysY[0].row(), selectorY.keys()[0].row());
+  EXPECT_EQ(2, liveKeyRows(backendY));
 
-  // A later probe sees the restored key as an existing row, and the
-  // restored entry is reachable through it.
+  // A later probe sees the restored key as an existing row (no row is
+  // created), and the restored entry is reachable through it.
   auto rekeys = probeKeys(selectorY, {42, 7});
-  EXPECT_TRUE(selectorY.newGroups().empty());
+  EXPECT_EQ(2, liveKeyRows(backendY));
   EXPECT_EQ((std::vector<int64_t>{7}), listY->get(rekeys[0], ns));
 }
 
@@ -1357,7 +1480,8 @@ TEST_F(StateBackendTest, keyedStateBuiltAtInitializeFromSpecAndParameters) {
       parameters->getStartKeyGroup(),
       parameters->getNumKeyGroups(),
       pool());
-  KeySelector selector(backend.keyIndex(), spec->keyChannels());
+  KeySelector<RowContainerStateKey> selector(
+      backend.keyIndex(), spec->keyChannels());
 
   // One source: maxParallelism exists only in the parameters; the
   // backend and its key table carry that number, and the selector keeps
@@ -1367,7 +1491,7 @@ TEST_F(StateBackendTest, keyedStateBuiltAtInitializeFromSpecAndParameters) {
   EXPECT_EQ(
       parameters->getMaxParallelism(), backend.keyIndex().maxParallelism());
   // The selector probes the backend's own key table.
-  EXPECT_EQ(backend.keyIndex().keySchema(), selector.schema());
+  EXPECT_EQ(backend.keyIndex().keyTypes(), selector.keyTypes());
 
   auto keys =
       probeKeys(selector, {kCollisionKeyA, kCollisionKeyB, kCollisionKeyA});
@@ -1396,7 +1520,8 @@ TEST_F(StateBackendTest, createKeyedStateBackendBuildsHeapBackend) {
   EXPECT_EQ(20, backend->numKeyGroups());
   EXPECT_EQ(256, backend->keyIndex().maxParallelism());
 
-  KeySelector selector(backend->keyIndex(), spec.keyChannels());
+  KeySelector<RowContainerStateKey> selector(
+      backend->keyIndex(), spec.keyChannels());
   auto keys =
       probeKeys(selector, {kCollisionKeyA, kCollisionKeyB, kCollisionKeyA});
   ASSERT_EQ(3, keys.size());
@@ -1429,6 +1554,34 @@ TEST_F(StateBackendTest, createKeyedStateBackendRejectsRocksdb) {
       VeloxUserError);
 }
 
+// Global state (an empty key set) lives on key group 0: a subtask whose
+// range does not start there fails at creation, where the cause is in
+// view, instead of at the first state access.
+TEST_F(
+    StateBackendTest,
+    createKeyedStateBackendRejectsGlobalStateOffKeyGroupZero) {
+  const KeyedStateSpec spec({}, {});
+  HashMapStateBackend taskBackendOff(
+      std::make_shared<const KeyedStateBackendParameters>(
+          StateBackendType::HEAP, "job", "op", 256, 10, 20));
+  VELOX_ASSERT_THROW(
+      createKeyedStateBackend<RowContainerStateKey>(
+          taskBackendOff, spec, pool()),
+      "must run on the subtask owning key group 0");
+
+  // The subtask that owns key group 0 builds it, and every probe lands
+  // there.
+  HashMapStateBackend taskBackendOn(
+      std::make_shared<const KeyedStateBackendParameters>(
+          StateBackendType::HEAP, "job", "op", 256, 0, 1));
+  auto backend = createKeyedStateBackend<RowContainerStateKey>(
+      taskBackendOn, spec, pool());
+  KeySelector<RowContainerStateKey> selector(backend->keyIndex(), {});
+  const auto keys = probeKeys(selector, {7});
+  ASSERT_EQ(1, keys.size());
+  EXPECT_EQ(0, keys[0].keyGroup());
+}
+
 // The keyed-state spec is plan data: it round-trips through the serde
 // with its key channels and key column types intact.
 TEST_F(StateBackendTest, keyedStateSpecRoundTrip) {
@@ -1459,7 +1612,7 @@ TEST_F(StateBackendTest, mapRemoveLastUserEntryDropsStoredMap) {
 
   HeapKeyedStateBackend<RowContainerStateKey> backendX(
       {BIGINT()}, kMaxParallelism, 0, kMaxParallelism, pool());
-  KeySelector selectorX(backendX.keyIndex(), {0});
+  KeySelector<RowContainerStateKey> selectorX(backendX.keyIndex(), {0});
   auto keysX = probeKeys(selectorX, {kCollisionKeyA, kCollisionKeyB});
   auto mapX = backendX.getOrCreateMapState<VoidNamespace>(
       MapStateDescriptor<int64_t, int64_t>(
@@ -1470,7 +1623,7 @@ TEST_F(StateBackendTest, mapRemoveLastUserEntryDropsStoredMap) {
 
   HeapKeyedStateBackend<RowContainerStateKey> backendY(
       {BIGINT()}, kMaxParallelism, 0, kMaxParallelism, pool());
-  KeySelector selectorY(backendY.keyIndex(), {0});
+  KeySelector<RowContainerStateKey> selectorY(backendY.keyIndex(), {0});
   auto keysY = probeKeys(selectorY, {kCollisionKeyA, kCollisionKeyB});
   auto mapY = backendY.getOrCreateMapState<VoidNamespace>(
       MapStateDescriptor<int64_t, int64_t>(
@@ -1481,14 +1634,14 @@ TEST_F(StateBackendTest, mapRemoveLastUserEntryDropsStoredMap) {
 }
 
 // A key whose entries are all removed is physically reclaimed at the batch
-// boundary: the next probe reports it as a new group again, while a key that
-// still holds an entry survives the boundary. (RowContainer never shrinks
-// its row count; the observable for the physical erase is the new group on
-// re-probe, and the address reuse in the probeBorn test below.)
+// boundary and the next probe creates its row again, while a key that still
+// holds an entry survives the boundary. (RowContainer never shrinks its
+// allocated row count; the observables are the live-row count and the address
+// reuse in the probeBorn test below.)
 TEST_F(StateBackendTest, advanceReclaimsRemovedKeyRows) {
   HeapKeyedStateBackend<RowContainerStateKey> backend(
       {BIGINT()}, kMaxParallelism, 0, kMaxParallelism, pool());
-  KeySelector selector(backend.keyIndex(), {0});
+  KeySelector<RowContainerStateKey> selector(backend.keyIndex(), {0});
   auto keys = probeKeys(selector, {kCollisionKeyA, kCollisionKeyB});
   const VoidNamespace ns;
   auto valueState = backend.getOrCreateValueState<VoidNamespace>(
@@ -1500,12 +1653,13 @@ TEST_F(StateBackendTest, advanceReclaimsRemovedKeyRows) {
   valueState->remove(keys[0], ns);
 
   backend.reclaim();
+  ASSERT_EQ(1, liveKeyRows(backend));
 
-  // Key A (input row 0) lost its only entry and was erased; key B kept its
-  // entry. The state of B survives, A reads back empty over its fresh row.
+  // Key A (input row 0) lost its only entry and was erased, and the probe
+  // creates its row again; key B kept its entry and its row. The state of B
+  // survives, A reads back empty over its fresh row.
   auto rekeys = probeKeys(selector, {kCollisionKeyA, kCollisionKeyB});
-  ASSERT_EQ(1, selector.newGroups().size());
-  EXPECT_EQ(0, selector.newGroups()[0]);
+  EXPECT_EQ(2, liveKeyRows(backend));
   EXPECT_EQ(stored, valueState->value(rekeys[1], ns));
   EXPECT_EQ(nullptr, valueState->value(rekeys[0], ns));
 }
@@ -1517,15 +1671,16 @@ TEST_F(StateBackendTest, advanceReclaimsRemovedKeyRows) {
 TEST_F(StateBackendTest, probeBornKeyNeverWrittenIsReclaimed) {
   HeapKeyedStateBackend<RowContainerStateKey> backend(
       {BIGINT()}, kMaxParallelism, 0, kMaxParallelism, pool());
-  KeySelector selector(backend.keyIndex(), {0});
+  KeySelector<RowContainerStateKey> selector(backend.keyIndex(), {0});
   auto keys = probeKeys(selector, {kCollisionKeyA});
   const auto* erasedRow = keys[0].row();
   const auto numRowsBefore = keyRows(backend)->numRows();
 
   backend.reclaim();
+  ASSERT_EQ(0, liveKeyRows(backend));
 
   auto rekeys = probeKeys(selector, {kCollisionKeyA});
-  EXPECT_EQ(1, selector.newGroups().size());
+  EXPECT_EQ(1, liveKeyRows(backend));
   EXPECT_EQ(erasedRow, rekeys[0].row());
   EXPECT_EQ(numRowsBefore, keyRows(backend)->numRows());
 }
@@ -1536,7 +1691,7 @@ TEST_F(StateBackendTest, probeBornKeyNeverWrittenIsReclaimed) {
 TEST_F(StateBackendTest, removeAndReAddWithinBatchKeepsKey) {
   HeapKeyedStateBackend<RowContainerStateKey> backend(
       {BIGINT()}, kMaxParallelism, 0, kMaxParallelism, pool());
-  KeySelector selector(backend.keyIndex(), {0});
+  KeySelector<RowContainerStateKey> selector(backend.keyIndex(), {0});
   auto keys = probeKeys(selector, {kCollisionKeyA});
   const VoidNamespace ns;
   auto valueState = backend.getOrCreateValueState<VoidNamespace>(
@@ -1550,7 +1705,7 @@ TEST_F(StateBackendTest, removeAndReAddWithinBatchKeepsKey) {
   backend.reclaim();
 
   auto rekeys = probeKeys(selector, {kCollisionKeyA});
-  EXPECT_TRUE(selector.newGroups().empty());
+  EXPECT_EQ(1, liveKeyRows(backend));
   EXPECT_EQ(rewritten, valueState->value(rekeys[0], ns));
 }
 
@@ -1559,7 +1714,7 @@ TEST_F(StateBackendTest, removeAndReAddWithinBatchKeepsKey) {
 TEST_F(StateBackendTest, removedKeyReAddedNextBatchRebuildsRow) {
   HeapKeyedStateBackend<RowContainerStateKey> backend(
       {BIGINT()}, kMaxParallelism, 0, kMaxParallelism, pool());
-  KeySelector selector(backend.keyIndex(), {0});
+  KeySelector<RowContainerStateKey> selector(backend.keyIndex(), {0});
   auto keys = probeKeys(selector, {kCollisionKeyA});
   const VoidNamespace ns;
   auto valueState = backend.getOrCreateValueState<VoidNamespace>(
@@ -1568,15 +1723,16 @@ TEST_F(StateBackendTest, removedKeyReAddedNextBatchRebuildsRow) {
   valueState->update(keys[0], ns, std::make_shared<int64_t>(7));
   valueState->remove(keys[0], ns);
   backend.reclaim();
+  ASSERT_EQ(0, liveKeyRows(backend));
 
   auto rekeys = probeKeys(selector, {kCollisionKeyA});
-  ASSERT_EQ(1, selector.newGroups().size());
+  EXPECT_EQ(1, liveKeyRows(backend));
   auto rewritten = std::make_shared<int64_t>(9);
   valueState->update(rekeys[0], ns, rewritten);
   backend.reclaim();
 
   auto rekeys2 = probeKeys(selector, {kCollisionKeyA});
-  EXPECT_TRUE(selector.newGroups().empty());
+  EXPECT_EQ(1, liveKeyRows(backend));
   EXPECT_EQ(rewritten, valueState->value(rekeys2[0], ns));
 }
 
@@ -1585,7 +1741,7 @@ TEST_F(StateBackendTest, removedKeyReAddedNextBatchRebuildsRow) {
 TEST_F(StateBackendTest, keyWithEntriesInTwoStatesReclaimsWhenAllRemoved) {
   HeapKeyedStateBackend<RowContainerStateKey> backend(
       {BIGINT()}, kMaxParallelism, 0, kMaxParallelism, pool());
-  KeySelector selector(backend.keyIndex(), {0});
+  KeySelector<RowContainerStateKey> selector(backend.keyIndex(), {0});
   auto keys = probeKeys(selector, {kCollisionKeyA});
   const VoidNamespace ns;
   auto valueState = backend.getOrCreateValueState<VoidNamespace>(
@@ -1600,14 +1756,15 @@ TEST_F(StateBackendTest, keyWithEntriesInTwoStatesReclaimsWhenAllRemoved) {
   valueState->remove(keys[0], ns);
   backend.reclaim();
   auto rekeys = probeKeys(selector, {kCollisionKeyA});
-  EXPECT_TRUE(selector.newGroups().empty());
+  EXPECT_EQ(1, liveKeyRows(backend));
 
   // Removing the last user entry drops the map's table entry (the commit-2
   // behavior); that was the key's last reference.
   mapState->remove(rekeys[0], ns, 10);
   backend.reclaim();
+  ASSERT_EQ(0, liveKeyRows(backend));
   auto rekeys2 = probeKeys(selector, {kCollisionKeyA});
-  EXPECT_EQ(1, selector.newGroups().size());
+  EXPECT_EQ(1, liveKeyRows(backend));
 }
 
 // snapshot() runs the reclamation first: dead key rows never sit across a
@@ -1616,7 +1773,7 @@ TEST_F(StateBackendTest, keyWithEntriesInTwoStatesReclaimsWhenAllRemoved) {
 TEST_F(StateBackendTest, snapshotReclaimsDeadKeyRowsFirst) {
   HeapKeyedStateBackend<RowContainerStateKey> backend(
       {BIGINT()}, kMaxParallelism, 0, kMaxParallelism, pool());
-  KeySelector selector(backend.keyIndex(), {0});
+  KeySelector<RowContainerStateKey> selector(backend.keyIndex(), {0});
   auto keys = probeKeys(selector, {kCollisionKeyA, kCollisionKeyB});
   const VoidNamespace ns;
   auto valueState = backend.getOrCreateValueState<VoidNamespace>(
@@ -1628,10 +1785,10 @@ TEST_F(StateBackendTest, snapshotReclaimsDeadKeyRowsFirst) {
   valueState->remove(keys[0], ns);
 
   backend.snapshotBytes();
+  ASSERT_EQ(1, liveKeyRows(backend));
 
   auto rekeys = probeKeys(selector, {kCollisionKeyA, kCollisionKeyB});
-  ASSERT_EQ(1, selector.newGroups().size());
-  EXPECT_EQ(0, selector.newGroups()[0]);
+  EXPECT_EQ(2, liveKeyRows(backend));
   EXPECT_EQ(stored, valueState->value(rekeys[1], ns));
 }
 
@@ -1641,7 +1798,7 @@ TEST_F(StateBackendTest, snapshotReclaimsDeadKeyRowsFirst) {
 TEST_F(StateBackendTest, restoredEntriesCountTowardKeyRefcount) {
   HeapKeyedStateBackend<RowContainerStateKey> backendX(
       {BIGINT()}, kMaxParallelism, 0, kMaxParallelism, pool());
-  KeySelector selectorX(backendX.keyIndex(), {0});
+  KeySelector<RowContainerStateKey> selectorX(backendX.keyIndex(), {0});
   auto keysX = probeKeys(selectorX, {kCollisionKeyA});
   const VoidNamespace ns;
   auto valueStateX = backendX.getOrCreateValueState<VoidNamespace>(
@@ -1660,18 +1817,20 @@ TEST_F(StateBackendTest, restoredEntriesCountTowardKeyRefcount) {
           "value", sharedInt64Serializer(), pool()));
   backendY.restoreBytes(bytes);
   backendY.reclaim();
+  ASSERT_EQ(1, liveKeyRows(backendY));
 
-  KeySelector selectorY(backendY.keyIndex(), {0});
+  KeySelector<RowContainerStateKey> selectorY(backendY.keyIndex(), {0});
   auto keysY = probeKeys(selectorY, {kCollisionKeyA});
-  EXPECT_TRUE(selectorY.newGroups().empty());
+  EXPECT_EQ(1, liveKeyRows(backendY));
   auto restored = valueStateY->value(keysY[0], ns);
   ASSERT_NE(nullptr, restored);
   EXPECT_EQ(*stored, *restored);
 
   valueStateY->remove(keysY[0], ns);
   backendY.reclaim();
+  ASSERT_EQ(0, liveKeyRows(backendY));
   auto rekeysY = probeKeys(selectorY, {kCollisionKeyA});
-  EXPECT_EQ(1, selectorY.newGroups().size());
+  EXPECT_EQ(1, liveKeyRows(backendY));
 }
 
 // Many add/remove cycles pile the same row up in the dirty list (its birth
@@ -1681,7 +1840,7 @@ TEST_F(StateBackendTest, restoredEntriesCountTowardKeyRefcount) {
 TEST_F(StateBackendTest, repeatedRemoveAddCyclesAdvanceOnceSafely) {
   HeapKeyedStateBackend<RowContainerStateKey> backend(
       {BIGINT()}, kMaxParallelism, 0, kMaxParallelism, pool());
-  KeySelector selector(backend.keyIndex(), {0});
+  KeySelector<RowContainerStateKey> selector(backend.keyIndex(), {0});
   auto keys = probeKeys(selector, {kCollisionKeyA});
   const VoidNamespace ns;
   auto valueState = backend.getOrCreateValueState<VoidNamespace>(
@@ -1693,12 +1852,16 @@ TEST_F(StateBackendTest, repeatedRemoveAddCyclesAdvanceOnceSafely) {
   }
 
   backend.reclaim();
+  ASSERT_EQ(0, liveKeyRows(backend));
   auto rekeys = probeKeys(selector, {kCollisionKeyA});
-  EXPECT_EQ(1, selector.newGroups().size());
+  EXPECT_EQ(1, liveKeyRows(backend));
 
+  // The re-probed row was never written, so the second reclaim retires it
+  // again (no double free on the way) and the next probe creates it again.
   backend.reclaim();
+  ASSERT_EQ(0, liveKeyRows(backend));
   auto rekeys2 = probeKeys(selector, {kCollisionKeyA});
-  EXPECT_EQ(1, selector.newGroups().size());
+  EXPECT_EQ(1, liveKeyRows(backend));
 }
 
 // The refcount is guarded: removing an entry that was never added underflows
@@ -1735,6 +1898,84 @@ TEST_F(StateBackendTest, sharedValueCorruptNullFlagFailsLoud) {
   EXPECT_EQ(7, *restored);
 
   EXPECT_THROW(serializer.deserialize(std::string(1, '\x02')), VeloxException);
+}
+
+// Global state: a backend over an empty key set holds one key row that
+// every probe maps to. An aggregating state under it accumulates across the
+// whole input, survives a checkpoint round trip, and reclaim() never
+// retires the key row - Flink's keyless aggregation shape.
+TEST_F(StateBackendTest, globalAggregatingStateWithoutKeys) {
+  SumAggregate sumA;
+  HeapKeyedStateBackend<RowContainerStateKey> backendA(
+      {}, kMaxParallelism, 0, kMaxParallelism, pool());
+  KeySelector<RowContainerStateKey> selectorA(backendA.keyIndex(), {});
+  auto stateA = backendA.getOrCreateAggregatingState(
+      sumA.descriptor(pool()),
+      NamespaceSerializerTraits<VoidNamespace>::create());
+
+  const auto keysA = probeKeys(selectorA, {10, 20, std::nullopt});
+  ASSERT_EQ(3, keysA.size());
+  // One distinct key for the batch, carried by the first row; every row
+  // maps to it.
+  ASSERT_EQ(1, selectorA.distinctKeys().size());
+  EXPECT_EQ(0, selectorA.distinctOf()[0]);
+  EXPECT_EQ(0, selectorA.distinctOf()[1]);
+  EXPECT_EQ(0, selectorA.distinctOf()[2]);
+  // The entries are created by the first rows(): the operator's "new" for
+  // the global key is the state's answer, as for any other key.
+  bool created[3] = {false, false, false};
+  std::vector<char*> rows(keysA.size(), nullptr);
+  stateA->rows(
+      folly::Range<const RowContainerStateKey*>(keysA.data(), keysA.size()),
+      VoidNamespace::instance(),
+      rows.data(),
+      created);
+  EXPECT_TRUE(created[0]);
+  EXPECT_FALSE(created[1]);
+  EXPECT_FALSE(created[2]);
+  ASSERT_EQ(1, sumA.initCount);
+  EXPECT_EQ(rows[0], rows[1]);
+  sumA.add(rows[0], makeNullableFlatVector<int64_t>({10}));
+  sumA.add(rows[1], makeNullableFlatVector<int64_t>({20}));
+  EXPECT_EQ(30, sumA.valueOf(rows[0], pool()));
+
+  // The key row outlives the batch boundary: every probe maps to it, and
+  // with the entries still there the next rows() finds them.
+  backendA.reclaim();
+  EXPECT_EQ(1, keyRows(backendA)->numRows());
+  ASSERT_EQ(1, liveKeyRows(backendA));
+  const auto keysAgain = probeKeys(selectorA, {30});
+  bool createdAgain[1] = {true};
+  stateA->rows(
+      folly::Range<const RowContainerStateKey*>(keysAgain.data(), 1),
+      VoidNamespace::instance(),
+      rows.data(),
+      createdAgain);
+  EXPECT_FALSE(createdAgain[0]);
+  const auto bytes = backendA.snapshotBytes();
+
+  SumAggregate sumB;
+  HeapKeyedStateBackend<RowContainerStateKey> backendB(
+      {}, kMaxParallelism, 0, kMaxParallelism, pool());
+  KeySelector<RowContainerStateKey> selectorB(backendB.keyIndex(), {});
+  auto stateB = backendB.getOrCreateAggregatingState(
+      sumB.descriptor(pool()),
+      NamespaceSerializerTraits<VoidNamespace>::create());
+  backendB.restoreBytes(bytes);
+
+  const auto keysB = probeKeys(selectorB, {1});
+  ASSERT_EQ(1, keysB.size());
+  // Restored entries exist: the next rows() does not create them.
+  bool createdB[1] = {true};
+  char* rowB = nullptr;
+  stateB->rows(
+      folly::Range<const RowContainerStateKey*>(keysB.data(), 1),
+      VoidNamespace::instance(),
+      &rowB,
+      createdB);
+  EXPECT_FALSE(createdB[0]);
+  EXPECT_EQ(30, sumB.valueOf(rowB, pool()));
+  EXPECT_EQ(1, keyRows(backendB)->numRows());
 }
 
 } // namespace

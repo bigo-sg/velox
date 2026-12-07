@@ -23,7 +23,9 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -36,10 +38,12 @@
 #include "velox/core/QueryConfig.h"
 #include "velox/exec/Aggregate.h"
 #include "velox/experimental/stateful/KeySelector.h"
+#include "velox/experimental/stateful/TypeSerializer.h"
 #include "velox/experimental/stateful/state/CheckpointStream.h"
 #include "velox/experimental/stateful/state/HeapKeyedStateBackend.h"
 #include "velox/experimental/stateful/state/KeyedStateBackend.h"
 #include "velox/experimental/stateful/state/Namespace.h"
+#include "velox/experimental/stateful/state/NamespaceSerializer.h"
 #include "velox/experimental/stateful/state/State.h"
 #include "velox/experimental/stateful/state/StateDescriptor.h"
 #include "velox/experimental/stateful/state/StateKey.h"
@@ -220,7 +224,7 @@ class KeyedStateBackendContractTest : public ::testing::TestWithParam<B>,
   // Probes 'values' through the production grouping path and returns the
   // resulting per-row state keys.
   std::vector<RowContainerStateKey> probeKeys(
-      KeySelector& selector,
+      KeySelector<RowContainerStateKey>& selector,
       const std::vector<int64_t>& values) {
     selector.probe(
         this->makeRowVector({this->template makeFlatVector<int64_t>(values)}));
@@ -246,8 +250,7 @@ class KeyedStateBackendContractTest : public ::testing::TestWithParam<B>,
 
   // The handles of 'keys' from 'state', in key order.
   std::vector<char*> handles(
-      const std::shared_ptr<
-          AggregatingState<RowContainerStateKey, VoidNamespace>>& state,
+      const std::shared_ptr<AggregatingState<RowContainerStateKey>>& state,
       const std::vector<RowContainerStateKey>& keys) {
     std::vector<char*> rows(keys.size(), nullptr);
     state->rows(range(keys), VoidNamespace::instance(), rows.data(), nullptr);
@@ -257,13 +260,23 @@ class KeyedStateBackendContractTest : public ::testing::TestWithParam<B>,
   // Same, with rows()'s created report: created[i] is true when this call
   // created the entry of keys[i].
   std::vector<char*> handles(
-      const std::shared_ptr<
-          AggregatingState<RowContainerStateKey, VoidNamespace>>& state,
+      const std::shared_ptr<AggregatingState<RowContainerStateKey>>& state,
       const std::vector<RowContainerStateKey>& keys,
       bool* created) {
     std::vector<char*> rows(keys.size(), nullptr);
     state->rows(range(keys), VoidNamespace::instance(), rows.data(), created);
     return rows;
+  }
+
+  // The value / list / map families' serializers: a shared int64 value,
+  // int64 list elements, and an int64 -> int64 map.
+  TypeSerializerPtr sharedInt64Serializer() {
+    return std::make_shared<SharedPtrSerializer<int64_t>>(
+        std::make_shared<ValueSerializer<int64_t>>());
+  }
+
+  TypeSerializerPtr int64Serializer() {
+    return std::make_shared<ValueSerializer<int64_t>>();
   }
 
   const VoidNamespace ns = VoidNamespace::instance();
@@ -278,11 +291,12 @@ TYPED_TEST_SUITE(KeyedStateBackendContractTest, BackendTypes);
 TYPED_TEST(KeyedStateBackendContractTest, rowsHandsOutWiredHandles) {
   SumAggregate sum;
   auto backend = this->makeBackend();
-  KeySelector selector(backend->keyIndex(), {0});
+  KeySelector<RowContainerStateKey> selector(backend->keyIndex(), {0});
   const auto keys = this->probeKeys(
       selector, {kCollisionKeyA, kCollisionKeyB, kCollisionKeyA});
-  auto state = backend->template getOrCreateAggregatingState<VoidNamespace>(
-      sum.descriptor(this->pool()));
+  auto state = backend->getOrCreateAggregatingState(
+      sum.descriptor(this->pool()),
+      NamespaceSerializerTraits<VoidNamespace>::create());
   const auto rows = this->handles(state, keys);
 
   ASSERT_EQ(3, rows.size());
@@ -301,8 +315,9 @@ TYPED_TEST(KeyedStateBackendContractTest, rowsHandsOutWiredHandles) {
   // A second call with the same descriptor returns the same state.
   EXPECT_EQ(
       state,
-      backend->template getOrCreateAggregatingState<VoidNamespace>(
-          sum.descriptor(this->pool())));
+      backend->getOrCreateAggregatingState(
+          sum.descriptor(this->pool()),
+          NamespaceSerializerTraits<VoidNamespace>::create()));
 }
 
 // commit() hands the state to storage, and the operator re-fetches its
@@ -314,10 +329,11 @@ TYPED_TEST(
     commitKeepsEntriesAndReclaimKeepsTheirKeys) {
   SumAggregate sum;
   auto backend = this->makeBackend();
-  KeySelector selector(backend->keyIndex(), {0});
+  KeySelector<RowContainerStateKey> selector(backend->keyIndex(), {0});
   const auto keys = this->probeKeys(selector, {kCollisionKeyA, kCollisionKeyB});
-  auto state = backend->template getOrCreateAggregatingState<VoidNamespace>(
-      sum.descriptor(this->pool()));
+  auto state = backend->getOrCreateAggregatingState(
+      sum.descriptor(this->pool()),
+      NamespaceSerializerTraits<VoidNamespace>::create());
   const auto rows = this->handles(state, keys);
   sum.add(rows[0], this->one(7));
   sum.add(rows[1], this->one(9));
@@ -331,44 +347,25 @@ TYPED_TEST(
 
   backend->reclaim();
 
-  // Both keys still have their entries: a re-probe finds them in the key
-  // table and reports no new group.
+  // Both keys still have their entries: fetched again after the boundary,
+  // neither is created anew and the keys read back as the same keys.
   const auto rekeys =
       this->probeKeys(selector, {kCollisionKeyA, kCollisionKeyB});
-  EXPECT_TRUE(selector.newGroups().empty());
+  bool created[2] = {true, true};
+  this->handles(state, rekeys, created);
+  EXPECT_FALSE(created[0]);
+  EXPECT_FALSE(created[1]);
   EXPECT_TRUE(rekeys[0].equals(keys[0]));
   EXPECT_TRUE(rekeys[1].equals(keys[1]));
-  // Removing an entry and reclaiming retires its key; the other stays.
+  // Removing an entry and reclaiming: the next fetch creates that entry
+  // again, the other one is still there.
   state->remove(rekeys[0], this->ns);
   backend->reclaim();
   const auto last = this->probeKeys(selector, {kCollisionKeyA, kCollisionKeyB});
-  ASSERT_EQ(1, selector.newGroups().size());
-  EXPECT_EQ(0, selector.newGroups()[0]);
+  this->handles(state, last, created);
+  EXPECT_TRUE(created[0]);
+  EXPECT_FALSE(created[1]);
   EXPECT_TRUE(last[1].equals(keys[1]));
-}
-
-// reclaim() drops a key no entry refers to: a probed key that was never
-// written is gone after it, and comes back as a new group when probed
-// again.
-TYPED_TEST(KeyedStateBackendContractTest, reclaimDropsUnwrittenKeys) {
-  auto backend = this->makeBackend();
-  KeySelector selector(backend->keyIndex(), {0});
-  this->probeKeys(selector, {kCollisionKeyA, kCollisionKeyB});
-  ASSERT_EQ(2, selector.newGroups().size());
-
-  backend->reclaim();
-
-  // Both keys are gone: probed again, each is a new group.
-  this->probeKeys(selector, {kCollisionKeyA, kCollisionKeyB});
-  ASSERT_EQ(2, selector.newGroups().size());
-  EXPECT_EQ(0, selector.newGroups()[0]);
-  EXPECT_EQ(1, selector.newGroups()[1]);
-
-  // Still unwritten, they are dropped again at the next boundary: probing
-  // alone never pins a key past a reclaim().
-  backend->reclaim();
-  this->probeKeys(selector, {kCollisionKeyA, kCollisionKeyB});
-  EXPECT_EQ(2, selector.newGroups().size());
 }
 
 // snapshot() goes through any CheckpointSink and commits first (the test
@@ -380,11 +377,12 @@ TYPED_TEST(
     checkpointStreamsThroughSinkAndSource) {
   SumAggregate sumA;
   auto backendA = this->makeBackend();
-  KeySelector selectorA(backendA->keyIndex(), {0});
+  KeySelector<RowContainerStateKey> selectorA(backendA->keyIndex(), {0});
   const auto keysA =
       this->probeKeys(selectorA, {kCollisionKeyA, kCollisionKeyB});
-  auto stateA = backendA->template getOrCreateAggregatingState<VoidNamespace>(
-      sumA.descriptor(this->pool()));
+  auto stateA = backendA->getOrCreateAggregatingState(
+      sumA.descriptor(this->pool()),
+      NamespaceSerializerTraits<VoidNamespace>::create());
   const auto rowsA = this->handles(stateA, keysA);
   sumA.add(rowsA[0], this->one(7));
   sumA.add(rowsA[1], this->one(9));
@@ -400,30 +398,34 @@ TYPED_TEST(
 
   SumAggregate sumB;
   auto backendB = this->makeBackend();
-  KeySelector selectorB(backendB->keyIndex(), {0});
-  auto stateB = backendB->template getOrCreateAggregatingState<VoidNamespace>(
-      sumB.descriptor(this->pool()));
+  KeySelector<RowContainerStateKey> selectorB(backendB->keyIndex(), {0});
+  auto stateB = backendB->getOrCreateAggregatingState(
+      sumB.descriptor(this->pool()),
+      NamespaceSerializerTraits<VoidNamespace>::create());
 
   ChunkingSource source(bytes, 7);
   backendB->restore(source);
   EXPECT_EQ(bytes.size(), source.offset());
   EXPECT_GT(source.reads(), 1);
 
-  // The restored keys sit in the key table (no new group on probe), and
-  // the handles carry the committed values.
+  // The restored entries exist (not created anew), and the handles carry
+  // the committed values.
   const auto keysB =
       this->probeKeys(selectorB, {kCollisionKeyA, kCollisionKeyB});
-  EXPECT_TRUE(selectorB.newGroups().empty());
-  const auto rowsB = this->handles(stateB, keysB);
+  bool created[2] = {true, true};
+  const auto rowsB = this->handles(stateB, keysB, created);
+  EXPECT_FALSE(created[0]);
+  EXPECT_FALSE(created[1]);
   EXPECT_EQ(7, sumB.valueOf(rowsB[0], this->pool()));
   EXPECT_EQ(9, sumB.valueOf(rowsB[1], this->pool()));
 
   // restoreBytes() takes the same stream through the convenience.
   SumAggregate sumC;
   auto backendC = this->makeBackend();
-  KeySelector selectorC(backendC->keyIndex(), {0});
-  auto stateC = backendC->template getOrCreateAggregatingState<VoidNamespace>(
-      sumC.descriptor(this->pool()));
+  KeySelector<RowContainerStateKey> selectorC(backendC->keyIndex(), {0});
+  auto stateC = backendC->getOrCreateAggregatingState(
+      sumC.descriptor(this->pool()),
+      NamespaceSerializerTraits<VoidNamespace>::create());
   backendC->restoreBytes(bytes);
   const auto keysC =
       this->probeKeys(selectorC, {kCollisionKeyA, kCollisionKeyB});
@@ -440,11 +442,12 @@ TYPED_TEST(KeyedStateBackendContractTest, restoreMergesIntoDirtyBackend) {
   constexpr int64_t kLiveOnlyKey = 5;
   SumAggregate sumA;
   auto backendA = this->makeBackend();
-  KeySelector selectorA(backendA->keyIndex(), {0});
+  KeySelector<RowContainerStateKey> selectorA(backendA->keyIndex(), {0});
   const auto keysA =
       this->probeKeys(selectorA, {kCollisionKeyA, kCollisionKeyB});
-  auto stateA = backendA->template getOrCreateAggregatingState<VoidNamespace>(
-      sumA.descriptor(this->pool()));
+  auto stateA = backendA->getOrCreateAggregatingState(
+      sumA.descriptor(this->pool()),
+      NamespaceSerializerTraits<VoidNamespace>::create());
   const auto rowsA = this->handles(stateA, keysA);
   sumA.add(rowsA[0], this->one(7));
   sumA.add(rowsA[1], this->one(9));
@@ -454,11 +457,12 @@ TYPED_TEST(KeyedStateBackendContractTest, restoreMergesIntoDirtyBackend) {
   // stream does not carry.
   SumAggregate sumB;
   auto backendB = this->makeBackend();
-  KeySelector selectorB(backendB->keyIndex(), {0});
+  KeySelector<RowContainerStateKey> selectorB(backendB->keyIndex(), {0});
   const auto keysDirty =
       this->probeKeys(selectorB, {kCollisionKeyA, kLiveOnlyKey});
-  auto stateB = backendB->template getOrCreateAggregatingState<VoidNamespace>(
-      sumB.descriptor(this->pool()));
+  auto stateB = backendB->getOrCreateAggregatingState(
+      sumB.descriptor(this->pool()),
+      NamespaceSerializerTraits<VoidNamespace>::create());
   const auto rowsDirty = this->handles(stateB, keysDirty);
   sumB.add(rowsDirty[0], this->one(100));
   sumB.add(rowsDirty[1], this->one(5));
@@ -467,11 +471,14 @@ TYPED_TEST(KeyedStateBackendContractTest, restoreMergesIntoDirtyBackend) {
   backendB->restoreBytes(bytes);
 
   // A took the stream's value, B arrived with the stream, the live-only
-  // key kept its own; nothing is a new group.
+  // key kept its own; no entry is created anew.
   const auto keysB = this->probeKeys(
       selectorB, {kCollisionKeyA, kCollisionKeyB, kLiveOnlyKey});
-  EXPECT_TRUE(selectorB.newGroups().empty());
-  const auto rowsB = this->handles(stateB, keysB);
+  bool created[3] = {true, true, true};
+  const auto rowsB = this->handles(stateB, keysB, created);
+  EXPECT_FALSE(created[0]);
+  EXPECT_FALSE(created[1]);
+  EXPECT_FALSE(created[2]);
   EXPECT_EQ(7, sumB.valueOf(rowsB[0], this->pool()));
   EXPECT_EQ(9, sumB.valueOf(rowsB[1], this->pool()));
   EXPECT_EQ(5, sumB.valueOf(rowsB[2], this->pool()));
@@ -484,11 +491,12 @@ TYPED_TEST(KeyedStateBackendContractTest, restoreMergesIntoDirtyBackend) {
 TYPED_TEST(KeyedStateBackendContractTest, restoreFlushesUncommittedRows) {
   SumAggregate sumA;
   auto backendA = this->makeBackend();
-  KeySelector selectorA(backendA->keyIndex(), {0});
+  KeySelector<RowContainerStateKey> selectorA(backendA->keyIndex(), {0});
   const auto keysA =
       this->probeKeys(selectorA, {kCollisionKeyA, kCollisionKeyB});
-  auto stateA = backendA->template getOrCreateAggregatingState<VoidNamespace>(
-      sumA.descriptor(this->pool()));
+  auto stateA = backendA->getOrCreateAggregatingState(
+      sumA.descriptor(this->pool()),
+      NamespaceSerializerTraits<VoidNamespace>::create());
   const auto rowsA = this->handles(stateA, keysA);
   sumA.add(rowsA[0], this->one(7));
   sumA.add(rowsA[1], this->one(9));
@@ -498,21 +506,25 @@ TYPED_TEST(KeyedStateBackendContractTest, restoreFlushesUncommittedRows) {
   // storage this is exactly the row the next rows() would hand back.
   SumAggregate sumB;
   auto backendB = this->makeBackend();
-  KeySelector selectorB(backendB->keyIndex(), {0});
+  KeySelector<RowContainerStateKey> selectorB(backendB->keyIndex(), {0});
   const auto keysStaged = this->probeKeys(selectorB, {kCollisionKeyA});
-  auto stateB = backendB->template getOrCreateAggregatingState<VoidNamespace>(
-      sumB.descriptor(this->pool()));
+  auto stateB = backendB->getOrCreateAggregatingState(
+      sumB.descriptor(this->pool()),
+      NamespaceSerializerTraits<VoidNamespace>::create());
   const auto rowsStaged = this->handles(stateB, keysStaged);
   sumB.add(rowsStaged[0], this->one(100));
 
   backendB->restoreBytes(bytes);
 
   // The restored value wins over the staged one, and keeps winning after
-  // the boundary commits whatever the backend still holds.
+  // the boundary commits whatever the backend still holds: both entries
+  // exist, neither is created anew.
   const auto keysB =
       this->probeKeys(selectorB, {kCollisionKeyA, kCollisionKeyB});
-  EXPECT_TRUE(selectorB.newGroups().empty());
-  const auto rowsB = this->handles(stateB, keysB);
+  bool created[2] = {true, true};
+  const auto rowsB = this->handles(stateB, keysB, created);
+  EXPECT_FALSE(created[0]);
+  EXPECT_FALSE(created[1]);
   EXPECT_EQ(7, sumB.valueOf(rowsB[0], this->pool()));
   EXPECT_EQ(9, sumB.valueOf(rowsB[1], this->pool()));
   backendB->commit();
@@ -527,11 +539,12 @@ TYPED_TEST(KeyedStateBackendContractTest, restoreFlushesUncommittedRows) {
 TYPED_TEST(KeyedStateBackendContractTest, rowsReportsCreatedEntries) {
   SumAggregate sumA;
   auto backendA = this->makeBackend();
-  KeySelector selectorA(backendA->keyIndex(), {0});
+  KeySelector<RowContainerStateKey> selectorA(backendA->keyIndex(), {0});
   const auto keysA =
       this->probeKeys(selectorA, {kCollisionKeyA, kCollisionKeyB});
-  auto stateA = backendA->template getOrCreateAggregatingState<VoidNamespace>(
-      sumA.descriptor(this->pool()));
+  auto stateA = backendA->getOrCreateAggregatingState(
+      sumA.descriptor(this->pool()),
+      NamespaceSerializerTraits<VoidNamespace>::create());
   bool created[2] = {false, false};
   const auto rowsA = this->handles(stateA, keysA, created);
   EXPECT_TRUE(created[0]);
@@ -545,9 +558,10 @@ TYPED_TEST(KeyedStateBackendContractTest, rowsReportsCreatedEntries) {
 
   SumAggregate sumB;
   auto backendB = this->makeBackend();
-  KeySelector selectorB(backendB->keyIndex(), {0});
-  auto stateB = backendB->template getOrCreateAggregatingState<VoidNamespace>(
-      sumB.descriptor(this->pool()));
+  KeySelector<RowContainerStateKey> selectorB(backendB->keyIndex(), {0});
+  auto stateB = backendB->getOrCreateAggregatingState(
+      sumB.descriptor(this->pool()),
+      NamespaceSerializerTraits<VoidNamespace>::create());
   backendB->restoreBytes(bytes);
   const auto keysB =
       this->probeKeys(selectorB, {kCollisionKeyA, kCollisionKeyB});
@@ -571,12 +585,13 @@ TYPED_TEST(
     restoreSkipsKeyGroupsOutsideTheBackendRange) {
   SumAggregate sumA;
   auto backendA = this->makeBackend();
-  KeySelector selectorA(backendA->keyIndex(), {0});
+  KeySelector<RowContainerStateKey> selectorA(backendA->keyIndex(), {0});
   const auto keysA =
       this->probeKeys(selectorA, {kCollisionKeyA, kCollisionKeyB});
   ASSERT_NE(keysA[0].keyGroup(), keysA[1].keyGroup());
-  auto stateA = backendA->template getOrCreateAggregatingState<VoidNamespace>(
-      sumA.descriptor(this->pool()));
+  auto stateA = backendA->getOrCreateAggregatingState(
+      sumA.descriptor(this->pool()),
+      NamespaceSerializerTraits<VoidNamespace>::create());
   const auto rowsA = this->handles(stateA, keysA);
   sumA.add(rowsA[0], this->one(7));
   sumA.add(rowsA[1], this->one(9));
@@ -585,19 +600,20 @@ TYPED_TEST(
   // The backend owns A's key group alone.
   SumAggregate sumB;
   auto backendB = this->makeBackend(keysA[0].keyGroup(), 1);
-  KeySelector selectorB(backendB->keyIndex(), {0});
-  auto stateB = backendB->template getOrCreateAggregatingState<VoidNamespace>(
-      sumB.descriptor(this->pool()));
+  KeySelector<RowContainerStateKey> selectorB(backendB->keyIndex(), {0});
+  auto stateB = backendB->getOrCreateAggregatingState(
+      sumB.descriptor(this->pool()),
+      NamespaceSerializerTraits<VoidNamespace>::create());
   backendB->restoreBytes(bytes);
 
-  // A came back with its value; B's row is a new group, its entry stayed
+  // A came back with its value; B's entry stayed
   // out (B's key group is not this backend's, so the state is not asked
   // for it).
   const auto keysB =
       this->probeKeys(selectorB, {kCollisionKeyA, kCollisionKeyB});
-  ASSERT_EQ(1, selectorB.newGroups().size());
-  EXPECT_EQ(1, selectorB.newGroups()[0]);
-  const auto rowsB = this->handles(stateB, {keysB[0]});
+  bool created[1] = {true};
+  const auto rowsB = this->handles(stateB, {keysB[0]}, created);
+  EXPECT_FALSE(created[0]);
   EXPECT_EQ(7, sumB.valueOf(rowsB[0], this->pool()));
 }
 
@@ -607,7 +623,7 @@ TYPED_TEST(
 // behind the index.
 TYPED_TEST(KeyedStateBackendContractTest, extractKeyColumnReadsKeyValues) {
   auto backend = this->makeBackend();
-  KeySelector selector(backend->keyIndex(), {0});
+  KeySelector<RowContainerStateKey> selector(backend->keyIndex(), {0});
   this->probeKeys(selector, {kCollisionKeyA, kCollisionKeyB, kCollisionKeyA});
   const auto distinct = selector.distinctKeys();
   ASSERT_EQ(2, distinct.size());
@@ -639,6 +655,122 @@ TYPED_TEST(KeyedStateBackendContractTest, extractKeyColumnReadsKeyValues) {
   VELOX_ASSERT_THROW(
       backend->keyIndex().extractKeyColumn(distinct, pastEnd, 0, 0, withNull),
       "past the end of the keys");
+}
+
+// The value family through the typed face: the typed state over the
+// backend's erased storage, with Flink's read semantics - a miss is null -
+// and a checkpoint round trip through both backends.
+TYPED_TEST(KeyedStateBackendContractTest, valueStateRoundTrips) {
+  auto backendA = this->makeBackend();
+  KeySelector<RowContainerStateKey> selectorA(backendA->keyIndex(), {0});
+  const auto keysA =
+      this->probeKeys(selectorA, {kCollisionKeyA, kCollisionKeyB});
+  auto stateA = backendA->template getOrCreateValueState<VoidNamespace>(
+      ValueStateDescriptor<std::shared_ptr<int64_t>>(
+          "value", this->sharedInt64Serializer(), this->pool()));
+  EXPECT_EQ(nullptr, stateA->value(keysA[0], this->ns));
+  stateA->update(keysA[0], this->ns, std::make_shared<int64_t>(7));
+  EXPECT_EQ(7, *stateA->value(keysA[0], this->ns));
+  EXPECT_EQ(nullptr, stateA->value(keysA[1], this->ns));
+  // A same-name state with another value type is refused at the adapter.
+  VELOX_ASSERT_THROW(
+      backendA->template getOrCreateValueState<VoidNamespace>(
+          ValueStateDescriptor<int64_t>(
+              "value", this->int64Serializer(), this->pool())),
+      "different value type");
+  const auto bytes = backendA->snapshotBytes();
+
+  auto backendB = this->makeBackend();
+  KeySelector<RowContainerStateKey> selectorB(backendB->keyIndex(), {0});
+  auto stateB = backendB->template getOrCreateValueState<VoidNamespace>(
+      ValueStateDescriptor<std::shared_ptr<int64_t>>(
+          "value", this->sharedInt64Serializer(), this->pool()));
+  backendB->restoreBytes(bytes);
+  const auto keysB =
+      this->probeKeys(selectorB, {kCollisionKeyA, kCollisionKeyB});
+  EXPECT_EQ(7, *stateB->value(keysB[0], this->ns));
+  EXPECT_EQ(nullptr, stateB->value(keysB[1], this->ns));
+  stateB->remove(keysB[0], this->ns);
+  EXPECT_EQ(nullptr, stateB->value(keysB[0], this->ns));
+}
+
+// The list family: a missing list reads as empty, add appends, remove
+// drops the list, and the elements round-trip through a checkpoint.
+TYPED_TEST(KeyedStateBackendContractTest, listStateRoundTrips) {
+  auto backendA = this->makeBackend();
+  KeySelector<RowContainerStateKey> selectorA(backendA->keyIndex(), {0});
+  const auto keysA =
+      this->probeKeys(selectorA, {kCollisionKeyA, kCollisionKeyB});
+  auto stateA = backendA->template getOrCreateListState<VoidNamespace>(
+      ListStateDescriptor<int64_t>(
+          "list", this->int64Serializer(), this->pool()));
+  EXPECT_EQ(std::vector<int64_t>{}, stateA->get(keysA[0], this->ns));
+  stateA->add(keysA[0], this->ns, 1);
+  stateA->add(keysA[0], this->ns, 2);
+  stateA->add(keysA[1], this->ns, 9);
+  EXPECT_EQ((std::vector<int64_t>{1, 2}), stateA->get(keysA[0], this->ns));
+  stateA->remove(keysA[1], this->ns);
+  EXPECT_EQ(std::vector<int64_t>{}, stateA->get(keysA[1], this->ns));
+  const auto bytes = backendA->snapshotBytes();
+
+  auto backendB = this->makeBackend();
+  KeySelector<RowContainerStateKey> selectorB(backendB->keyIndex(), {0});
+  auto stateB = backendB->template getOrCreateListState<VoidNamespace>(
+      ListStateDescriptor<int64_t>(
+          "list", this->int64Serializer(), this->pool()));
+  backendB->restoreBytes(bytes);
+  const auto keysB =
+      this->probeKeys(selectorB, {kCollisionKeyA, kCollisionKeyB});
+  EXPECT_EQ((std::vector<int64_t>{1, 2}), stateB->get(keysB[0], this->ns));
+  EXPECT_EQ(std::vector<int64_t>{}, stateB->get(keysB[1], this->ns));
+}
+
+// The map family: get misses (nullopt) on an absent user key, put
+// overwrites, entries() is the ordered map, removing the last user entry
+// drops the map, and the entries round-trip through a checkpoint in user
+// key order.
+TYPED_TEST(KeyedStateBackendContractTest, mapStateRoundTrips) {
+  auto backendA = this->makeBackend();
+  KeySelector<RowContainerStateKey> selectorA(backendA->keyIndex(), {0});
+  const auto keysA =
+      this->probeKeys(selectorA, {kCollisionKeyA, kCollisionKeyB});
+  auto stateA = backendA->template getOrCreateMapState<VoidNamespace>(
+      MapStateDescriptor<int64_t, int64_t>(
+          "map",
+          this->int64Serializer(),
+          this->int64Serializer(),
+          this->pool()));
+  EXPECT_EQ(std::nullopt, stateA->get(keysA[0], this->ns, 10));
+  stateA->put(keysA[0], this->ns, 20, 200);
+  stateA->put(keysA[0], this->ns, 10, 100);
+  stateA->put(keysA[0], this->ns, 10, 101);
+  stateA->put(keysA[1], this->ns, 30, 300);
+  EXPECT_EQ(101, *stateA->get(keysA[0], this->ns, 10));
+  EXPECT_EQ(std::nullopt, stateA->get(keysA[0], this->ns, 30));
+  EXPECT_EQ(
+      (std::map<int64_t, int64_t>{{10, 101}, {20, 200}}),
+      stateA->entries(keysA[0], this->ns));
+  stateA->remove(keysA[0], this->ns, 20);
+  stateA->remove(keysA[1], this->ns, 30);
+  EXPECT_EQ(std::nullopt, stateA->get(keysA[1], this->ns, 30));
+  const auto bytes = backendA->snapshotBytes();
+
+  auto backendB = this->makeBackend();
+  KeySelector<RowContainerStateKey> selectorB(backendB->keyIndex(), {0});
+  auto stateB = backendB->template getOrCreateMapState<VoidNamespace>(
+      MapStateDescriptor<int64_t, int64_t>(
+          "map",
+          this->int64Serializer(),
+          this->int64Serializer(),
+          this->pool()));
+  backendB->restoreBytes(bytes);
+  const auto keysB =
+      this->probeKeys(selectorB, {kCollisionKeyA, kCollisionKeyB});
+  EXPECT_EQ(
+      (std::map<int64_t, int64_t>{{10, 101}}),
+      stateB->entries(keysB[0], this->ns));
+  EXPECT_EQ(
+      (std::map<int64_t, int64_t>{}), stateB->entries(keysB[1], this->ns));
 }
 
 } // namespace facebook::velox::stateful

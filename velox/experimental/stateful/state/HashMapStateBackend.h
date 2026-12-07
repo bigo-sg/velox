@@ -34,8 +34,6 @@ class HashMapStateBackend : public StateBackend {
   folly::dynamic serialize() const override {
     return nullptr;
   }
-
-  std::shared_ptr<KeyedStateBackend> createKeyedStateBackend() override;
 };
 
 } // namespace facebook::velox::stateful
