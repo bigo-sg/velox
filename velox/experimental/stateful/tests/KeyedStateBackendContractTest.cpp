@@ -51,6 +51,7 @@
 #include "velox/experimental/stateful/state/StateDescriptor.h"
 #include "velox/experimental/stateful/state/StateKeyHandle.h"
 #include "velox/experimental/stateful/state/TypedState.h"
+#include "velox/experimental/stateful/tests/ByteKeyedStateBackend.h"
 #include "velox/functions/prestosql/aggregates/RegisterAggregateFunctions.h"
 #include "velox/type/Type.h"
 #include "velox/vector/FlatVector.h"
@@ -62,9 +63,11 @@ using namespace facebook::velox;
 namespace facebook::velox::stateful {
 
 // The backends the contract runs against: the heap storage, whose keys are
-// key-table rows and which commits in place. A second, byte-keyed key space
-// joins the list once it exists; until then the contract runs on the heap.
-using BackendTypes = ::testing::Types<HeapKeyedStateBackend>;
+// key-table rows and which commits in place, and the byte-keyed storage,
+// whose keys are interned encoded bytes and which commits through a
+// write-back step and so makes the commit() rules observable.
+using BackendTypes =
+    ::testing::Types<HeapKeyedStateBackend, ByteKeyedStateBackend>;
 
 // The memory manager is set once per process: the typed suite below is
 // instantiated once per backend type and each instantiation runs
@@ -512,7 +515,9 @@ TYPED_TEST(
 // Flink: an entry of the stream overwrites a live entry of the same key, a
 // live entry the stream does not carry is left alone, and a key the stream
 // adds lands in the key table (no new group on probe).
-TYPED_TEST(KeyedStateBackendContractTest, restoreMergesIntoDirtyBackend) {
+TYPED_TEST(
+    KeyedStateBackendContractTest,
+    restoreAccumulatesStreamsOverExistingEntries) {
   constexpr int64_t kLiveOnlyKey = 5;
   SumAggregate sumA;
   auto backendA = this->makeBackend();
@@ -682,6 +687,68 @@ TYPED_TEST(KeyedStateBackendContractTest, rowsReportsCreatedEntries) {
   // The untouched entry kept its value; the re-created one is a fresh,
   // initialized row (no value until the operator adds to it).
   EXPECT_EQ(9, sumB.valueOf(rowsAgain[1], this->pool()));
+}
+
+// The operator-owned columns: declared on the descriptor, written at their
+// initial value by the state when a row materializes (fresh or re-created),
+// written and read by the operator through the accessors, kept across
+// commit() and carried through a checkpoint; a stream written without them
+// is refused at restore rather than read as zeros.
+TYPED_TEST(
+    KeyedStateBackendContractTest,
+    operatorColumnsStartAtTheirInitialValuesAndRoundTrip) {
+  SumAggregate sumA;
+  auto backendA = this->makeBackend();
+  KeySelector selectorA(backendA->keyIndex(), {0});
+  const auto keysA =
+      this->probeKeys(selectorA, {kCollisionKeyA, kCollisionKeyB});
+  auto stateA = this->aggState(*backendA, sumA.descriptor(this->pool(), true));
+  ASSERT_EQ(1, stateA->numOperatorColumns());
+  const auto rowsA = this->handles(stateA, keysA);
+  EXPECT_EQ(kOperatorColumnInitial, stateA->readOperatorColumn(rowsA[0], 0));
+  EXPECT_EQ(kOperatorColumnInitial, stateA->readOperatorColumn(rowsA[1], 0));
+  // A write survives the commit boundary (the write-back backend included).
+  stateA->writeOperatorColumn(rowsA[0], 0, 42);
+  sumA.add(rowsA[0], this->one(7));
+  backendA->commit();
+  const auto committed = this->handles(stateA, keysA);
+  EXPECT_EQ(42, stateA->readOperatorColumn(committed[0], 0));
+  EXPECT_EQ(
+      kOperatorColumnInitial, stateA->readOperatorColumn(committed[1], 0));
+  // A column out of range is refused, not read past the row.
+  VELOX_ASSERT_THROW(
+      stateA->readOperatorColumn(committed[0], 1), "does not exist");
+  // A removed entry is re-created with the initial value, not the old one.
+  stateA->remove(keysA[0], this->ns);
+  const auto recreated = this->handles(stateA, {keysA[0]});
+  EXPECT_EQ(
+      kOperatorColumnInitial, stateA->readOperatorColumn(recreated[0], 0));
+  stateA->writeOperatorColumn(recreated[0], 0, 42);
+  sumA.add(recreated[0], this->one(7));
+  const auto bytes = backendA->snapshotBytes();
+
+  // Restore into a backend registered with the same declaration: the
+  // written values come back, next to the accumulators.
+  SumAggregate sumB;
+  auto backendB = this->makeBackend();
+  KeySelector selectorB(backendB->keyIndex(), {0});
+  auto stateB = this->aggState(*backendB, sumB.descriptor(this->pool(), true));
+  backendB->restoreBytes(bytes);
+  const auto keysB =
+      this->probeKeys(selectorB, {kCollisionKeyA, kCollisionKeyB});
+  const auto rowsB = this->handles(stateB, keysB);
+  EXPECT_EQ(42, stateB->readOperatorColumn(rowsB[0], 0));
+  EXPECT_EQ(7, sumB.valueOf(rowsB[0], this->pool()));
+  EXPECT_EQ(kOperatorColumnInitial, stateB->readOperatorColumn(rowsB[1], 0));
+
+  // Restore into a backend registered without the column: refused on the
+  // value schema before any entry is read; the backend stays in its
+  // restore, nothing half-read.
+  SumAggregate sumC;
+  auto backendC = this->makeBackend();
+  auto stateC = this->aggState(*backendC, sumC.descriptor(this->pool()));
+  VELOX_ASSERT_THROW(backendC->restoreBytes(bytes), "Value schema of state");
+  EXPECT_EQ(BackendPhase::kRestoring, backendC->phase());
 }
 
 // A rescale restore feeds a wider stream to a backend that owns part of
