@@ -24,7 +24,7 @@ namespace facebook::velox::stateful {
 LocalWindowAggregator::LocalWindowAggregator(
     std::unique_ptr<exec::Operator> op,
     std::vector<std::unique_ptr<StatefulOperator>> targets,
-    std::unique_ptr<KeySelector<RowContainerStateKey>> keySelector,
+    std::unique_ptr<KeySelector> keySelector,
     std::unique_ptr<SliceAssigner> sliceAssigner,
     const int64_t windowInterval,
     const bool useDayLightSaving,

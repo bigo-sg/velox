@@ -34,8 +34,8 @@ class WindowJoin : public StatefulOperator,
   WindowJoin(
       std::unique_ptr<exec::Operator> leftInput,
       std::unique_ptr<exec::Operator> rightInput,
-      std::unique_ptr<KeySelector<RowContainerStateKey>> leftKeySelector,
-      std::unique_ptr<KeySelector<RowContainerStateKey>> rightKeySelector,
+      std::unique_ptr<KeySelector> leftKeySelector,
+      std::unique_ptr<KeySelector> rightKeySelector,
       std::unique_ptr<exec::Operator> probe,
       std::vector<std::unique_ptr<StatefulOperator>> targets,
       int leftWindowEndIndex,
@@ -76,7 +76,7 @@ class WindowJoin : public StatefulOperator,
 
   void processData(
       exec::Operator* input,
-      KeySelector<RowContainerStateKey>* keySelector,
+      KeySelector* keySelector,
       int windowEndIndex,
       ListState<uint32_t, int64_t, RowVectorPtr>* state);
 
@@ -88,8 +88,8 @@ class WindowJoin : public StatefulOperator,
 
   const std::unique_ptr<exec::Operator> leftInput_;
   const std::unique_ptr<exec::Operator> rightInput_;
-  const std::unique_ptr<KeySelector<RowContainerStateKey>> leftKeySelector_;
-  const std::unique_ptr<KeySelector<RowContainerStateKey>> rightKeySelector_;
+  const std::unique_ptr<KeySelector> leftKeySelector_;
+  const std::unique_ptr<KeySelector> rightKeySelector_;
   exec::NestedLoopJoinProbe* probe_;
   std::shared_ptr<ListState<uint32_t, int64_t, RowVectorPtr>> leftWindowState_;
   std::shared_ptr<ListState<uint32_t, int64_t, RowVectorPtr>> rightWindowState_;

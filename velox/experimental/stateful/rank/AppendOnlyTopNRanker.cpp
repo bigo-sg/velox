@@ -24,7 +24,7 @@ AppendOnlyTopNRanker::AppendOnlyTopNRanker(
     exec::DriverCtx* driverCtx,
     const std::shared_ptr<const core::PlanNode>& rankNode,
     std::unique_ptr<exec::Operator> veloxRanker,
-    std::shared_ptr<KeySelector<RowContainerStateKey>> sortKeySelector,
+    std::shared_ptr<KeySelector> sortKeySelector,
     // TODO: support it later
     // RankType rankType,
     // RankRange rankRange,

@@ -29,8 +29,8 @@ class StreamJoin : public StatefulOperator {
   StreamJoin(
       std::unique_ptr<exec::Operator> leftInput,
       std::unique_ptr<exec::Operator> rightInput,
-      std::unique_ptr<KeySelector<RowContainerStateKey>> leftKeySelector,
-      std::unique_ptr<KeySelector<RowContainerStateKey>> rightKeySelector,
+      std::unique_ptr<KeySelector> leftKeySelector,
+      std::unique_ptr<KeySelector> rightKeySelector,
       std::unique_ptr<exec::Operator> probe,
       std::vector<std::unique_ptr<StatefulOperator>> targets);
 
@@ -68,8 +68,8 @@ class StreamJoin : public StatefulOperator {
 
   const std::unique_ptr<exec::Operator> leftInput_;
   const std::unique_ptr<exec::Operator> rightInput_;
-  const std::unique_ptr<KeySelector<RowContainerStateKey>> leftKeySelector_;
-  const std::unique_ptr<KeySelector<RowContainerStateKey>> rightKeySelector_;
+  const std::unique_ptr<KeySelector> leftKeySelector_;
+  const std::unique_ptr<KeySelector> rightKeySelector_;
   exec::NestedLoopJoinProbe* probe_;
   JoinRecordStateViewPtr leftRecordStateView_;
   JoinRecordStateViewPtr rightRecordStateView_;

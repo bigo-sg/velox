@@ -21,12 +21,10 @@
 #include "velox/experimental/stateful/window/WindowPartitionFunction.h"
 
 namespace facebook::velox::stateful {
-template <typename K>
-KeySelector<K>::~KeySelector() = default;
+KeySelector::~KeySelector() = default;
 
-template <typename K>
-KeySelector<K>::KeySelector(
-    KeyIndex<K>& keyIndex,
+KeySelector::KeySelector(
+    KeyIndex& keyIndex,
     std::vector<column_index_t> keyChannels)
     : keyIndex_(&keyIndex), keyChannels_(std::move(keyChannels)) {
   VELOX_CHECK_EQ(
@@ -35,8 +33,7 @@ KeySelector<K>::KeySelector(
       "One key channel per key column of the bound key index is required");
 }
 
-template <typename K>
-void KeySelector<K>::probe(const RowVectorPtr& input) {
+void KeySelector::probe(const RowVectorPtr& input) {
   const auto numInput = input->size();
   probed_ = true;
   groupRowsValid_ = false;
@@ -64,35 +61,30 @@ void KeySelector<K>::probe(const RowVectorPtr& input) {
   }
 }
 
-template <typename K>
-folly::Range<const K*> KeySelector<K>::keys() const {
+folly::Range<const StateKeyHandle*> KeySelector::keys() const {
   VELOX_CHECK(probed_, "probe() must be called before keys()");
-  return folly::Range<const K*>(keys_.data(), keys_.size());
+  return folly::Range<const StateKeyHandle*>(keys_.data(), keys_.size());
 }
 
-template <typename K>
-folly::Range<const K*> KeySelector<K>::distinctKeys() const {
+folly::Range<const StateKeyHandle*> KeySelector::distinctKeys() const {
   VELOX_CHECK(probed_, "probe() must be called before distinctKeys()");
-  return folly::Range<const K*>(
+  return folly::Range<const StateKeyHandle*>(
       result_.distinctKeys.data(), result_.distinctKeys.size());
 }
 
-template <typename K>
-folly::Range<const vector_size_t*> KeySelector<K>::distinctOf() const {
+folly::Range<const vector_size_t*> KeySelector::distinctOf() const {
   VELOX_CHECK(probed_, "probe() must be called before distinctOf()");
   return folly::Range<const vector_size_t*>(
       result_.distinctOf.data(), result_.distinctOf.size());
 }
 
-template <typename K>
-folly::Range<const vector_size_t*> KeySelector<K>::repRow() const {
+folly::Range<const vector_size_t*> KeySelector::repRow() const {
   VELOX_CHECK(probed_, "probe() must be called before repRow()");
   return folly::Range<const vector_size_t*>(
       result_.repRow.data(), result_.repRow.size());
 }
 
-template <typename K>
-const std::vector<SelectivityVector>& KeySelector<K>::groupRows() const {
+const std::vector<SelectivityVector>& KeySelector::groupRows() const {
   VELOX_CHECK(probed_, "probe() must be called before groupRows()");
   if (!groupRowsValid_) {
     ensureGroupRows();
@@ -100,8 +92,7 @@ const std::vector<SelectivityVector>& KeySelector<K>::groupRows() const {
   return groupRows_;
 }
 
-template <typename K>
-void KeySelector<K>::ensureGroupRows() const {
+void KeySelector::ensureGroupRows() const {
   groupRows_.clear();
   groupRows_.assign(
       result_.distinctKeys.size(), SelectivityVector(result_.numInput, false));
@@ -119,8 +110,7 @@ void KeySelector<K>::ensureGroupRows() const {
 // once the stateful operators migrate to probe().
 // -----------------------------------------------------------------------------
 
-template <typename K>
-KeySelector<K>::KeySelector(
+KeySelector::KeySelector(
     std::unique_ptr<core::PartitionFunction> partitionFunction,
     memory::MemoryPool* pool,
     int numPartitions)
@@ -128,8 +118,7 @@ KeySelector<K>::KeySelector(
       pool_(pool),
       numPartitions_(numPartitions) {}
 
-template <typename K>
-std::map<int64_t, RowVectorPtr> KeySelector<K>::partition(
+std::map<int64_t, RowVectorPtr> KeySelector::partition(
     const RowVectorPtr& input) {
   if (numPartitions_ == 1) {
     return std::map<int64_t, RowVectorPtr>{{0, input}};
@@ -196,8 +185,7 @@ std::map<int64_t, RowVectorPtr> KeySelector<K>::partition(
 
 // These methods are copied from LocalPartition.cpp, maybe we can refactor
 // them to reuse the code in LocalPartition.cpp.
-template <typename K>
-void KeySelector<K>::prepareForInput(const RowVectorPtr& input) {
+void KeySelector::prepareForInput(const RowVectorPtr& input) {
   // Lazy vectors must be loaded or processed to ensure the late materialized in
   // order.
   for (auto& child : input->children()) {
@@ -205,8 +193,7 @@ void KeySelector<K>::prepareForInput(const RowVectorPtr& input) {
   }
 }
 
-template <typename K>
-void KeySelector<K>::allocateIndexBuffers(
+void KeySelector::allocateIndexBuffers(
     const std::map<int64_t, vector_size_t>& numOfKeys,
     std::map<int64_t, BufferPtr>& keyToIndexBuffers,
     std::map<int64_t, vector_size_t*>& keyToRawIndices) {
@@ -217,8 +204,7 @@ void KeySelector<K>::allocateIndexBuffers(
   }
 }
 
-template <typename K>
-RowVectorPtr KeySelector<K>::wrapChildren(
+RowVectorPtr KeySelector::wrapChildren(
     const RowVectorPtr& input,
     vector_size_t size,
     const BufferPtr& indices) {
@@ -245,9 +231,5 @@ RowVectorPtr KeySelector<K>::wrapChildren(
   result->updateContainsLazyNotLoaded();
   return result;
 }
-
-// The stateful operators' key type today; a backend with another key
-// representation instantiates the selector for its own K where it is used.
-template class KeySelector<RowContainerStateKey>;
 
 } // namespace facebook::velox::stateful

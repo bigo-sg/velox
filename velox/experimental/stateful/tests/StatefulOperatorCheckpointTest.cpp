@@ -42,7 +42,7 @@
 #include "velox/experimental/stateful/state/Namespace.h"
 #include "velox/experimental/stateful/state/StateBackend.h"
 #include "velox/experimental/stateful/state/StateDescriptor.h"
-#include "velox/experimental/stateful/state/StateKey.h"
+#include "velox/experimental/stateful/state/StateKeyHandle.h"
 #include "velox/experimental/stateful/state/TypedState.h"
 
 namespace facebook::velox::stateful::test {
@@ -166,8 +166,7 @@ class KeyedSpyOperator : public StatefulOperator {
   using Value = std::shared_ptr<int64_t>;
   // The typed factory of the K-typed face hands out the legacy ValueState
   // interface (a miss reads as the null pointer).
-  using ValueStateHandle =
-      ValueState<RowContainerStateKey, VoidNamespace, Value>;
+  using ValueStateHandle = ValueState<StateKeyHandle, VoidNamespace, Value>;
 
   KeyedSpyOperator(
       exec::DriverCtx* driverCtx,
@@ -184,7 +183,7 @@ class KeyedSpyOperator : public StatefulOperator {
             std::make_shared<ValueSerializer<int64_t>>())) {}
 
   void initializeStateBackend(StateBackend* stateBackend) override {
-    auto backend = createKeyedStateBackend<RowContainerStateKey>(
+    auto backend = createKeyedStateBackend<StateKeyHandle>(
         *stateBackend, KeyedStateSpec({0}, {BIGINT()}), pool_);
     // The typed face stays reachable for the probe; the base keeps the
     // erased pointer the walk uses.
@@ -197,7 +196,7 @@ class KeyedSpyOperator : public StatefulOperator {
 
   /// Stores 'value' under the key of row 'row' of 'input'.
   void store(const RowVectorPtr& input, vector_size_t row, int64_t value) {
-    KeySelector<RowContainerStateKey> selector(typedBackend_->keyIndex(), {0});
+    KeySelector selector(typedBackend_->keyIndex(), {0});
     selector.probe(input);
     value_->update(
         selector.keys()[row],
@@ -207,7 +206,7 @@ class KeyedSpyOperator : public StatefulOperator {
 
   // The value under the key of row 0 of 'input', nullopt on a miss.
   std::optional<int64_t> read(const RowVectorPtr& input) {
-    KeySelector<RowContainerStateKey> selector(typedBackend_->keyIndex(), {0});
+    KeySelector selector(typedBackend_->keyIndex(), {0});
     selector.probe(input);
     const auto value =
         value_->value(selector.keys()[0], VoidNamespace::instance());
@@ -224,7 +223,7 @@ class KeyedSpyOperator : public StatefulOperator {
  private:
   memory::MemoryPool* pool_;
   TypeSerializerPtr serializer_;
-  TypedKeyedStateBackend<RowContainerStateKey>* typedBackend_{nullptr};
+  TypedKeyedStateBackend<StateKeyHandle>* typedBackend_{nullptr};
   std::shared_ptr<ValueStateHandle> value_;
 };
 

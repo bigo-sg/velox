@@ -24,7 +24,7 @@ GroupWindowAggregator::GroupWindowAggregator(
     std::unique_ptr<GroupWindowAggsHandler> windowAggerator,
     std::shared_ptr<GroupWindowAssigner<TimeWindow>> windowAssigner,
     std::vector<std::unique_ptr<StatefulOperator>> targets,
-    std::unique_ptr<KeySelector<RowContainerStateKey>> keySelector,
+    std::unique_ptr<KeySelector> keySelector,
     std::unique_ptr<SliceAssigner> sliceAssigner,
     int64_t allowedLateness,
     bool produceUpdates,

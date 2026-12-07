@@ -42,7 +42,7 @@ class StateTable {
   StateTable(
       uint32_t startKeyGroup,
       uint32_t numKeyGroups,
-      KeyRowLifecycleObserver<K>* observer = nullptr)
+      KeyRowLifecycleObserver* observer = nullptr)
       : startKeyGroup_(startKeyGroup), buckets_(numKeyGroups) {
     VELOX_CHECK(numKeyGroups > 0, "numKeyGroups must be greater than 0");
     for (auto& bucket : buckets_) {
