@@ -196,12 +196,12 @@ void RocksDBKeyedStateBackend::snapshot(
     int64_t timestamp,
     CheckpointOptions checkpointOptions) {}
 
-void RocksDBKeyedStateBackend::snapshot(CheckpointSink& /*sink*/) {
+void RocksDBKeyedStateBackend::onSnapshot(CheckpointSink& /*sink*/) {
   // TODO: implement this
   VELOX_NYI("RocksDBKeyedStateBackend does not support snapshot yet");
 }
 
-void RocksDBKeyedStateBackend::restore(CheckpointSource& /*source*/) {
+void RocksDBKeyedStateBackend::onRestore(CheckpointSource& /*source*/) {
   // TODO: implement this
   VELOX_NYI("RocksDBKeyedStateBackend does not support restore yet");
 }

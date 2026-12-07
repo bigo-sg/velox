@@ -15,8 +15,9 @@
  */
 // The contract every keyed state backend honors, run against each backend:
 // probing and the row handles of AggregatingState, commit() and reclaim(),
-// the checkpoint stream through any CheckpointSink / CheckpointSource, and
-// key values read back through extractKeyColumn(). The tests use the
+// the restore lifecycle and the checkpoint stream through any
+// CheckpointSink / CheckpointSource, and key values read back through
+// extractKeyColumn(). The tests use the
 // backend only through this surface - no backend type appears outside the
 // type list - so a new backend plugs in by being added to the list.
 #include <gtest/gtest.h>
@@ -237,6 +238,14 @@ class KeyedStateBackendContractTest : public ::testing::TestWithParam<B>,
     return folly::Range<const RowContainerStateKey*>(keys.data(), keys.size());
   }
 
+  // The aggregating state of 'descriptor' under the void namespace.
+  std::shared_ptr<AggregatingState<RowContainerStateKey>> aggState(
+      B& backend,
+      const AggregatingStateDescriptor& descriptor) {
+    return backend.getOrCreateAggregatingState(
+        descriptor, NamespaceSerializerTraits<VoidNamespace>::create());
+  }
+
   // A one-row BIGINT vector holding 'value'. The explicit vector keeps the
   // braced literal off the makeFlatVector<T>(size_t size) overload, which
   // would build an N-element uninitialized vector instead.
@@ -404,9 +413,13 @@ TYPED_TEST(
       NamespaceSerializerTraits<VoidNamespace>::create());
 
   ChunkingSource source(bytes, 7);
+  backendB->beginRestore();
+  EXPECT_EQ(BackendPhase::kRestoring, backendB->phase());
   backendB->restore(source);
   EXPECT_EQ(bytes.size(), source.offset());
   EXPECT_GT(source.reads(), 1);
+  backendB->completeRestore();
+  EXPECT_EQ(BackendPhase::kRunning, backendB->phase());
 
   // The restored entries exist (not created anew), and the handles carry
   // the committed values.
@@ -482,6 +495,51 @@ TYPED_TEST(KeyedStateBackendContractTest, restoreMergesIntoDirtyBackend) {
   EXPECT_EQ(7, sumB.valueOf(rowsB[0], this->pool()));
   EXPECT_EQ(9, sumB.valueOf(rowsB[1], this->pool()));
   EXPECT_EQ(5, sumB.valueOf(rowsB[2], this->pool()));
+}
+
+// One restore takes several streams in sequence, as a scale-down hands a
+// subtask the records of several old subtasks: every stream's entries
+// arrive, between one beginRestore / completeRestore pair.
+TYPED_TEST(
+    KeyedStateBackendContractTest,
+    restoreTakesSeveralStreamsInOneRestore) {
+  constexpr int64_t kOtherKey = 5;
+  SumAggregate sumA;
+  auto backendA = this->makeBackend();
+  KeySelector selectorA(backendA->keyIndex(), {0});
+  const auto keysA = this->probeKeys(selectorA, {kCollisionKeyA});
+  auto stateA = this->aggState(*backendA, sumA.descriptor(this->pool()));
+  const auto rowsA = this->handles(stateA, keysA);
+  sumA.add(rowsA[0], this->one(7));
+  const auto bytesA = backendA->snapshotBytes();
+
+  SumAggregate sumC;
+  auto backendC = this->makeBackend();
+  KeySelector selectorC(backendC->keyIndex(), {0});
+  const auto keysC = this->probeKeys(selectorC, {kOtherKey});
+  auto stateC = this->aggState(*backendC, sumC.descriptor(this->pool()));
+  const auto rowsC = this->handles(stateC, keysC);
+  sumC.add(rowsC[0], this->one(5));
+  const auto bytesC = backendC->snapshotBytes();
+
+  SumAggregate sumB;
+  auto backendB = this->makeBackend();
+  KeySelector selectorB(backendB->keyIndex(), {0});
+  auto stateB = this->aggState(*backendB, sumB.descriptor(this->pool()));
+  backendB->beginRestore();
+  BufferCheckpointSource sourceA(bytesA);
+  backendB->restore(sourceA);
+  BufferCheckpointSource sourceC(bytesC);
+  backendB->restore(sourceC);
+  backendB->completeRestore();
+
+  const auto keysB = this->probeKeys(selectorB, {kCollisionKeyA, kOtherKey});
+  bool created[2] = {true, true};
+  const auto rowsB = this->handles(stateB, keysB, created);
+  EXPECT_FALSE(created[0]);
+  EXPECT_FALSE(created[1]);
+  EXPECT_EQ(7, sumB.valueOf(rowsB[0], this->pool()));
+  EXPECT_EQ(5, sumB.valueOf(rowsB[1], this->pool()));
 }
 
 // restore() lands uncommitted changes first, as the contract says: a handle
@@ -615,6 +673,68 @@ TYPED_TEST(
   const auto rowsB = this->handles(stateB, {keysB[0]}, created);
   EXPECT_FALSE(created[0]);
   EXPECT_EQ(7, sumB.valueOf(rowsB[0], this->pool()));
+  EXPECT_EQ(0, backendB->skippedNonOverlappingStreams());
+}
+
+// A stream that covers none of the backend's key groups is skipped as a
+// whole - counted, not an error - and the backend still leaves the
+// restoring phase: on rescale every subtask receives every old subtask's
+// records, and a disjoint one is the normal case.
+TYPED_TEST(KeyedStateBackendContractTest, restoreSkipsDisjointStream) {
+  auto backendProbe = this->makeBackend();
+  KeySelector selectorProbe(backendProbe->keyIndex(), {0});
+  const auto probed =
+      this->probeKeys(selectorProbe, {kCollisionKeyA, kCollisionKeyB});
+  ASSERT_NE(probed[0].keyGroup(), probed[1].keyGroup());
+
+  // A's stream covers A's key group alone.
+  SumAggregate sumA;
+  auto backendA = this->makeBackend(probed[0].keyGroup(), 1);
+  KeySelector selectorA(backendA->keyIndex(), {0});
+  auto stateA = this->aggState(*backendA, sumA.descriptor(this->pool()));
+  const auto keysA = this->probeKeys(selectorA, {kCollisionKeyA});
+  sumA.add(this->handles(stateA, keysA)[0], this->one(7));
+  const auto bytes = backendA->snapshotBytes();
+
+  // B owns B's key group alone: nothing of the stream is B's.
+  SumAggregate sumB;
+  auto backendB = this->makeBackend(probed[1].keyGroup(), 1);
+  auto stateB = this->aggState(*backendB, sumB.descriptor(this->pool()));
+  backendB->restoreBytes(bytes);
+  EXPECT_EQ(1, backendB->skippedNonOverlappingStreams());
+  EXPECT_EQ(BackendPhase::kRunning, backendB->phase());
+  KeySelector selectorB(backendB->keyIndex(), {0});
+  const auto keysB = this->probeKeys(selectorB, {kCollisionKeyB});
+  bool created[1] = {false};
+  this->handles(stateB, {keysB[0]}, created);
+  EXPECT_TRUE(created[0]);
+}
+
+// The lifecycle checks, through the base class's entry points: a restore is
+// refused on a running backend (production restore happens at
+// initialization), completeRestore is idempotent while running, close()
+// releases the storages and is idempotent too, and nothing but close() is
+// allowed after it.
+TYPED_TEST(KeyedStateBackendContractTest, closeReleasesAndLifecycleIsChecked) {
+  SumAggregate sum;
+  auto backend = this->makeBackend();
+  KeySelector selector(backend->keyIndex(), {0});
+  this->probeKeys(selector, {kCollisionKeyA});
+  this->aggState(*backend, sum.descriptor(this->pool()));
+  const auto bytes = backend->snapshotBytes();
+  backend->restoreBytes(bytes);
+  EXPECT_EQ(BackendPhase::kRunning, backend->phase());
+
+  VELOX_ASSERT_THROW(backend->beginRestore(), "cannot begin a restore while");
+  backend->completeRestore();
+  EXPECT_EQ(BackendPhase::kRunning, backend->phase());
+
+  backend->close();
+  EXPECT_EQ(BackendPhase::kClosed, backend->phase());
+  backend->close();
+  VELOX_ASSERT_THROW(backend->snapshotBytes(), "cannot snapshot while");
+  VELOX_ASSERT_THROW(
+      backend->restoreBytes(bytes), "cannot begin a restore while");
 }
 
 // Key values come back through extractKeyColumn() - the RowContainer::

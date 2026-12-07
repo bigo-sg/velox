@@ -26,6 +26,7 @@
 #include <functional>
 #include <memory>
 #include <set>
+#include <utility>
 #include <vector>
 
 namespace facebook::velox::stateful {
@@ -251,13 +252,60 @@ class StateMap {
   /// modifications prepend new entries to the live tables or copy-on-write
   /// modified entries, so the captured chains never change.
   struct StateMapSnapshot {
+    StateMapSnapshot(
+        std::vector<std::shared_ptr<StateMapEntry<K, S>>> snapshotHeads,
+        int32_t snapshotVersion,
+        StateMap& owner)
+        : heads(std::move(snapshotHeads)),
+          version(snapshotVersion),
+          owner_(&owner) {}
+
+    // Move-only: two owners would release the same version twice.
+    StateMapSnapshot(const StateMapSnapshot&) = delete;
+    StateMapSnapshot& operator=(const StateMapSnapshot&) = delete;
+    StateMapSnapshot(StateMapSnapshot&& other) noexcept
+        : heads(std::move(other.heads)),
+          version(other.version),
+          owner_(other.owner_) {
+      other.owner_ = nullptr;
+    }
+    StateMapSnapshot& operator=(StateMapSnapshot&& other) noexcept {
+      if (this != &other) {
+        release();
+        heads = std::move(other.heads);
+        version = other.version;
+        owner_ = other.owner_;
+        other.owner_ = nullptr;
+      }
+      return *this;
+    }
+
+    /// Releases the version back to the map, also when the stack unwinds
+    /// through a serializer that threw: an open version keeps the map
+    /// copying on write until the backend dies.
+    ~StateMapSnapshot() {
+      release();
+    }
+
+    /// Releases the version now; a second release does nothing.
+    void release() {
+      if (owner_ != nullptr) {
+        owner_->releaseSnapshot(version);
+        owner_ = nullptr;
+      }
+    }
+
     std::vector<std::shared_ptr<StateMapEntry<K, S>>> heads;
     int32_t version;
+
+   private:
+    StateMap* owner_;
   };
 
   /// Must be called from the thread that modifies the map. Registers a new
   /// snapshot version (modifications copy-on-write the entries it
-  /// references until releaseSnapshot) and captures the combined bucket
+  /// references until the returned snapshot is released or destroyed) and
+  /// captures the combined bucket
   /// head array: the whole primary table, or — while rehashing — the
   /// primary segment [rehashIndex, len), the transferred segment
   /// [0, rehashIndex) and the insertion segment [len, len + rehashIndex)
@@ -288,11 +336,12 @@ class StateMap {
           incrementalRehashTable_.begin() + primaryLength,
           incrementalRehashTable_.begin() + primaryLength + rehashIndex);
     }
-    return StateMapSnapshot{std::move(heads), stateMapVersion_};
+    return StateMapSnapshot(std::move(heads), stateMapVersion_, *this);
   }
 
   /// Drops the snapshot version; copy-on-write for the entries it
-  /// referenced ends when the oldest open snapshot is released.
+  /// referenced ends when the oldest open snapshot is released. Called by
+  /// StateMapSnapshot's release and destructor; direct callers are tests.
   void releaseSnapshot(int32_t snapshotVersion) {
     VELOX_CHECK(
         snapshotVersions_.erase(snapshotVersion) > 0,
