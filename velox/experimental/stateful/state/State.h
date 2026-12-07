@@ -137,6 +137,19 @@ class AggregatingState : public State {
   /// Drops the entry of (key, ns); a miss is a no-op. Any handle to the
   /// dropped row is invalid afterwards.
   virtual void remove(const K& key, const Namespace& ns) = 0;
+
+  /// The number of operator-owned columns the descriptor declared, in
+  /// declaration order; they follow the accumulators in the row.
+  virtual int32_t numOperatorColumns() const = 0;
+
+  /// Reads operator column 'column' of a row handle handed out by rows() /
+  /// row(); fixed-width (BIGINT) columns only.
+  virtual int64_t readOperatorColumn(const char* row, int32_t column) const = 0;
+
+  /// Writes operator column 'column' of a row handle. Writing the null
+  /// flag is not needed: an operator column is never null.
+  virtual void
+  writeOperatorColumn(char* row, int32_t column, int64_t value) = 0;
 };
 
 // This class is relevant to Flink org.apache.flink.api.common.MapState.

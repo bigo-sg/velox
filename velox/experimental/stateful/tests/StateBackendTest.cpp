@@ -68,6 +68,10 @@ constexpr int64_t kCollisionKeyA = 391;
 constexpr int64_t kCollisionKeyB = 32728;
 constexpr uint32_t kMaxParallelism = 128;
 
+// The declared initial value of the operator column in the descriptor
+// variants that declare one.
+constexpr int64_t kOperatorColumnInitial = 5;
+
 class StateBackendTest : public testing::Test, public test::VectorTestBase {
  protected:
   static void SetUpTestCase() {
@@ -164,8 +168,12 @@ class StateBackendTest : public testing::Test, public test::VectorTestBase {
     int initCount = 0;
     int mergeCount = 0;
 
-    AggregatingStateDescriptor descriptor(memory::MemoryPool* pool) {
-      return AggregatingStateDescriptor(
+    // With 'operatorColumn', the descriptor declares one operator-owned
+    // BIGINT column after the accumulator, starting at kOperatorColumnInitial.
+    AggregatingStateDescriptor descriptor(
+        memory::MemoryPool* pool,
+        bool operatorColumn = false) {
+      AggregatingStateDescriptor descriptor(
           "acc",
           {function.get()},
           {exec::Accumulator(function.get(), BIGINT())},
@@ -186,6 +194,10 @@ class StateBackendTest : public testing::Test, public test::VectorTestBase {
                 row, SelectivityVector(1), columns, false);
           },
           pool);
+      if (operatorColumn) {
+        descriptor.setOperatorColumns({BIGINT()}, {kOperatorColumnInitial});
+      }
+      return descriptor;
     }
 
     // Adds 'input' (a single-row BIGINT vector) to 'row' as the operator's
@@ -1003,6 +1015,91 @@ TEST_F(StateBackendTest, snapshotRestoreRoundTrip) {
 // crash the decode), avg's row(double, bigint) intermediate round-trips the
 // presto serde as a complex type, and an aggregate that saw only null input
 // (kCollisionKeyB) restores with a null accumulator.
+// The operator-owned columns on the heap state: declared on the descriptor,
+// written at their initial value by the state when a row materializes
+// (fresh or re-created), written and read by the operator through the
+// accessors, kept across commit() and carried through a checkpoint; a
+// stream written without them is refused at restore rather than read as
+// zeros. Heap-only here; the contract suite runs the same checks over
+// every backend once the byte-keyed one exists.
+TEST_F(StateBackendTest, aggregatingStateOperatorColumns) {
+  SumAggregate sumA;
+  HeapKeyedStateBackend<RowContainerStateKey> backendA(
+      {BIGINT()}, kMaxParallelism, 0, kMaxParallelism, pool());
+  KeySelector<RowContainerStateKey> selectorA(backendA.keyIndex(), {0});
+  const auto keysA = probeKeys(selectorA, {kCollisionKeyA, kCollisionKeyB});
+  auto stateA = backendA.getOrCreateAggregatingState(
+      sumA.descriptor(pool(), true),
+      NamespaceSerializerTraits<VoidNamespace>::create());
+  ASSERT_EQ(1, stateA->numOperatorColumns());
+  std::vector<char*> rowsA(keysA.size(), nullptr);
+  stateA->rows(
+      folly::Range<const RowContainerStateKey*>(keysA.data(), keysA.size()),
+      VoidNamespace::instance(),
+      rowsA.data(),
+      nullptr);
+  EXPECT_EQ(kOperatorColumnInitial, stateA->readOperatorColumn(rowsA[0], 0));
+  EXPECT_EQ(kOperatorColumnInitial, stateA->readOperatorColumn(rowsA[1], 0));
+  // A write survives the commit boundary.
+  stateA->writeOperatorColumn(rowsA[0], 0, 42);
+  sumA.add(rowsA[0], makeNullableFlatVector<int64_t>({7}));
+  backendA.commit();
+  stateA->rows(
+      folly::Range<const RowContainerStateKey*>(keysA.data(), keysA.size()),
+      VoidNamespace::instance(),
+      rowsA.data(),
+      nullptr);
+  EXPECT_EQ(42, stateA->readOperatorColumn(rowsA[0], 0));
+  EXPECT_EQ(kOperatorColumnInitial, stateA->readOperatorColumn(rowsA[1], 0));
+  // A column out of range is refused, not read past the row.
+  VELOX_ASSERT_THROW(stateA->readOperatorColumn(rowsA[0], 1), "does not exist");
+  // A removed entry is re-created with the initial value, not the old one.
+  stateA->remove(keysA[0], VoidNamespace::instance());
+  std::vector<char*> recreated(1, nullptr);
+  stateA->rows(
+      folly::Range<const RowContainerStateKey*>(keysA.data(), 1),
+      VoidNamespace::instance(),
+      recreated.data(),
+      nullptr);
+  EXPECT_EQ(
+      kOperatorColumnInitial, stateA->readOperatorColumn(recreated[0], 0));
+  stateA->writeOperatorColumn(recreated[0], 0, 42);
+  sumA.add(recreated[0], makeNullableFlatVector<int64_t>({7}));
+  const auto bytes = backendA.snapshotBytes();
+
+  // Restore into a backend registered with the same declaration: the
+  // written values come back, next to the accumulators.
+  SumAggregate sumB;
+  HeapKeyedStateBackend<RowContainerStateKey> backendB(
+      {BIGINT()}, kMaxParallelism, 0, kMaxParallelism, pool());
+  auto stateB = backendB.getOrCreateAggregatingState(
+      sumB.descriptor(pool(), true),
+      NamespaceSerializerTraits<VoidNamespace>::create());
+  backendB.restoreBytes(bytes);
+  KeySelector<RowContainerStateKey> selectorB(backendB.keyIndex(), {0});
+  const auto keysB = probeKeys(selectorB, {kCollisionKeyA, kCollisionKeyB});
+  std::vector<char*> rowsB(keysB.size(), nullptr);
+  stateB->rows(
+      folly::Range<const RowContainerStateKey*>(keysB.data(), keysB.size()),
+      VoidNamespace::instance(),
+      rowsB.data(),
+      nullptr);
+  EXPECT_EQ(42, stateB->readOperatorColumn(rowsB[0], 0));
+  EXPECT_EQ(7, sumB.valueOf(rowsB[0], pool()));
+  EXPECT_EQ(kOperatorColumnInitial, stateB->readOperatorColumn(rowsB[1], 0));
+
+  // Restore into a backend registered without the column: refused on the
+  // value schema before any entry is read.
+  SumAggregate sumC;
+  HeapKeyedStateBackend<RowContainerStateKey> backendC(
+      {BIGINT()}, kMaxParallelism, 0, kMaxParallelism, pool());
+  auto stateC = backendC.getOrCreateAggregatingState(
+      sumC.descriptor(pool()),
+      NamespaceSerializerTraits<VoidNamespace>::create());
+  VELOX_ASSERT_THROW(
+      backendC.restoreBytes(bytes), "changed since the checkpoint");
+}
+
 TEST_F(StateBackendTest, aggregatingStateMultipleAggregatesRoundTrip) {
   SumAvgMin aggsA;
   HeapKeyedStateBackend<RowContainerStateKey> backendA(
