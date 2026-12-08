@@ -16,6 +16,7 @@ velox_add_library(
   velox_stateful_rank
   OBJECT
   AbstractTopNRanker.cpp
+  AppendOnlyFirstNRanker.cpp
   AppendOnlyTopNRanker.cpp
   FastTop1Ranker.cpp
   RowTimeDeduplicateRanker.cpp)

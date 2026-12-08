@@ -27,15 +27,17 @@ AppendOnlyTopNRanker::AppendOnlyTopNRanker(
     std::vector<StatefulOperatorPtr> targets)
     : AbstractTopNRanker(operatorId, driverCtx, node, std::move(targets)),
       sortKeyLess_(nullptr, {}, {}) {
-  // The rank-range contract of the class, pinned at construction with the
-  // same identification the planner routes by: the [1,1] range
-  // (AbstractTopNRanker::isTop1) belongs to FastTop1Ranker. A misrouted
-  // Top1 range fails loud here instead of running the displacement chain
-  // or the eviction on it (their -D/+I changelog folds the same but is not
-  // the Top1 semantics).
+  // The shape contract of the class, pinned at construction with the same
+  // identifications the planner routes by: the [1,1] range
+  // (AbstractTopNRanker::isTop1) belongs to FastTop1Ranker and the FirstN
+  // shape (AbstractTopNRanker::isFirstN - a single proctime ascending sort
+  // key) to AppendOnlyFirstNRanker. A misrouted Top1 range or FirstN node
+  // fails loud here instead of running the displacement chain or the
+  // eviction on it (their -D/+I changelog folds the same but is not the
+  // Top1 or the FirstN semantics).
   VELOX_CHECK(
-      !AbstractTopNRanker::isTop1(*node_),
-      "AppendOnlyTopNRanker requires a rank range beyond [1,1] (the Top1 range belongs to FastTop1Ranker), got rank range [{}, {}]",
+      !isTop1(*node_) && !isFirstN(*node_),
+      "AppendOnlyTopNRanker requires a rank range beyond [1,1] (the Top1 range belongs to FastTop1Ranker, without the FirstN shape), got rank range [{}, {}]",
       rankStart_,
       rankEnd_);
 }

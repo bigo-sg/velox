@@ -23,14 +23,16 @@ FastTop1Ranker::FastTop1Ranker(
     const std::shared_ptr<const core::PlanNode>& node,
     std::vector<StatefulOperatorPtr> targets)
     : AbstractTopNRanker(operatorId, driverCtx, node, std::move(targets)) {
-  // The rank-range contract of the class, pinned at construction with the
-  // same identification the planner routes by: only the [1,1] range
-  // (AbstractTopNRanker::isTop1) builds a FastTop1Ranker. A misrouted
-  // range fails loud here instead of running the one-row-per-key
-  // semantics on a window they do not implement.
+  // The shape contract of the class, pinned at construction with the same
+  // identifications the planner routes by: only the [1,1] range
+  // (AbstractTopNRanker::isTop1) that is not the FirstN shape
+  // (AbstractTopNRanker::isFirstN - the planner routes a FirstN node to
+  // AppendOnlyFirstNRanker ahead of this class) builds a FastTop1Ranker. A
+  // misrouted node fails loud here instead of running the one-row-per-key
+  // semantics on a shape they do not implement.
   VELOX_CHECK(
-      AbstractTopNRanker::isTop1(*node_),
-      "FastTop1Ranker requires the [1,1] rank range (the Top1 shape), got rank range [{}, {}]",
+      isTop1(*node_) && !isFirstN(*node_),
+      "FastTop1Ranker requires the [1,1] rank range (the Top1 shape, not the FirstN shape), got rank range [{}, {}]",
       rankStart_,
       rankEnd_);
 }
