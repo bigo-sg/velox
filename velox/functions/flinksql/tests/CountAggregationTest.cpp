@@ -126,5 +126,24 @@ TEST_F(CountAggregationTest, partialFinalAndStreaming) {
   velox::test::assertEqualVectors(makeNullableFlatVector<int64_t>({1}), result);
 }
 
+TEST_F(CountAggregationTest, nonRawFactoryAndCompanions) {
+  const auto intermediate = makeRowVector({makeFlatVector<int64_t>({1, 2, 3})});
+  const auto expected =
+      makeRowVector({makeFlatVector<int64_t>(std::vector<int64_t>{6})});
+
+  auto plan = PlanBuilder()
+                  .values({intermediate})
+                  .singleAggregation({}, {"count_merge_extract_bigint(c0)"})
+                  .planNode();
+  AssertQueryBuilder(plan).assertResults(expected);
+
+  plan = PlanBuilder()
+             .values({intermediate})
+             .singleAggregation({}, {"count_merge(c0)"})
+             .project({"count_extract_bigint(a0)"})
+             .planNode();
+  AssertQueryBuilder(plan).assertResults(expected);
+}
+
 } // namespace
 } // namespace facebook::velox::aggregate::flinksql::test
