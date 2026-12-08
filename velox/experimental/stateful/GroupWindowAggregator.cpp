@@ -15,158 +15,324 @@
  */
 
 #include "velox/experimental/stateful/GroupWindowAggregator.h"
-#include <cstdint>
+
+#include <array>
+#include <utility>
+
+#include "velox/exec/Aggregate.h"
+#include "velox/experimental/stateful/RowKind.h"
 #include "velox/experimental/stateful/window/TimeWindowUtil.h"
+#include "velox/vector/BaseVector.h"
+#include "velox/vector/FlatVector.h"
+#include "velox/vector/SelectivityVector.h"
 
 namespace facebook::velox::stateful {
 
+namespace {
+
+// Fills one single-row window property column with raw epoch millis: the
+// TIMESTAMP(3) form (the window boundary and time attribute columns) or
+// the BIGINT form.
+void fillWindowPropertyMillis(const VectorPtr& column, int64_t millis) {
+  switch (column->type()->kind()) {
+    case TypeKind::TIMESTAMP: {
+      auto* flat = column->asFlatVector<Timestamp>();
+      flat->set(0, Timestamp::fromMillis(millis));
+      break;
+    }
+    case TypeKind::BIGINT: {
+      auto* flat = column->asFlatVector<int64_t>();
+      flat->set(0, millis);
+      break;
+    }
+    default:
+      VELOX_UNSUPPORTED(
+          "group window aggregation cannot emit a window property column of type {}",
+          column->type()->toString());
+  }
+}
+
+} // namespace
+
 GroupWindowAggregator::GroupWindowAggregator(
-    std::unique_ptr<GroupWindowAggsHandler> windowAggerator,
-    std::shared_ptr<GroupWindowAssigner<TimeWindow>> windowAssigner,
-    std::vector<std::unique_ptr<StatefulOperator>> targets,
-    std::unique_ptr<KeySelector> keySelector,
-    std::unique_ptr<SliceAssigner> sliceAssigner,
-    int64_t allowedLateness,
-    bool produceUpdates,
-    int rowtimeIndex,
-    bool isEventTime,
-    int shiftTimeZone)
-    : StatefulOperator(std::move(windowAggerator), std::move(targets)),
-      windowAssigner_(std::move(windowAssigner)),
-      keySelector_(std::move(keySelector)),
-      sliceAssigner_(std::move(sliceAssigner)),
-      allowedLateness_(allowedLateness),
-      produceUpdates_(produceUpdates),
-      rowtimeIndex_(rowtimeIndex),
-      isEventTime_(isEventTime),
-      shiftTimeZone_(shiftTimeZone) {
-  windowAggregator_ = dynamic_cast<GroupWindowAggsHandler*>(op().get());
+    std::unique_ptr<GroupWindowAggsHandler> windowAggsHandler,
+    std::vector<StatefulOperatorPtr> targets,
+    const std::shared_ptr<const GroupWindowAggregationNode>& node)
+    : StatefulOperator(std::move(windowAggsHandler), std::move(targets)),
+      node_(node) {
+  windowAggsHandler_ = dynamic_cast<GroupWindowAggsHandler*>(op().get());
+  VELOX_CHECK_NOT_NULL(
+      windowAggsHandler_,
+      "GroupWindowAggregator must wrap a GroupWindowAggsHandler");
 }
 
 void GroupWindowAggregator::initialize() {
+  windowAggsHandler_->initializeWindowAggregates(
+      node_->inputType(),
+      static_cast<uint32_t>(node_->stateKeySpec()->keyChannels().size()),
+      op()->operatorCtx()->driverCtx()->queryConfig());
+
+  // Window facilities from the plan's window parameters: the SESSION
+  // assigner (the only window kind of this PR batch; the plan node's
+  // constructor fails loud on any other windowType), the AfterEndOfWindow
+  // trigger, and the operator-owned event-time timer service (the old
+  // stateHandler entry is NYI on the typed backends).
+  windowAssigner_ = std::make_shared<SessionWindowAssigner>(
+      node_->gap(), node_->isEventTime());
+  trigger_ = std::make_shared<AfterEndOfWindow>();
+  windowTimerService_ =
+      std::make_shared<InternalTimerService<LogicalKey, TimeWindow>>(this);
+  triggerContext_ = std::make_shared<WindowTriggerContext>(this);
+  windowContext_ = std::make_shared<WindowContext>(this);
+  triggerContext_->open();
+
   StatefulOperator::initialize();
 }
 
-void GroupWindowAggregator::initializeState() {
-  // TODO: migrate this operator to operator-owned keyed state (cf.
-  // GroupAggregator::initializeStateBackend) and remove this guard.
-  VELOX_NYI(
-      "GroupWindowAggregator is not yet migrated to operator-owned keyed "
-      "state; there is no state handler to initialize");
-  StateDescriptor stateDesc("window-aggs");
-  windowState_ = stateHandler()->getGroupValueState(stateDesc);
-  windowTimerService_ = stateHandler()->createGroupWindowAggTimerService(this);
-  trigger_ = std::make_shared<AfterEndOfWindow>();
-  triggerContext_ = std::make_shared<WindowTriggerContext>(
-      trigger_, windowTimerService_, shiftTimeZone_);
-  triggerContext_->open();
-  // TODO: create windowFunction_ based on windowAssigner type
-  windowFunction_ = std::make_unique<MergingWindowProcessFunction>(
-      std::dynamic_pointer_cast<MergingWindowAssigner>(windowAssigner_),
-      op().get(),
-      allowedLateness_);
-  windowContext_ = std::make_shared<WindowContext>(
-      windowAggregator_,
-      windowState_,
-      windowTimerService_,
-      triggerContext_,
-      stateHandler(),
-      shiftTimeZone_,
-      isEventTime_,
-      allowedLateness_);
+void GroupWindowAggregator::initializeStateBackend(StateBackend* stateBackend) {
+  const auto& spec = *node_->stateKeySpec();
+  keyedBackend_ = stateBackend->createKeyedStateBackend(spec, memoryPool());
+  keySelector_ = std::make_unique<KeySelector>(
+      keyedBackend_->keyIndex(), spec.keyChannels());
+
+  std::vector<exec::Aggregate*> aggregates;
+  std::vector<exec::Accumulator> accumulators;
+  aggregates.reserve(windowAggsHandler_->aggregates().size());
+  accumulators.reserve(aggregates.size());
+  for (const auto& aggregate : windowAggsHandler_->aggregates()) {
+    aggregates.push_back(aggregate.function.get());
+    accumulators.emplace_back(
+        aggregate.function.get(), aggregate.intermediateType);
+  }
+  AggregatingStateDescriptor descriptor(
+      "window-aggs",
+      std::move(aggregates),
+      std::move(accumulators),
+      [this](char** rows, size_t numRows) {
+        windowAggsHandler_->initializeRows(rows, numRows);
+      },
+      [this](char* row, const std::vector<VectorPtr>& columns) {
+        windowAggsHandler_->mergeRow(row, columns);
+      },
+      memoryPool());
+  state_ = keyedBackend_->getOrCreateAggregatingState<TimeWindow>(descriptor);
+
+  {
+    // The session mapping lives under the fixed VoidNamespace: the map
+    // itself is the per-key window table (actual window -> state window).
+    MapStateDescriptor<TimeWindow, TimeWindow> mappingDescriptor(
+        "session-window-mapping",
+        std::make_shared<TimeWindowSerializer>(),
+        std::make_shared<TimeWindowSerializer>(),
+        memoryPool());
+    mappingState_ =
+        keyedBackend_
+            ->getOrCreateMapState<VoidNamespace, TimeWindow, TimeWindow>(
+                mappingDescriptor);
+    windowFunction_ = std::make_unique<MergingWindowProcessFunction>(
+        std::dynamic_pointer_cast<MergingWindowAssigner>(windowAssigner_),
+        windowAggsHandler_,
+        node_->allowedLateness(),
+        mappingState_);
+  }
   windowFunction_->open(windowContext_);
+
+  StatefulOperator::initializeStateBackend(stateBackend);
+}
+
+void GroupWindowAggregator::checkInputRowKinds(
+    const StreamRecord& record) const {
+  const auto& kinds = record.rowKind();
+  if (kinds == nullptr) {
+    return; // appendOnly: all INSERT.
+  }
+  for (auto i = 0; i < kinds->size(); ++i) {
+    if (kinds->valueAt(i) != static_cast<int8_t>(RowKind::INSERT)) {
+      // Retract input (UPDATE_BEFORE / UPDATE_AFTER / DELETE) is not
+      // supported yet; it arrives with the retract-to-window support.
+      VELOX_UNSUPPORTED(
+          "group window aggregation in insert-only mode received a non-INSERT row "
+          "kind {} at row {}",
+          static_cast<int32_t>(kinds->valueAt(i)),
+          i);
+    }
+  }
 }
 
 void GroupWindowAggregator::addInput(StreamElementPtr input) {
-  VELOX_CHECK(!input_, "Last input has not been processed");
   auto record = std::static_pointer_cast<StreamRecord>(input);
-  // TODO: preserve rowKind across this operator.
-  input_ = record->record();
-}
-
-void GroupWindowAggregator::advance() {
-  if (!input_) {
-    return;
+  checkInputRowKinds(*record);
+  const auto& inputVector = record->record();
+  const auto numRows = inputVector->size();
+  if (numRows == 0) {
+    return; // this operator's own empty-batch defense.
   }
 
-  // 1. Partition input by key
-  std::map<int64_t, RowVectorPtr> keyToData = keySelector_->partition(input_);
-  for (const auto& [key, keyedData] : keyToData) {
-    // 2. Set the current key in the context
-    windowContext_->setCurrentKey(key);
-    // 3. Partition the keyed data by rowtime or processing time
-    std::map<int64_t, RowVectorPtr> timestampToData =
-        sliceAssigner_->assignSliceEnd(keyedData);
-    for (const auto& [timestamp, data] : timestampToData) {
-      // 4. Assign data to window
-      std::vector<TimeWindow> windows =
-          windowFunction_->assignStateNamespace(key, data, timestamp);
-      for (const auto& window : windows) {
-        auto acc = windowState_->value(key, window);
-        if (!acc) {
-          // If there is no accumulator for this window, create a new one
-          acc = windowAggregator_->createAccumulators();
-        }
-        windowAggregator_->setAccumulators(window, acc);
-        windowAggregator_->accumulate(data);
-        acc = windowAggregator_->getAccumulators();
-        // windowAggregator->setAccumulators(window, acc);
-        windowState_->update(key, window, acc);
+  keySelector_->probe(inputVector);
+
+  // A TIMESTAMP rowtime column carries the raw millis as-is (session zone
+  // UTC, shift 0); a BIGINT rowtime column carries raw millis directly.
+  auto rowtimeVector = inputVector->childAt(node_->rowtimeIndex());
+  const auto& rowtimeColumn = *rowtimeVector;
+  std::vector<int64_t> rowtimes;
+  rowtimes.reserve(numRows);
+  switch (rowtimeColumn.typeKind()) {
+    case TypeKind::TIMESTAMP: {
+      const auto* timestamps = rowtimeVector->as<SimpleVector<Timestamp>>();
+      VELOX_CHECK_NOT_NULL(
+          timestamps, "the rowtime TIMESTAMP vector is not a simple vector");
+      for (vector_size_t row = 0; row < numRows; ++row) {
+        VELOX_CHECK(
+            !timestamps->isNullAt(row),
+            "group window aggregation received a null rowtime at row {}",
+            row);
+        rowtimes.push_back(timestamps->valueAt(row).toMillis());
       }
-      std::vector<TimeWindow> actualWindows =
-          windowFunction_->assignActualWindows(data, timestamp);
-      for (const auto& window : actualWindows) {
-        bool triggerResult =
-            triggerContext_->onElement(key, data, timestamp, window);
-        if (triggerResult) {
-          emitWindowResult(key, window);
-        }
-        // register a clean up timer for the window
-        registerCleanupTimer(key, window);
+      break;
+    }
+    case TypeKind::BIGINT: {
+      const auto* millis = rowtimeVector->as<SimpleVector<int64_t>>();
+      VELOX_CHECK_NOT_NULL(
+          millis, "the rowtime BIGINT vector is not a simple vector");
+      for (vector_size_t row = 0; row < numRows; ++row) {
+        VELOX_CHECK(
+            !millis->isNullAt(row),
+            "group window aggregation received a null rowtime at row {}",
+            row);
+        rowtimes.push_back(millis->valueAt(row));
       }
+      break;
+    }
+    default:
+      VELOX_UNSUPPORTED(
+          "group window aggregation requires a TIMESTAMP or BIGINT rowtime column, got {}",
+          rowtimeColumn.type()->toString());
+  }
+
+  // Per-aggregate arguments, shared by every row of the batch.
+  std::vector<std::vector<VectorPtr>> aggregateArgs;
+  aggregateArgs.reserve(windowAggsHandler_->aggregates().size());
+  for (const auto& aggregate : windowAggsHandler_->aggregates()) {
+    aggregateArgs.push_back(
+        windowAggsHandler_->aggregateArgs(aggregate, inputVector));
+  }
+
+  // Pass 1 (per row): window assignment, merging and the lateness filter.
+  // Only the assignment is recorded here; accumulator rows are resolved
+  // after the whole batch is assigned, because a later merge in the batch
+  // retires the state window an earlier row was assigned to.
+  std::vector<const LogicalKey*> rowKeys(numRows, nullptr);
+  std::vector<TimeWindow> rowActualWindows(numRows);
+  SelectivityVector assigned(numRows, false);
+  for (vector_size_t row = 0; row < numRows; ++row) {
+    const auto& key = keySelector_->keys()[row];
+    currentKey_.emplace(key);
+    const auto stateWindows =
+        windowFunction_->assignStateNamespace(key, nullptr, rowtimes[row]);
+    const auto actualWindows =
+        windowFunction_->assignActualWindows(nullptr, rowtimes[row]);
+    if (actualWindows.empty()) {
+      ++numLateRecordsDropped_;
+      continue;
+    }
+    VELOX_CHECK_EQ(
+        stateWindows.size(),
+        actualWindows.size(),
+        "group window aggregation: the state windows and the actual windows of "
+        "a row must have the same count");
+    rowKeys[row] = &key;
+    rowActualWindows[row] = actualWindows[0];
+    assigned.setValid(row, true);
+  }
+  assigned.updateBounds();
+
+  // Pass 2 (batch): every merge of the batch has landed. A merge can re-point
+  // an earlier row's window to another state window, so the accumulator row
+  // is resolved through the mapping by the row's actual window here, never
+  // from a state window recorded in pass 1. The whole batch is then
+  // accumulated with one multi-group call per aggregate.
+  std::vector<TimeWindow> owningWindows(numRows);
+  if (assigned.hasSelections()) {
+    std::vector<char*> groups(numRows, nullptr);
+    assigned.applyToSelected([&](vector_size_t row) {
+      currentKey_.emplace(*rowKeys[row]);
+      groups[row] = windowFunction_->getOrCreateAggregateAccumulator(
+          *rowKeys[row], rowActualWindows[row], owningWindows[row]);
+    });
+    for (size_t a = 0; a < windowAggsHandler_->aggregates().size(); ++a) {
+      windowAggsHandler_->aggregates()[a].function->addRawInput(
+          groups.data(), assigned, aggregateArgs[a], false);
     }
   }
 
-  input_.reset();
+  // Pass 3 (per row): the trigger sees the window the row ended up in, as
+  // in Flink. Several rows can share a window; registering its timers again
+  // is a no-op in the timer service.
+  assigned.applyToSelected([&](vector_size_t row) {
+    const auto& key = *rowKeys[row];
+    currentKey_.emplace(key);
+    TimeWindow window = owningWindows[row];
+    if (triggerContext_->onElement(
+            key, nullptr, window.maxTimestamp(), window)) {
+      emitWindowResult(key, window);
+    }
+    registerCleanupTimer(key, window);
+  });
+
+  // Batch boundary: reclaim key rows no state entry references; drop the
+  // in-flight window cache (its keys are row views that must not outlive
+  // the batch - the mapping state reloads on the next access).
+  windowFunction_->clearCache();
+  keyedBackend_->reclaim();
+}
+
+void GroupWindowAggregator::processWatermark(int64_t timestamp) {
+  // isWindowLate and the trigger decisions read the operator-held
+  // watermark; advance it before the timers pop.
+  lastWatermark_ = timestamp;
+  if (windowTimerService_) {
+    windowTimerService_->advanceWatermark(timestamp);
+  }
+  StatefulOperator::processWatermark(timestamp);
 }
 
 void GroupWindowAggregator::onEventTime(
-    std::shared_ptr<TimerHeapInternalTimer<int64_t, TimeWindow>> timer) {
-  windowContext_->setCurrentKey(timer->key());
-  if (triggerContext_->onEventTime(timer->ns(), timer->timestamp())) {
-    // Fire the window and emit result.
-    emitWindowResult(timer->key(), timer->ns());
+    std::shared_ptr<TimerHeapInternalTimer<LogicalKey, TimeWindow>> timer) {
+  currentKey_.emplace(timer->key());
+  const TimeWindow window = timer->ns();
+  const int64_t time = timer->timestamp();
+  // Runs under the timer service's queue lock: re-entering the queue for
+  // any other registration would deadlock (see inTimerCallback_). The guard
+  // clears both marks on scope exit, so an exception thrown by the emission
+  // or the cleanup leaves the operator in the not-in-callback state.
+  inTimerCallback_ = true;
+  firedTimer_ = std::move(timer);
+  struct CallbackScope {
+    GroupWindowAggregator& owner;
+    ~CallbackScope() {
+      owner.firedTimer_ = nullptr;
+      owner.inTimerCallback_ = false;
+    }
+  } callbackScope{*this};
+  if (triggerContext_->onEventTime(window, time)) {
+    emitWindowResult(firedTimer_->key(), window);
   }
-
   if (windowAssigner_->isEventTime()) {
-    windowFunction_->cleanWindowIfNeeded(timer->ns(), timer->timestamp());
-  }
-  auto output = windowState_->value(timer->key(), timer->ns());
-  windowState_->remove(timer->key(), timer->ns());
-  pushOutput(
-      std::make_shared<StreamRecord>(getPlanNodeId(), std::move(output)));
-}
-
-void GroupWindowAggregator::close() {
-  StatefulOperator::close();
-  input_.reset();
-  // State members are created in initializeState(), which fails fast when the
-  // operator has no state handler; they can be null at close time.
-  if (windowFunction_) {
-    windowFunction_->close();
-  }
-  if (windowState_) {
-    windowState_->clear();
+    // At allowedLateness = 0 the fire and cleanup timers are the same
+    // registration and dedup into this one pop.
+    windowFunction_->cleanWindowIfNeeded(window, time);
   }
 }
 
 void GroupWindowAggregator::registerCleanupTimer(
-    uint32_t key,
+    const LogicalKey& key,
     TimeWindow window) {
   int64_t cleanupTime = TimeWindowUtil::toEpochMillsForTimer(
       TimeWindowUtil::cleanupTime(
-          window.maxTimestamp(), allowedLateness_, isEventTime_),
-      shiftTimeZone_);
+          window.maxTimestamp(),
+          node_->allowedLateness(),
+          node_->isEventTime()),
+      0);
   if (cleanupTime == INT64_MAX) {
     // Do not set a GC timer for "end of time".
     return;
@@ -179,200 +345,310 @@ void GroupWindowAggregator::registerCleanupTimer(
   }
 }
 
-void GroupWindowAggregator::emitWindowResult(uint32_t key, TimeWindow window) {
-  windowFunction_->prepareAggregateAccumulatorForEmit(key, window);
-  RowVectorPtr acc = windowAggregator_->getAccumulators();
-  RowVectorPtr aggResult = windowAggregator_->getValue(window);
-  if (produceUpdates_) {
-    // TODO: support it.
-  } else {
-    // TODO: use recordCounter_
-    // if (!recordCounter_.recordCountIsZero(acc)) {
-    if (acc) {
-      // send INSERT
-      pushOutput(std::make_shared<StreamRecord>(
-          getPlanNodeId(), std::move(aggResult)));
-    }
-    // if the counter is zero, no need to send accumulate
-    // there is no possible skip `if` branch when `produceUpdates` is false
+void GroupWindowAggregator::emitWindowResult(
+    const LogicalKey& key,
+    TimeWindow window) {
+  // The row assembly assumes the conventional output layout: keys, then
+  // aggregates, then the window property columns at the tail. The planner
+  // always produces it; a hand-built node with another order would emit
+  // columns that disagree with the declared output type.
+  const auto& outputType = node_->outputType();
+  const int32_t numKeys =
+      static_cast<int32_t>(node_->stateKeySpec()->keyChannels().size());
+  const int32_t numAggs =
+      static_cast<int32_t>(windowAggsHandler_->aggregates().size());
+  const int32_t windowStartIndex = node_->windowStartIndex();
+  const int32_t windowEndIndex = node_->windowEndIndex();
+  VELOX_CHECK(
+      (windowStartIndex == -1 || windowStartIndex == numKeys + numAggs) &&
+          (windowEndIndex == -1 || windowEndIndex == numKeys + numAggs ||
+           windowEndIndex == numKeys + numAggs + 1),
+      "group window aggregation expects the window property columns at the "
+      "output tail (keys, aggregates, then window start / end and the time "
+      "attributes), got "
+      "windowStartIndex={}, windowEndIndex={}, numKeys={}, numAggs={}",
+      windowStartIndex,
+      windowEndIndex,
+      numKeys,
+      numAggs);
+
+  // An empty window (no state entry) emits nothing.
+  char* stateRow =
+      windowFunction_->prepareAggregateAccumulatorForEmit(key, window);
+  if (stateRow == nullptr) {
+    return;
   }
+
+  std::vector<VectorPtr> children;
+  children.reserve(outputType->size());
+
+  if (numKeys > 0) {
+    const std::array<LogicalKey, 1> keys{key};
+    const std::array<vector_size_t, 1> rowNumbers{0};
+    for (int32_t k = 0; k < numKeys; ++k) {
+      VectorPtr keyColumn =
+          BaseVector::create(outputType->childAt(k), 1, memoryPool());
+      keySelector_->extractKeyColumn(keys, rowNumbers, k, 0, keyColumn);
+      children.push_back(std::move(keyColumn));
+    }
+  }
+
+  std::vector<char*> stateRows{stateRow};
+  std::vector<VectorPtr> values;
+  windowAggsHandler_->extractValues(stateRows, values);
+  for (size_t a = 0; a < windowAggsHandler_->aggregates().size(); ++a) {
+    children.push_back(std::move(values[a]));
+  }
+
+  // The planner orders the window property columns [start, end, rowtime,
+  // proctime] (WindowPropertiesRule). Flink fills rowtime with the window's
+  // maxTimestamp and leaves proctime null; the emission must cover every
+  // declared column because the Java bridge slices rowType.size() children
+  // off the emitted row.
+  int32_t timeAttributeOrdinal = 0;
+  for (int32_t c = numKeys + numAggs; c < outputType->size(); ++c) {
+    VectorPtr column =
+        BaseVector::create(outputType->childAt(c), 1, memoryPool());
+    if (c == windowStartIndex || c == windowEndIndex) {
+      fillWindowPropertyMillis(
+          column, c == windowStartIndex ? window.start() : window.end());
+    } else if (timeAttributeOrdinal == 0) {
+      fillWindowPropertyMillis(column, window.maxTimestamp());
+      ++timeAttributeOrdinal;
+    } else if (timeAttributeOrdinal == 1) {
+      column->setNull(0, true);
+      ++timeAttributeOrdinal;
+    } else {
+      VELOX_UNSUPPORTED(
+          "group window aggregation cannot emit more time attribute columns "
+          "than [rowtime, proctime] at column {}",
+          c);
+    }
+    children.push_back(std::move(column));
+  }
+
+  auto output = std::make_shared<RowVector>(
+      memoryPool(), outputType, BufferPtr(nullptr), 1, std::move(children));
+  // Default EMIT strategy: every emission is an INSERT.
+  pushOutput(
+      std::make_shared<StreamRecord>(getPlanNodeId(), std::move(output)));
 }
 
-GroupWindowAggregator::WindowTriggerContext::WindowTriggerContext(
-    std::shared_ptr<WindowTrigger> trigger,
-    std::shared_ptr<InternalTimerService<int64_t, TimeWindow>>
-        internalTimerService,
-    int shiftTimeZone)
-    : trigger_(std::move(trigger)),
-      internalTimerService_(std::move(internalTimerService)),
-      shiftTimeZone_(shiftTimeZone) {}
+void GroupWindowAggregator::close() {
+  // Reverse construction order: the state handles capture this operator
+  // and the handler through their descriptor closures, so they go first.
+  windowFunction_.reset();
+  state_.reset();
+  mappingState_.reset();
+  if (windowTimerService_) {
+    windowTimerService_->close();
+    windowTimerService_.reset();
+  }
+  triggerContext_.reset();
+  windowContext_.reset();
+  trigger_.reset();
+  windowAssigner_.reset();
+  keyedBackend_.reset();
+  keySelector_.reset();
+  StatefulOperator::close();
+}
 
 void GroupWindowAggregator::WindowTriggerContext::open() {
-  trigger_->open(shared_from_this());
+  owner_->trigger_->open(shared_from_this());
 }
 
 bool GroupWindowAggregator::WindowTriggerContext::onElement(
-    uint32_t key,
+    const LogicalKey& key,
     RowVectorPtr row,
     int64_t timestamp,
     TimeWindow window) {
-  return trigger_->onElement(key, row, timestamp, window);
+  return owner_->trigger_->onElement(key, std::move(row), timestamp, window);
 }
 
 bool GroupWindowAggregator::WindowTriggerContext::onProcessingTime(
     TimeWindow window,
     int64_t time) {
-  return trigger_->onProcessingTime(window, time);
+  return owner_->trigger_->onProcessingTime(window, time);
 }
 
 bool GroupWindowAggregator::WindowTriggerContext::onEventTime(
     TimeWindow window,
     int64_t time) {
-  return trigger_->onEventTime(window, time);
+  return owner_->trigger_->onEventTime(window, time);
 }
 
 void GroupWindowAggregator::WindowTriggerContext::onMerge(
-    uint32_t key,
+    const LogicalKey& key,
     TimeWindow window) {
-  trigger_->onMerge(key, window, nullptr);
+  owner_->trigger_->onMerge(key, window, nullptr);
 }
 
 int64_t
 GroupWindowAggregator::WindowTriggerContext::getCurrentProcessingTime() {
-  return internalTimerService_->currentProcessingTime();
+  return TimeWindowUtil::getCurrentProcessingTime();
 }
 
 int64_t GroupWindowAggregator::WindowTriggerContext::getCurrentWatermark() {
-  return internalTimerService_->currentWatermark();
+  // The timer service's currentWatermark is the earliest pending timer,
+  // not the watermark; the operator-held one is the real watermark.
+  return owner_->lastWatermark_;
 }
 
 void GroupWindowAggregator::WindowTriggerContext::registerProcessingTimeTimer(
-    uint32_t key,
+    const LogicalKey& key,
     TimeWindow window,
     int64_t time) {
-  internalTimerService_->registerProcessingTimeTimer(key, window, time);
+  // Processing-time timers are not supported yet; they arrive with the
+  // processing-time windows.
+  VELOX_UNSUPPORTED(
+      "group window aggregation does not support processing-time timers");
 }
 
 void GroupWindowAggregator::WindowTriggerContext::registerEventTimeTimer(
-    uint32_t key,
+    const LogicalKey& key,
     TimeWindow window,
     int64_t time) {
-  internalTimerService_->registerEventTimeTimer(key, window, time);
+  // Re-entrant registration during the onEventTime callback would deadlock
+  // the queue lock (see inTimerCallback_).
+  VELOX_CHECK(
+      !owner_->inTimerCallback_,
+      "registering a timer inside onEventTime would deadlock the timer queue");
+  owner_->windowTimerService_->registerEventTimeTimer(
+      LogicalKey(key), window, time);
 }
 
 void GroupWindowAggregator::WindowTriggerContext::deleteProcessingTimeTimer(
-    uint32_t key,
+    const LogicalKey& key,
     TimeWindow window,
     int64_t time) {
-  internalTimerService_->deleteProcessingTimeTimer(key, window, time);
+  VELOX_UNSUPPORTED(
+      "group window aggregation does not support processing-time timers");
 }
 
 void GroupWindowAggregator::WindowTriggerContext::deleteEventTimeTimer(
-    uint32_t key,
+    const LogicalKey& key,
     TimeWindow window,
     int64_t time) {
-  internalTimerService_->deleteEventTimeTimer(key, window, time);
+  if (owner_->inTimerCallback_) {
+    // Deleting the fired registration itself is the expected no-op from
+    // the cleanup chain; any other re-entrant delete is a bug and fails
+    // loud instead of silently dropping a live timer.
+    VELOX_CHECK_NOT_NULL(
+        owner_->firedTimer_,
+        "the fired timer is not tracked inside onEventTime");
+    const auto& fired = *owner_->firedTimer_;
+    VELOX_CHECK(
+        fired.key().equals(key) && fired.ns() == window &&
+            fired.timestamp() == time,
+        "deleting a timer other than the fired one inside onEventTime would "
+        "deadlock the timer queue: ({}, {})",
+        window.toString(),
+        time);
+    return;
+  }
+  owner_->windowTimerService_->deleteEventTimeTimer(
+      LogicalKey(key), window, time);
 }
 
 int GroupWindowAggregator::WindowTriggerContext::getShiftTimeZone() {
-  return shiftTimeZone_;
+  return 0; // The TIMESTAMP_LTZ zone shift is not supported yet.
 }
 
 void GroupWindowAggregator::WindowTriggerContext::clear(
-    uint32_t key,
+    const LogicalKey& key,
     TimeWindow window) {
-  trigger_->clear(key, window);
+  owner_->trigger_->clear(key, window);
 }
 
 StatePtr GroupWindowAggregator::WindowTriggerContext::getPartitionedState(
-    StateDescriptor& stateDescriptor) {
-  // TODO: implement this method when necessary.
-  VELOX_NYI();
+    StateDescriptor& /*stateDescriptor*/) {
+  // The pre-generic stateHandler plane is gone; trigger-side state arrives
+  // with the EMIT strategies.
+  VELOX_NYI("trigger partitioned state is not supported");
 }
 
 void GroupWindowAggregator::WindowTriggerContext::mergePartitionedState(
-    StateDescriptor& stateDescriptor) {
-  // TODO: implement this method when necessary.
-  VELOX_NYI();
+    StateDescriptor& /*stateDescriptor*/) {
+  VELOX_NYI("trigger partitioned state is not supported");
 }
 
-WindowContext::WindowContext(
-    GroupWindowAggsHandler* windowAggregator,
-    std::shared_ptr<ValueState<uint32_t, TimeWindow, RowVectorPtr>> windowState,
-    std::shared_ptr<InternalTimerService<int64_t, TimeWindow>> timerService,
-    std::shared_ptr<TriggerContext> triggerContext,
-    std::shared_ptr<StreamOperatorStateHandler> stateHandler,
-    int shiftTimeZone,
-    bool isEventTime,
-    int64_t allowedLateness)
-    : windowAggregator_(windowAggregator),
-      windowState_(std::move(windowState)),
-      timerService_(std::move(timerService)),
-      triggerContext_(std::move(triggerContext)),
-      stateHandler_(std::move(stateHandler)),
-      shiftTimeZone_(shiftTimeZone),
-      isEventTime_(isEventTime),
-      allowedLateness_(allowedLateness) {}
-
-StatePtr WindowContext::getPartitionedState(StateDescriptor& stateDescriptor) {
-  return stateHandler_->getGroupMapState(stateDescriptor);
+const LogicalKey& GroupWindowAggregator::WindowContext::currentKey() {
+  VELOX_CHECK(
+      owner_->currentKey_.has_value(),
+      "the window context is used before a key is set");
+  return *owner_->currentKey_;
 }
 
-int64_t WindowContext::currentProcessingTime() {
-  return timerService_->currentProcessingTime();
+int64_t GroupWindowAggregator::WindowContext::currentProcessingTime() {
+  return TimeWindowUtil::getCurrentProcessingTime();
 }
 
-int64_t WindowContext::currentWatermark() {
-  return timerService_->currentWatermark();
+int64_t GroupWindowAggregator::WindowContext::currentWatermark() {
+  return owner_->lastWatermark_;
 }
 
-int WindowContext::getShiftTimeZone() {
-  return shiftTimeZone_;
+int GroupWindowAggregator::WindowContext::getShiftTimeZone() {
+  return 0; // The TIMESTAMP_LTZ zone shift is not supported yet.
 }
 
-RowVectorPtr WindowContext::getWindowAccumulators(TimeWindow window) {
-  return windowState_->value(currentKey_, window);
-}
-
-void WindowContext::setWindowAccumulators(TimeWindow window, RowVectorPtr acc) {
-  windowState_->update(currentKey_, window, acc);
-}
-
-void WindowContext::clearWindowState(TimeWindow window) {
-  windowState_->remove(currentKey_, window);
-  windowAggregator_->cleanup(window);
-}
-
-void WindowContext::clearPreviousState(TimeWindow window) {
-  if (previousWindowState_ != nullptr) {
-    previousWindowState_->remove(currentKey_, window);
+char* GroupWindowAggregator::WindowContext::getWindowAccumulators(
+    TimeWindow window) {
+  // The state exposes no read-only lookup; a miss materializes a row. Roll
+  // that back so a window without an accumulator stays without one.
+  const auto& key = currentKey();
+  char* row = nullptr;
+  bool created = false;
+  owner_->state_->rows({&key, 1}, TimeWindow(window), &row, &created);
+  if (created) {
+    owner_->state_->remove(key, TimeWindow(window));
+    return nullptr;
   }
+  return row;
 }
 
-void WindowContext::clearTrigger(TimeWindow window) {
-  triggerContext_->clear(currentKey_, window);
+char* GroupWindowAggregator::WindowContext::getOrCreateWindowAccumulators(
+    TimeWindow window) {
+  return owner_->state_->row(currentKey(), TimeWindow(window));
 }
 
-void WindowContext::deleteCleanupTimer(TimeWindow window) {
+void GroupWindowAggregator::WindowContext::clearWindowState(TimeWindow window) {
+  owner_->state_->remove(currentKey(), TimeWindow(window));
+}
+
+void GroupWindowAggregator::WindowContext::clearPreviousState(
+    TimeWindow /*window*/) {
+  // Previous state is disabled in session windows.
+}
+
+void GroupWindowAggregator::WindowContext::clearTrigger(TimeWindow window) {
+  owner_->triggerContext_->clear(currentKey(), window);
+}
+
+void GroupWindowAggregator::WindowContext::onMerge(
+    TimeWindow newWindow,
+    std::vector<TimeWindow>& /*mergedWindows*/) {
+  owner_->triggerContext_->onMerge(currentKey(), newWindow);
+}
+
+void GroupWindowAggregator::WindowContext::deleteCleanupTimer(
+    TimeWindow window) {
   int64_t cleanupTime = TimeWindowUtil::toEpochMillsForTimer(
       TimeWindowUtil::cleanupTime(
-          window.maxTimestamp(), allowedLateness_, isEventTime_),
-      shiftTimeZone_);
+          window.maxTimestamp(),
+          owner_->node_->allowedLateness(),
+          owner_->windowAssigner_->isEventTime()),
+      getShiftTimeZone());
   if (cleanupTime == INT64_MAX) {
     // no need to clean up because we didn't set one
     return;
   }
-  if (isEventTime_) {
-    triggerContext_->deleteEventTimeTimer(currentKey_, window, cleanupTime);
+  if (owner_->windowAssigner_->isEventTime()) {
+    owner_->triggerContext_->deleteEventTimeTimer(
+        currentKey(), window, cleanupTime);
   } else {
-    triggerContext_->deleteProcessingTimeTimer(
-        currentKey_, window, cleanupTime);
+    owner_->triggerContext_->deleteProcessingTimeTimer(
+        currentKey(), window, cleanupTime);
   }
 }
 
-void WindowContext::onMerge(
-    TimeWindow newWindow,
-    std::vector<TimeWindow>& mergedWindows) {
-  triggerContext_->onMerge(currentKey_, newWindow);
-}
 } // namespace facebook::velox::stateful

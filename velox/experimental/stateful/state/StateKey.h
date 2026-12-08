@@ -147,10 +147,10 @@ class RowContainerStateKey : public StateKey {
   }
 
  private:
-  const RowContainerKeySchema* schema_;
+  RowContainerKeySchema const* schema_;
   const char* row_;
-  const uint64_t hash_;
-  const uint32_t keyGroup_;
+  uint64_t hash_;
+  uint32_t keyGroup_;
 };
 
 inline bool RowContainerStateKey::equals(const StateKey& other) const {

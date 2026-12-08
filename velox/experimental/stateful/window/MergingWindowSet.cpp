@@ -22,32 +22,36 @@ namespace facebook::velox::stateful {
 
 MergingWindowSet::MergingWindowSet(
     std::shared_ptr<MergingWindowAssigner> windowAssigner,
-    std::shared_ptr<MapState<uint32_t, int, TimeWindow, TimeWindow>> mapping)
+    std::shared_ptr<SessionWindowMappingState> mapping)
     : windowAssigner_(std::move(windowAssigner)),
       mapping_(std::move(mapping)),
       cachedSortedWindows_(MAPPING_CACHE_SIZE) {}
 
-void MergingWindowSet::initializeCache(uint32_t key) {
+void MergingWindowSet::initializeCache(const LogicalKey& key) {
   auto sortedWindowsItr = cachedSortedWindows_.find(key);
   if (sortedWindowsItr == cachedSortedWindows_.end()) {
-    sortedWindows_ = std::set<TimeWindow>();
-    std::map<TimeWindow, TimeWindow> keyValues = mapping_->entries(key, 0);
+    auto windows = std::make_shared<std::set<TimeWindow>>();
+    std::map<TimeWindow, TimeWindow> keyValues =
+        mapping_->entries(key, VoidNamespace::instance());
     for (auto [windowKey, value] : keyValues) {
-      sortedWindows_.insert(windowKey);
+      windows->insert(windowKey);
     }
-    cachedSortedWindows_.set(key, sortedWindows_);
+    cachedSortedWindows_.set(key, windows);
+    sortedWindows_ = std::move(windows);
   } else {
-    // if the cache is not empty, we can use the cached sorted windows
+    // Share the cached set instead of copying it: pass 1 and pass 2 of a
+    // batch call this once per row, so a copy here would make the batch cost
+    // grow with rows x windows.
     sortedWindows_ = sortedWindowsItr->second;
   }
 }
 
 TimeWindow MergingWindowSet::addWindow(
-    uint32_t key,
+    const LogicalKey& key,
     TimeWindow newWindow,
     std::shared_ptr<MergingFunction> mergeFunction) {
   MergeResultCollector collector;
-  windowAssigner_->mergeWindows(newWindow, sortedWindows_, collector);
+  windowAssigner_->mergeWindows(newWindow, *sortedWindows_, collector);
 
   TimeWindow resultWindow = newWindow;
   bool isNewWindowMerged = false;
@@ -69,15 +73,21 @@ TimeWindow MergingWindowSet::addWindow(
     // pick any of the merged windows and choose that window's state window
     // as the state window for the merge result. Every merged window comes
     // from the sorted window set, whose windows always have a mapping entry.
-    TimeWindow mergedStateNamespace =
-        mapping_->get(key, 0, *mergedWindows.begin()).value();
+    auto mergedStateNamespaceOpt =
+        mapping_->get(key, VoidNamespace::instance(), *mergedWindows.begin());
+    VELOX_CHECK(
+        mergedStateNamespaceOpt.has_value(),
+        "merge-state window lookup missed for window {}",
+        mergedWindows.begin()->toString());
+    TimeWindow mergedStateNamespace = *mergedStateNamespaceOpt;
 
     // figure out the state windows that we are merging
     std::vector<TimeWindow> mergedStateWindows;
-    for (TimeWindow mergedWindow : mergedWindows) {
-      if (auto res = mapping_->get(key, 0, mergedWindow)) {
-        mapping_->remove(key, 0, mergedWindow);
-        sortedWindows_.erase(mergedWindow);
+    for (const TimeWindow& mergedWindow : mergedWindows) {
+      if (auto res =
+              mapping_->get(key, VoidNamespace::instance(), mergedWindow)) {
+        mapping_->remove(key, VoidNamespace::instance(), mergedWindow);
+        sortedWindows_->erase(mergedWindow);
         // don't put the target state window into the merged windows
         if (!(*res == mergedStateNamespace)) {
           mergedStateWindows.push_back(*res);
@@ -85,8 +95,9 @@ TimeWindow MergingWindowSet::addWindow(
       }
     }
 
-    mapping_->put(key, 0, mergeResult, mergedStateNamespace);
-    sortedWindows_.insert(mergeResult);
+    mapping_->put(
+        key, VoidNamespace::instance(), mergeResult, mergedStateNamespace);
+    sortedWindows_->insert(mergeResult);
 
     // don't merge the new window itself, it never had any state associated with
     // it i.e. if we are only merging one pre-existing window into itself
@@ -101,29 +112,63 @@ TimeWindow MergingWindowSet::addWindow(
   // the new window created a new, self-contained window without merging
   if (collector.mergeResults().empty() ||
       (resultWindow == newWindow && !isNewWindowMerged)) {
-    mapping_->put(key, 0, resultWindow, resultWindow);
-    sortedWindows_.insert(resultWindow);
+    mapping_->put(key, VoidNamespace::instance(), resultWindow, resultWindow);
+    sortedWindows_->insert(resultWindow);
   }
 
   return resultWindow;
 }
 
-TimeWindow MergingWindowSet::getStateWindow(uint32_t key, TimeWindow window) {
+TimeWindow MergingWindowSet::getStateWindow(
+    const LogicalKey& key,
+    TimeWindow window) {
   // Callers pass windows that addWindow just mapped, so a miss here is a
   // bookkeeping bug, not an expected miss.
-  return mapping_->get(key, 0, window).value();
+  auto result = mapping_->get(key, VoidNamespace::instance(), window);
+  VELOX_CHECK(
+      result.has_value(),
+      "state window lookup missed for window {}",
+      window.toString());
+  return *result;
 }
 
-void MergingWindowSet::retireWindow(uint32_t key, TimeWindow window) {
-  mapping_->remove(key, 0, window);
+TimeWindow MergingWindowSet::getInFlightWindowIntersecting(
+    const LogicalKey& key,
+    TimeWindow window) {
+  initializeCache(key);
+  // The in-flight windows are sorted by start and pairwise disjoint, so the
+  // one intersecting 'window' is either the last window starting before it
+  // or the first window starting at or after it.
+  auto it = sortedWindows_->lower_bound(window);
+  if (it != sortedWindows_->end() && it->intersects(window)) {
+    return *it;
+  }
+  if (it != sortedWindows_->begin()) {
+    --it;
+    if (it->intersects(window)) {
+      return *it;
+    }
+  }
+  VELOX_FAIL("no in-flight window intersects {}", window.toString());
+}
+
+void MergingWindowSet::retireWindow(const LogicalKey& key, TimeWindow window) {
+  mapping_->remove(key, VoidNamespace::instance(), window);
   VELOX_CHECK(
-      sortedWindows_.erase(window),
+      sortedWindows_->erase(window),
       "Window " + window.toString() + " is not in in-flight window set.");
 }
 
-void MergingWindowSet::close() {
+void MergingWindowSet::clearCache() {
   cachedSortedWindows_.clear();
-  sortedWindows_.clear();
+  sortedWindows_.reset();
+}
+
+void MergingWindowSet::close() {
+  clearCache();
+  // Not reached today (the operator destroys windowFunction_ without
+  // calling close()); the clear() would wipe every key's window mapping,
+  // so per-window retireWindow() remains the only removal path.
   mapping_->clear();
 }
 
@@ -133,7 +178,7 @@ MergingFunction::MergingFunction(
     int64_t allowedLateness,
     bool isEventTime)
     : accMergingConsumer_(std::move(accMergingConsumer)),
-      ctx_(ctx),
+      ctx_(std::move(ctx)),
       allowedLateness_(allowedLateness),
       isEventTime_(isEventTime) {}
 
@@ -144,6 +189,9 @@ void MergingFunction::merge(
     std::vector<TimeWindow>& stateWindowsToBeMerged) {
   int64_t mergeResultMaxTs = TimeWindowUtil::toEpochMillsForTimer(
       mergeResult.maxTimestamp(), ctx_->getShiftTimeZone());
+  // The merge guard is a fail-loud VELOX_CHECK: a merging window may not
+  // become earlier than the current watermark - same observable behavior as
+  // Flink's UnsupportedOperationException.
   VELOX_CHECK(
       !(isEventTime_ &&
         mergeResultMaxTs + allowedLateness_ <= ctx_->currentWatermark()),
@@ -165,7 +213,7 @@ void MergingFunction::merge(
   ctx_->onMerge(mergeResult, stateWindowsToBeMerged);
 
   // clear registered timers
-  for (TimeWindow m : mergedWindows) {
+  for (const TimeWindow& m : mergedWindows) {
     ctx_->clearTrigger(m);
     ctx_->deleteCleanupTimer(m);
   }
