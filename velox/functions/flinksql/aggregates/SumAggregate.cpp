@@ -336,14 +336,21 @@ void registerSumAggregate(
           const TypePtr& resultType,
           const core::QueryConfig& /*config*/)
           -> std::unique_ptr<exec::Aggregate> {
-        if (!exec::isRawInput(step)) {
-          VELOX_USER_FAIL(
-              "{} does not support partial-to-final aggregation steps yet",
-              name);
-        }
         VELOX_CHECK_EQ(
             argTypes.size(), 1, "{} takes exactly one argument", name);
-        const auto& inputType = argTypes[0];
+        auto inputType = argTypes[0];
+        if (!exec::isRawInput(step)) {
+          VELOX_USER_CHECK(
+              inputType->isRow() && inputType->asRow().size() == 2 &&
+                  inputType->childAt(1)->kind() == TypeKind::BIGINT,
+              "{} intermediate type must be row(sum,bigint), got {}",
+              name,
+              inputType->toString());
+          // Non-raw steps consume the intermediate sum type. For DECIMAL it
+          // is already DECIMAL(38,s), so the long-decimal instantiation below
+          // is valid without the original short-decimal input type.
+          inputType = inputType->childAt(0);
+        }
         switch (inputType->kind()) {
           case TypeKind::TINYINT:
             return std::make_unique<SumAggregate<int8_t, int8_t>>(resultType);
