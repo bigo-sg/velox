@@ -42,3 +42,10 @@ target_link_libraries(
   GTest::gtest
   GTest::gtest_main
   GTest::gmock)
+
+if(${VELOX_ENABLE_AGGREGATES})
+  target_sources(velox_functions_flinksql_test PRIVATE CountAggregationTest.cpp)
+  target_link_libraries(
+    velox_functions_flinksql_test velox_functions_flink_aggregates
+    velox_functions_aggregates_test_lib)
+endif()
