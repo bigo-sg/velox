@@ -126,6 +126,63 @@ TEST_F(SumAggregationTest, nullsEmptyAndGrouped) {
            makeNullableFlatVector<int64_t>({5, std::optional<int64_t>()})}));
 }
 
+TEST_F(SumAggregationTest, filterRejectsAllRows) {
+  const auto globalInput = makeRowVector(
+      {makeFlatVector<int64_t>({10, 20, 30}),
+       makeFlatVector<bool>({false, false, false})});
+  const auto globalExpected =
+      makeRowVector({makeNullableFlatVector<int64_t>({std::nullopt})});
+
+  auto plan = PlanBuilder()
+                  .values({globalInput})
+                  .singleAggregation({}, {"sum(c0)"}, {"c1"})
+                  .planNode();
+  AssertQueryBuilder(plan).assertResults(globalExpected);
+
+  plan = PlanBuilder()
+             .values({globalInput})
+             .partialAggregation({}, {"sum(c0)"}, {"c1"})
+             .finalAggregation()
+             .planNode();
+  AssertQueryBuilder(plan).assertResults(globalExpected);
+
+  const auto groupedInput = makeRowVector(
+      {makeFlatVector<int64_t>({0, 0, 1, 1}),
+       makeFlatVector<int64_t>({10, 20, 30, 40}),
+       makeFlatVector<bool>({false, false, true, false})});
+  const auto groupedExpected = makeRowVector(
+      {makeFlatVector<int64_t>({0, 1}),
+       makeNullableFlatVector<int64_t>({std::nullopt, 30})});
+
+  plan = PlanBuilder()
+             .values({groupedInput})
+             .singleAggregation({"c0"}, {"sum(c1)"}, {"c2"})
+             .planNode();
+  AssertQueryBuilder(plan).assertResults(groupedExpected);
+
+  plan = PlanBuilder()
+             .values({groupedInput})
+             .partialAggregation({"c0"}, {"sum(c1)"}, {"c2"})
+             .finalAggregation()
+             .planNode();
+  AssertQueryBuilder(plan).assertResults(groupedExpected);
+}
+
+TEST_F(SumAggregationTest, emptyInputWithGroupByProducesNoGroups) {
+  const auto input = makeRowVector(
+      {makeFlatVector<int64_t>(std::vector<int64_t>{}),
+       makeFlatVector<int64_t>(std::vector<int64_t>{})});
+  const auto expected = makeRowVector(
+      {makeFlatVector<int64_t>(std::vector<int64_t>{}),
+       makeNullableFlatVector<int64_t>(std::vector<std::optional<int64_t>>{})});
+
+  auto plan = PlanBuilder()
+                  .values({input})
+                  .singleAggregation({"c0"}, {"sum(c1)"})
+                  .planNode();
+  AssertQueryBuilder(plan).assertResults(expected);
+}
+
 TEST_F(SumAggregationTest, floatingPointUsesFlinkResultType) {
   constexpr float kValue = 0.1F;
   float expected = 0;
@@ -248,6 +305,46 @@ TEST_F(SumAggregationTest, streamingAccumulatorRoundTrip) {
       {makeNullableFlatVector<int64_t>({-50}, DECIMAL(10, 2))});
   velox::test::assertEqualVectors(
       makeFlatVector(std::vector<int128_t>{250}, DECIMAL(38, 2)), result);
+}
+
+TEST_F(SumAggregationTest, nonRawFactoryAndCompanions) {
+  const auto intermediate = makeRowVector({makeRowVector(
+      {makeFlatVector<int64_t>({5, 7}), makeFlatVector<int64_t>({1, 1})})});
+  const auto expected =
+      makeRowVector({makeFlatVector<int64_t>(std::vector<int64_t>{12})});
+
+  auto plan = PlanBuilder()
+                  .values({intermediate})
+                  .singleAggregation({}, {"sum_merge_extract(c0)"})
+                  .planNode();
+  AssertQueryBuilder(plan).assertResults(expected);
+
+  plan = PlanBuilder()
+             .values({intermediate})
+             .singleAggregation({}, {"sum_merge(c0)"})
+             .project({"sum_extract(a0)"})
+             .planNode();
+  AssertQueryBuilder(plan).assertResults(expected);
+
+  const auto negative = makeRowVector({makeRowVector(
+      {makeFlatVector<int64_t>(std::vector<int64_t>{-3}),
+       makeFlatVector<int64_t>(std::vector<int64_t>{-1})})});
+  plan = PlanBuilder()
+             .values({negative})
+             .singleAggregation({}, {"sum_merge_extract(c0)"})
+             .planNode();
+  AssertQueryBuilder(plan).assertResults(
+      makeRowVector({makeFlatVector<int64_t>(std::vector<int64_t>{-3})}));
+
+  const auto decimalIntermediate = makeRowVector({makeRowVector(
+      {makeFlatVector(std::vector<int128_t>{100, 200}, DECIMAL(38, 2)),
+       makeFlatVector<int64_t>({1, 1})})});
+  plan = PlanBuilder()
+             .values({decimalIntermediate})
+             .singleAggregation({}, {"sum_merge_extract(c0)"})
+             .planNode();
+  AssertQueryBuilder(plan).assertResults(makeRowVector(
+      {makeFlatVector(std::vector<int128_t>{300}, DECIMAL(38, 2))}));
 }
 
 } // namespace
