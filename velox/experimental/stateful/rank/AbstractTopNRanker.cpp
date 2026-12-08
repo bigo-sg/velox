@@ -149,6 +149,14 @@ bool AbstractTopNRanker::isTop1(const StreamTopNNode& node) {
   return node.rankStart() == 1 && rankEndOf(node) == 1;
 }
 
+bool AbstractTopNRanker::isFirstN(const StreamTopNNode& node) {
+  // The FirstN identification (a single proctime ascending sort key) runs
+  // on the Flink logical types at the translation; the plan flag it sets
+  // is the only carrier - a proctime column reaches this side as a plain
+  // timestamp, so the shape cannot be recognized here again.
+  return node.firstN();
+}
+
 AbstractTopNRanker::AbstractTopNRanker(
     int32_t operatorId,
     exec::DriverCtx* driverCtx,
@@ -179,9 +187,9 @@ AbstractTopNRanker::AbstractTopNRanker(
       sortKeyTypes_(sortKeyTypesOf(*node_)),
       sortFlags_(sortFlagsOf(*node_)),
       fixedRowSize_(row::CompactRow::fixedRowSize(node_->inputType())) {
-  // Plan constraints pinned at construction, shared by both derived
-  // classes; each derived class pins its own rank range on top (the
-  // planner routes by the same isTop1()).
+  // Plan constraints pinned at construction, shared by the three derived
+  // classes; each derived class pins its own shape on top (the planner
+  // routes by the same isFirstN() and isTop1()).
   VELOX_CHECK(
       node_->keyedStateSpec() != nullptr,
       "StreamTopNNode needs a KeyedStateSpec (the partition key channels)");
@@ -246,9 +254,11 @@ void AbstractTopNRanker::initializeStateBackend(StateBackend* stateBackend) {
       rankBackend_->keySpace(), spec.keyChannels());
   keySerializer_ = keySelector_->keySerializer();
   // Step 3: the derived class registers its rank state handle - exactly
-  // one per operator, a state of row values (FastTop1Ranker the
-  // "rank-top-1" value state, AppendOnlyTopNRanker the "rank-top-n" list
-  // state) - and builds its cache above it.
+  // one per operator, a state of row values for the two row-bearing
+  // classes (FastTop1Ranker the "rank-top-1" value state,
+  // AppendOnlyTopNRanker the "rank-top-n" list state) or the
+  // "rank-first-n-counter" value state for AppendOnlyFirstNRanker (it
+  // stores no row) - and builds its cache above it where it has one.
   registerState();
   // Step 4: AggregatingState wiring does not apply (no rank state has an
   // accumulator layout).
@@ -312,7 +322,7 @@ void AbstractTopNRanker::addInput(StreamElementPtr input) {
   if (!emissions_.empty()) {
     auto output = std::make_shared<StreamRecord>(
         getPlanNodeId(),
-        buildEmitRowVector(emissions_),
+        buildEmitRowVector(emissions_, inputVector),
         buildEmitRowKinds(emissions_));
     pushOutput(std::move(output));
     emissions_.clear();
@@ -433,28 +443,69 @@ void AbstractTopNRanker::emit(
   if (rank != 0 && (rank < rankStart_ || rank > rankEnd_)) {
     return;
   }
-  emissions_.push_back(EmitRow{row, kind, rank});
+  // The two emission forms never mix inside one batch: the row-bearing
+  // classes emit stored rows only, AppendOnlyFirstNRanker input rows only.
+  VELOX_CHECK_NOT_NULL(row, "A stored-row emission needs its row value");
+  VELOX_CHECK(
+      emissions_.empty() || emissions_.front().row != nullptr,
+      "A batch cannot emit stored rows and input rows mixed");
+  emissions_.push_back(EmitRow{row, kind, rank, 0});
+}
+
+void AbstractTopNRanker::emitInput(
+    vector_size_t inputRow,
+    RowKind kind,
+    int64_t rank) {
+  // The same range gate as emit(); the emission carries the input row
+  // number instead of a stored row, and the materialization copies the
+  // row out of the input columns (AppendOnlyFirstNRanker stores no row).
+  if (rank != 0 && (rank < rankStart_ || rank > rankEnd_)) {
+    return;
+  }
+  VELOX_CHECK(
+      emissions_.empty() || emissions_.front().row == nullptr,
+      "A batch cannot emit input rows and stored rows mixed");
+  emissions_.push_back(EmitRow{nullptr, kind, rank, inputRow});
 }
 
 RowVectorPtr AbstractTopNRanker::buildEmitRowVector(
-    const std::vector<EmitRow>& emissions) {
+    const std::vector<EmitRow>& emissions,
+    const RowVectorPtr& input) {
   // One decode for the whole batch: the emitted row values are restored
   // into fresh output columns (CompactRow::deserialize copies the strings
   // into the output's own string buffers), so nothing in the output refers
   // to the row values after this batch leaves the operator. Output row k
-  // is emissions[k].
+  // is emissions[k]. An input-row emission copies its columns straight out
+  // of 'input' instead (the inputRowSer.copy mirror for a row that was
+  // never stored) - with the same pool the string buffers are shared with
+  // the input batch, which lives as long as the output record.
   const auto numRows = static_cast<vector_size_t>(emissions.size());
   const auto numInputCols = node_->inputType()->size();
-  std::vector<CompactRowValuePtr> values;
-  values.reserve(emissions.size());
-  for (const auto& emission : emissions) {
-    values.push_back(emission.row);
-  }
-  const auto rows = decodeCompactRows(values, node_->inputType(), memoryPool());
+  const bool fromInput = !emissions.empty() && emissions.front().row == nullptr;
   std::vector<VectorPtr> children;
   children.reserve(numInputCols + (outputRankNumber_ ? 1 : 0));
-  for (column_index_t c = 0; c < numInputCols; ++c) {
-    children.push_back(rows->childAt(c));
+  if (fromInput) {
+    VELOX_CHECK_NOT_NULL(input, "An input-row emission needs the input batch");
+    for (column_index_t c = 0; c < numInputCols; ++c) {
+      auto column = BaseVector::create(
+          node_->inputType()->childAt(c), numRows, memoryPool());
+      const auto& inputChild = input->childAt(c);
+      for (vector_size_t k = 0; k < numRows; ++k) {
+        column->copy(inputChild.get(), k, emissions[k].inputRow, 1);
+      }
+      children.push_back(std::move(column));
+    }
+  } else {
+    std::vector<CompactRowValuePtr> values;
+    values.reserve(emissions.size());
+    for (const auto& emission : emissions) {
+      values.push_back(emission.row);
+    }
+    const auto rows =
+        decodeCompactRows(values, node_->inputType(), memoryPool());
+    for (column_index_t c = 0; c < numInputCols; ++c) {
+      children.push_back(rows->childAt(c));
+    }
   }
   if (outputRankNumber_) {
     auto ranks = AlignedBuffer::allocate<int64_t>(numRows, memoryPool());

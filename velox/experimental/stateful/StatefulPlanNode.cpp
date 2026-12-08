@@ -540,6 +540,7 @@ folly::dynamic StreamTopNNode::serialize() const {
   obj["keyedStateSpec"] = std::move(specObj);
   obj["inputType"] = inputType_->serialize();
   obj["outputType"] = outputType_->serialize();
+  obj["firstN"] = firstN_;
   return obj;
 }
 
@@ -548,6 +549,7 @@ void StreamTopNNode::addDetails(std::stringstream& stream) const {
   stream << ", outputRankNumber: " << outputRankNumber_;
   stream << ", cacheSize: " << cacheSize_;
   stream << ", rankStart: " << rankStart_;
+  stream << ", firstN: " << firstN_;
   stream << ", keyChannels: [";
   const auto& keyChannels = keyedStateSpec_->keyChannels();
   for (size_t i = 0; i < keyChannels.size(); ++i) {
@@ -586,7 +588,11 @@ core::PlanNodePtr StreamTopNNode::create(
       obj["cacheSize"].asInt(),
       obj["rankStart"].asInt(),
       std::move(keyedStateSpec),
-      std::move(inputType));
+      std::move(inputType),
+      // Required the same way: the FirstN flag is decided at translation
+      // and a missing key would silently route the node to the Top1 or TopN
+      // class (the constructor default is source compatibility only).
+      obj["firstN"].asBool());
 }
 
 const std::vector<core::PlanNodePtr>& GroupAggsHandlerNode::sources() const {
