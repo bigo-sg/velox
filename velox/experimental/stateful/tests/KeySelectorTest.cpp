@@ -25,8 +25,8 @@
 #include "velox/exec/RowContainer.h"
 #include "velox/experimental/stateful/KeySelector.h"
 #include "velox/experimental/stateful/state/HeapKeyedStateBackend.h"
-#include "velox/experimental/stateful/state/KeySerializer.h"
 #include "velox/experimental/stateful/state/KeyTable.h"
+#include "velox/experimental/stateful/state/LogicalKey.h"
 #include "velox/experimental/stateful/state/StateKey.h"
 #include "velox/type/Type.h"
 #include "velox/vector/tests/utils/VectorTestBase.h"
@@ -61,12 +61,12 @@ TEST_F(KeySelectorTest, collisionPairLandsOnDifferentRows) {
 
   auto keys = selector.keys();
   ASSERT_EQ(2, keys.size());
-  EXPECT_NE(keys[0].row(), keys[1].row());
+  EXPECT_NE(keys[0].handle(), keys[1].handle());
   EXPECT_FALSE(keys[0].equals(keys[1]));
 
   auto distinct = selector.distinctKeys();
   ASSERT_EQ(2, distinct.size());
-  EXPECT_NE(distinct[0].row(), distinct[1].row());
+  EXPECT_NE(distinct[0].handle(), distinct[1].handle());
   EXPECT_FALSE(distinct[0].equals(distinct[1]));
 
   const auto& groupRows = selector.groupRows();
@@ -100,10 +100,10 @@ TEST_F(KeySelectorTest, perRowKeys) {
 
   auto keys = selector.keys();
   ASSERT_EQ(5, keys.size());
-  EXPECT_EQ(keys[0].row(), keys[2].row());
-  EXPECT_EQ(keys[0].row(), keys[3].row());
-  EXPECT_EQ(keys[1].row(), keys[4].row());
-  EXPECT_NE(keys[0].row(), keys[1].row());
+  EXPECT_EQ(keys[0].handle(), keys[2].handle());
+  EXPECT_EQ(keys[0].handle(), keys[3].handle());
+  EXPECT_EQ(keys[1].handle(), keys[4].handle());
+  EXPECT_NE(keys[0].handle(), keys[1].handle());
   EXPECT_TRUE(keys[0].equals(keys[2]));
   EXPECT_EQ(keys[0].hash(), keys[2].hash());
   EXPECT_EQ(keys[0].keyGroup(), keys[2].keyGroup());
@@ -122,14 +122,23 @@ TEST_F(KeySelectorTest, perRowKeys) {
   EXPECT_TRUE(groupRows[1].isValid(1));
   EXPECT_TRUE(groupRows[1].isValid(4));
 
-  auto newGroups = selector.newGroups();
-  ASSERT_EQ(2, newGroups.size());
-  EXPECT_EQ(0, newGroups[0]);
-  EXPECT_EQ(1, newGroups[1]);
+  // The distinct mapping the index reports: every row's distinct key, and
+  // the first row that carried each distinct key.
+  auto distinctOf = selector.distinctOf();
+  ASSERT_EQ(5, distinctOf.size());
+  EXPECT_EQ(0, distinctOf[0]);
+  EXPECT_EQ(1, distinctOf[1]);
+  EXPECT_EQ(0, distinctOf[2]);
+  EXPECT_EQ(0, distinctOf[3]);
+  EXPECT_EQ(1, distinctOf[4]);
+  auto repRow = selector.repRow();
+  ASSERT_EQ(2, repRow.size());
+  EXPECT_EQ(0, repRow[0]);
+  EXPECT_EQ(1, repRow[1]);
 }
 
-// Row pointers stay stable and newGroups only reports first occurrences
-// across probes.
+// Row pointers stay stable across probes; a key the table has seen is not
+// a new key row again.
 TEST_F(KeySelectorTest, probesAreIncremental) {
   KeyTable keyTable({BIGINT()}, 128, pool());
   KeySelector selector(keyTable, {0});
@@ -140,22 +149,26 @@ TEST_F(KeySelectorTest, probesAreIncremental) {
   // The keys() view is only valid until the next probe (the underlying
   // vector may reallocate); the row itself never moves, so capture the row
   // pointer by value for the cross-probe comparisons below.
-  const char* firstRow = firstRows[0].row();
-  ASSERT_EQ(1, selector.newGroups().size());
+  const void* firstRow = firstRows[0].handle();
+  ASSERT_EQ(1, keyTable.keyRows()->numRows());
 
+  // The second key is new to the table: its row is the second one, first
+  // seen at input row 1.
   selector.probe(makeInput({kCollisionKeyA, kCollisionKeyB}));
   auto keys = selector.keys();
   ASSERT_EQ(2, keys.size());
-  EXPECT_EQ(firstRow, keys[0].row());
-  auto newGroups = selector.newGroups();
-  ASSERT_EQ(1, newGroups.size());
-  EXPECT_EQ(1, newGroups[0]);
+  EXPECT_EQ(firstRow, keys[0].handle());
+  ASSERT_EQ(2, keyTable.keyRows()->numRows());
+  auto repRow = selector.repRow();
+  ASSERT_EQ(2, repRow.size());
+  EXPECT_EQ(0, repRow[0]);
+  EXPECT_EQ(1, repRow[1]);
 
-  // Everything exists now: no new groups, pointers unchanged.
+  // Everything exists now: no new key row, pointers unchanged.
   selector.probe(makeInput({kCollisionKeyB, kCollisionKeyA}));
   keys = selector.keys();
-  EXPECT_EQ(firstRow, keys[1].row());
-  EXPECT_TRUE(selector.newGroups().empty());
+  EXPECT_EQ(firstRow, keys[1].handle());
+  EXPECT_EQ(2, keyTable.keyRows()->numRows());
   EXPECT_EQ(2, selector.distinctKeys().size());
 }
 
@@ -167,8 +180,8 @@ TEST_F(KeySelectorTest, nullKeysFormOneGroup) {
 
   auto keys = selector.keys();
   ASSERT_EQ(3, keys.size());
-  EXPECT_EQ(keys[0].row(), keys[2].row());
-  EXPECT_NE(keys[0].row(), keys[1].row());
+  EXPECT_EQ(keys[0].handle(), keys[2].handle());
+  EXPECT_NE(keys[0].handle(), keys[1].handle());
   EXPECT_TRUE(keys[0].equals(keys[2]));
   EXPECT_FALSE(keys[0].equals(keys[1]));
 
@@ -190,9 +203,9 @@ TEST_F(KeySelectorTest, compositeKey) {
 
   auto keys = selector.keys();
   ASSERT_EQ(4, keys.size());
-  EXPECT_EQ(keys[0].row(), keys[2].row());
-  EXPECT_NE(keys[0].row(), keys[1].row());
-  EXPECT_NE(keys[0].row(), keys[3].row());
+  EXPECT_EQ(keys[0].handle(), keys[2].handle());
+  EXPECT_NE(keys[0].handle(), keys[1].handle());
+  EXPECT_NE(keys[0].handle(), keys[3].handle());
 
   EXPECT_EQ(3, selector.distinctKeys().size());
   const auto& groupRows = selector.groupRows();
@@ -211,20 +224,20 @@ TEST_F(KeySelectorTest, rowPointersSurviveHashModeTransitions) {
 
   // Small non-negative values keep the table in kArray mode.
   selector.probe(makeInput({kCollisionKeyA, kCollisionKeyB}));
-  const char* rowA = selector.keys()[0].row();
-  const char* rowB = selector.keys()[1].row();
+  const void* rowA = selector.keys()[0].handle();
+  const void* rowB = selector.keys()[1].handle();
 
   // Large and negative values overflow the value-ID ranges and force the
   // table to rehash into a generic mode.
   selector.probe(makeInput({1LL << 40, -(1LL << 40), -5}));
-  EXPECT_EQ(3, selector.newGroups().size());
+  EXPECT_EQ(5, keyTable.keyRows()->numRows());
 
   selector.probe(makeInput({kCollisionKeyA, kCollisionKeyB}));
   auto keys = selector.keys();
   ASSERT_EQ(2, keys.size());
-  EXPECT_EQ(rowA, keys[0].row());
-  EXPECT_EQ(rowB, keys[1].row());
-  EXPECT_TRUE(selector.newGroups().empty());
+  EXPECT_EQ(rowA, keys[0].handle());
+  EXPECT_EQ(rowB, keys[1].handle());
+  EXPECT_EQ(5, keyTable.keyRows()->numRows());
   // distinctKeys() reflects the last probe() input only; the five keys seen
   // so far live on in the key RowContainer / the table.
   EXPECT_EQ(2, selector.distinctKeys().size());
@@ -239,7 +252,8 @@ TEST_F(KeySelectorTest, emptyInput) {
   EXPECT_TRUE(selector.keys().empty());
   EXPECT_TRUE(selector.distinctKeys().empty());
   EXPECT_TRUE(selector.groupRows().empty());
-  EXPECT_TRUE(selector.newGroups().empty());
+  EXPECT_TRUE(selector.distinctOf().empty());
+  EXPECT_TRUE(selector.repRow().empty());
 
   selector.probe(makeInput({kCollisionKeyA}));
   EXPECT_EQ(1, selector.keys().size());
@@ -259,7 +273,7 @@ TEST_F(KeySelectorTest, probeHashMatchesSerializerChain) {
   auto serializer = selector.keySerializer();
   for (const auto& key : distinct) {
     auto restored = serializer->deserialize(serializer->serialize(key));
-    EXPECT_EQ(key.row(), restored.row());
+    EXPECT_EQ(key.handle(), restored.handle());
     EXPECT_EQ(key.hash(), restored.hash());
     EXPECT_EQ(key.keyGroup(), restored.keyGroup());
     EXPECT_TRUE(key.equals(restored));
@@ -280,23 +294,23 @@ TEST_F(KeySelectorTest, floatKeyGroupingSemantics) {
       {nan, nan, -0.0, 0.0, std::nullopt, std::nullopt, 1.5})}));
   auto keys = selector.keys();
   ASSERT_EQ(7, keys.size());
-  EXPECT_EQ(keys[0].row(), keys[1].row());
+  EXPECT_EQ(keys[0].handle(), keys[1].handle());
   EXPECT_TRUE(keys[0].equals(keys[1]));
   EXPECT_EQ(keys[0].hash(), keys[1].hash());
   EXPECT_EQ(keys[0].keyGroup(), keys[1].keyGroup());
-  EXPECT_EQ(keys[2].row(), keys[3].row());
+  EXPECT_EQ(keys[2].handle(), keys[3].handle());
   EXPECT_TRUE(keys[2].equals(keys[3]));
   EXPECT_EQ(keys[2].hash(), keys[3].hash());
-  EXPECT_EQ(keys[4].row(), keys[5].row());
+  EXPECT_EQ(keys[4].handle(), keys[5].handle());
   EXPECT_TRUE(keys[4].equals(keys[5]));
-  EXPECT_NE(keys[0].row(), keys[2].row());
-  EXPECT_NE(keys[0].row(), keys[4].row());
-  EXPECT_NE(keys[2].row(), keys[4].row());
+  EXPECT_NE(keys[0].handle(), keys[2].handle());
+  EXPECT_NE(keys[0].handle(), keys[4].handle());
+  EXPECT_NE(keys[2].handle(), keys[4].handle());
   EXPECT_EQ(4, selector.distinctKeys().size());
 
-  const char* nanRow = keys[0].row();
-  const char* zeroRow = keys[2].row();
-  const char* nullRow = keys[4].row();
+  const void* nanRow = keys[0].handle();
+  const void* zeroRow = keys[2].handle();
+  const void* nullRow = keys[4].handle();
 
   // Many distinct values force the table out of its array mode into the
   // generic hash modes; the float grouping must survive the transition.
@@ -306,24 +320,28 @@ TEST_F(KeySelectorTest, floatKeyGroupingSemantics) {
     many.push_back(i * 1e6 + 0.5);
   }
   selector.probe(makeRowVector({makeNullableFlatVector<double>(many)}));
-  EXPECT_EQ(2000, selector.newGroups().size());
+  EXPECT_EQ(2000, selector.distinctKeys().size());
 
   selector.probe(makeRowVector(
       {makeNullableFlatVector<double>({nan, 0.0, -0.0, std::nullopt, 1.5})}));
   keys = selector.keys();
   ASSERT_EQ(5, keys.size());
-  EXPECT_EQ(nanRow, keys[0].row());
-  EXPECT_EQ(zeroRow, keys[1].row());
-  EXPECT_EQ(zeroRow, keys[2].row());
-  EXPECT_EQ(nullRow, keys[3].row());
-  EXPECT_TRUE(selector.newGroups().empty());
+  EXPECT_EQ(nanRow, keys[0].handle());
+  EXPECT_EQ(zeroRow, keys[1].handle());
+  EXPECT_EQ(zeroRow, keys[2].handle());
+  EXPECT_EQ(nullRow, keys[3].handle());
+  // Four distinct keys in this batch (nan, the signed zeros as one, null,
+  // 1.5); the last row is the first occurrence of 1.5.
+  ASSERT_EQ(4, selector.distinctKeys().size());
+  EXPECT_EQ(3, selector.distinctOf()[4]);
+  EXPECT_EQ(4, selector.repRow()[3]);
 
   // The serializer round trip lands on the same rows with the same hashes
   // and key groups, NaN and signed zeros included.
   auto serializer = selector.keySerializer();
   for (const auto& key : selector.distinctKeys()) {
     auto restored = serializer->deserialize(serializer->serialize(key));
-    EXPECT_EQ(key.row(), restored.row());
+    EXPECT_EQ(key.handle(), restored.handle());
     EXPECT_EQ(key.hash(), restored.hash());
     EXPECT_EQ(key.keyGroup(), restored.keyGroup());
     EXPECT_TRUE(key.equals(restored));
@@ -337,9 +355,9 @@ TEST_F(KeySelectorTest, floatKeyGroupingSemantics) {
       {makeNullableFlatVector<float>({nanFloat, nanFloat, -0.0f, 0.0f})}));
   auto floatKeys = floatSelector.keys();
   ASSERT_EQ(4, floatKeys.size());
-  EXPECT_EQ(floatKeys[0].row(), floatKeys[1].row());
+  EXPECT_EQ(floatKeys[0].handle(), floatKeys[1].handle());
   EXPECT_TRUE(floatKeys[0].equals(floatKeys[1]));
-  EXPECT_EQ(floatKeys[2].row(), floatKeys[3].row());
+  EXPECT_EQ(floatKeys[2].handle(), floatKeys[3].handle());
   EXPECT_TRUE(floatKeys[2].equals(floatKeys[3]));
 }
 
@@ -350,40 +368,41 @@ TEST_F(KeySelectorTest, unsupportedKeyTypeFailsAtConstruction) {
 }
 
 // Two selectors bound to one backend's key table probe through their own
-// scratch: one selector's cached results (keys, newGroups) survive the
-// other's probes, and both see the same rows through the shared table.
+// scratch: one selector's cached results (keys, distinct mapping) survive
+// the other's probes, and both see the same rows through the shared table.
 TEST_F(KeySelectorTest, boundSelectorsDoNotDisturbEachOther) {
-  HeapKeyedStateBackend<RowContainerStateKey> backend(
-      {BIGINT()}, 128, 0, 128, pool());
+  HeapKeyedStateBackend backend({BIGINT()}, 128, 0, 128, pool());
   KeySelector selectorA(backend.keyIndex(), {0});
   KeySelector selectorB(backend.keyIndex(), {0});
 
   selectorA.probe(makeInput({kCollisionKeyA, kCollisionKeyB}));
-  ASSERT_EQ(2, selectorA.newGroups().size());
-  const char* rowA = selectorA.keys()[0].row();
+  ASSERT_EQ(2, selectorA.distinctKeys().size());
+  ASSERT_EQ(0, selectorA.distinctOf()[0]);
+  ASSERT_EQ(1, selectorA.distinctOf()[1]);
+  const void* rowA = selectorA.keys()[0].handle();
 
   selectorB.probe(makeInput({kCollisionKeyB, 7}));
-  EXPECT_EQ(1, selectorB.newGroups().size());
+  EXPECT_EQ(2, selectorB.distinctKeys().size());
+  EXPECT_EQ(1, selectorB.distinctOf()[1]);
 
   // A's cached results were untouched by B's probe.
   auto keysA = selectorA.keys();
   ASSERT_EQ(2, keysA.size());
-  EXPECT_EQ(rowA, keysA[0].row());
-  EXPECT_EQ(2, selectorA.newGroups().size());
+  EXPECT_EQ(rowA, keysA[0].handle());
+  EXPECT_EQ(0, selectorA.distinctOf()[0]);
+  EXPECT_EQ(1, selectorA.distinctOf()[1]);
 
   // Both selectors see the same rows through the shared table: 7 already
   // exists for A, and equal keys resolve to equal row pointers.
   selectorA.probe(makeInput({kCollisionKeyB, 7}));
-  EXPECT_TRUE(selectorA.newGroups().empty());
-  EXPECT_EQ(selectorB.keys()[1].row(), selectorA.keys()[1].row());
   EXPECT_EQ(2, selectorA.distinctKeys().size());
+  EXPECT_EQ(selectorB.keys()[1].handle(), selectorA.keys()[1].handle());
 }
 
 // The key serializer belongs to the bound table (the backend), not to any
 // selector: one instance serves every bound selector across their probes.
 TEST_F(KeySelectorTest, keySerializerIsOwnedByTheTable) {
-  HeapKeyedStateBackend<RowContainerStateKey> backend(
-      {BIGINT()}, 128, 0, 128, pool());
+  HeapKeyedStateBackend backend({BIGINT()}, 128, 0, 128, pool());
   EXPECT_EQ(
       backend.keyIndex().keySerializer().get(),
       backend.keyIndex().keySerializer().get());
@@ -397,18 +416,67 @@ TEST_F(KeySelectorTest, keySerializerIsOwnedByTheTable) {
   EXPECT_EQ(serializer.get(), selectorB.keySerializer().get());
   for (const auto& key : selectorA.distinctKeys()) {
     auto restored = serializer->deserialize(serializer->serialize(key));
-    EXPECT_EQ(key.row(), restored.row());
+    EXPECT_EQ(key.handle(), restored.handle());
     EXPECT_EQ(key.hash(), restored.hash());
     EXPECT_EQ(key.keyGroup(), restored.keyGroup());
     EXPECT_TRUE(key.equals(restored));
   }
   for (const auto& key : selectorB.distinctKeys()) {
     auto restored = serializer->deserialize(serializer->serialize(key));
-    EXPECT_EQ(key.row(), restored.row());
+    EXPECT_EQ(key.handle(), restored.handle());
     EXPECT_EQ(key.hash(), restored.hash());
     EXPECT_EQ(key.keyGroup(), restored.keyGroup());
     EXPECT_TRUE(key.equals(restored));
   }
+}
+
+// Global state: a table with an empty key set maps every input row to its
+// one key row - hash 0, key group 0 - the way Flink keys keyless
+// aggregation to one constant key. The key is new while no entry refers to
+// it, reported on the first row only as the hashed mode reports first
+// occurrences, and new again once the entry is gone. The empty key
+// round-trips through the serializer onto that same row.
+TEST_F(KeySelectorTest, globalKeyMapsEveryRowToOneKey) {
+  KeyTable keyTable({}, 128, pool());
+  KeySelector selector(keyTable, {});
+  selector.probe(makeInput({7, std::nullopt, 7}));
+
+  auto keys = selector.keys();
+  ASSERT_EQ(3, keys.size());
+  EXPECT_EQ(keys[0].handle(), keys[1].handle());
+  EXPECT_EQ(keys[0].handle(), keys[2].handle());
+  EXPECT_TRUE(keys[0].equals(keys[1]));
+  EXPECT_EQ(0, keys[0].hash());
+  EXPECT_EQ(0, keys[0].keyGroup());
+  // One distinct key for the batch, carried by the first row; every row
+  // maps to it. Whether its state entry is new is the state's answer
+  // (rows(..., created)), not the index's - the typed contract suite pins
+  // that on both backends.
+  auto distinct = selector.distinctKeys();
+  ASSERT_EQ(1, distinct.size());
+  auto distinctOf = selector.distinctOf();
+  ASSERT_EQ(3, distinctOf.size());
+  EXPECT_EQ(0, distinctOf[0]);
+  EXPECT_EQ(0, distinctOf[1]);
+  EXPECT_EQ(0, distinctOf[2]);
+  ASSERT_EQ(1, selector.repRow().size());
+  EXPECT_EQ(0, selector.repRow()[0]);
+  EXPECT_EQ(3, selector.groupRows()[0].countSelected());
+  EXPECT_EQ(1, keyTable.keyRows()->numRows());
+
+  selector.probe(makeInput({9}));
+  keys = selector.keys();
+  ASSERT_EQ(1, keys.size());
+  EXPECT_EQ(distinct[0].handle(), keys[0].handle());
+  EXPECT_EQ(1, keyTable.keyRows()->numRows());
+
+  // The empty key serializes to nothing and lands on the same row.
+  auto serializer = keyTable.keySerializer();
+  const auto bytes = serializer->serialize(keys[0]);
+  EXPECT_TRUE(bytes.empty());
+  const auto restored = serializer->deserialize(bytes);
+  EXPECT_EQ(keys[0].handle(), restored.handle());
+  EXPECT_EQ(0, restored.keyGroup());
 }
 
 } // namespace
