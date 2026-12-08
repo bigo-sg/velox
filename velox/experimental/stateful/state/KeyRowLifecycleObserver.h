@@ -15,27 +15,26 @@
  */
 #pragma once
 
+#include "velox/experimental/stateful/state/LogicalKey.h"
+
 namespace facebook::velox::stateful {
 
 /// Reports (key, namespace) entry existence changes to the owner of the
-/// key rows. The state tables of the heap backend notify their observer —
-/// the backend's key table — so it can count, per key row, how many state
-/// entries reference it across all states, and physically reclaim rows
-/// that nothing references any more (see KeyTable::advance()). An entry
-/// overwritten in place is neither added nor removed: the notifications
-/// track existence, not writes. Maps without an observer (the default) do
-/// no bookkeeping.
-/// @param <K> type of key, a StateKey subclass
-template <typename K>
+/// key space. The state tables of a backend notify their observer - the
+/// backend's key index - so it can count, per physical key, how many state
+/// entries reference it across all states, and reclaim keys that nothing
+/// references any more (see KeyTable::advance()). An entry overwritten in
+/// place is neither added nor removed: the notifications track existence,
+/// not writes. Tables without an observer (the default) do no bookkeeping.
 class KeyRowLifecycleObserver {
  public:
   virtual ~KeyRowLifecycleObserver() = default;
 
   /// A (key, namespace) entry went from absent to present.
-  virtual void onEntryAdded(const K& key) = 0;
+  virtual void onEntryAdded(const LogicalKey& key) = 0;
 
   /// A (key, namespace) entry that was present was removed.
-  virtual void onEntryRemoved(const K& key) = 0;
+  virtual void onEntryRemoved(const LogicalKey& key) = 0;
 };
 
 } // namespace facebook::velox::stateful
