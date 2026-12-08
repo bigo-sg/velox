@@ -42,10 +42,10 @@ class AppendOnlyTopNRankerTest;
 /// rank-bearing emission gated through isInRankRange. The rank range is
 /// everything but [1,1]: the Top1 range belongs to FastTop1Ranker and is
 /// rejected at construction (the planner routes by
-/// AbstractTopNRanker::isTop1). The FirstN native branch is out of this
-/// version's boundary (rejected at translation), and there is no
-/// checkpoint plane: the checkpoint walk snapshots nothing through the
-/// wrapped EmptyOperator.
+/// AbstractTopNRanker::isTop1), and so is the FirstN shape (a single
+/// proctime ascending sort key - AppendOnlyFirstNRanker, routed ahead of
+/// the range identification). There is no checkpoint plane: the
+/// checkpoint walk snapshots nothing through the wrapped EmptyOperator.
 ///
 /// Row storage is the velox RowContainer: every stored row is one container
 /// row over the full input schema, shared by the state list, the tree
@@ -58,7 +58,8 @@ class AppendOnlyTopNRankerTest;
 class AppendOnlyTopNRanker : public AbstractTopNRanker {
  public:
   /// The same four parameters as the base constructor; 'node' must be a
-  /// StreamTopNNode of a rank range beyond [1,1] (fail loud otherwise).
+  /// StreamTopNNode of a rank range beyond [1,1] that is not the FirstN
+  /// shape (fail loud otherwise: AbstractTopNRanker::isFirstN).
   AppendOnlyTopNRanker(
       int32_t operatorId,
       exec::DriverCtx* driverCtx,

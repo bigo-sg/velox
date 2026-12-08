@@ -312,6 +312,28 @@ target_link_libraries(
   GTest::gtest
   GTest::gtest_main)
 
+add_executable(velox_stateful_append_only_firstn_ranker_test
+               AppendOnlyFirstNRankerTest.cpp)
+
+add_test(velox_stateful_append_only_firstn_ranker_test
+         velox_stateful_append_only_firstn_ranker_test)
+
+target_link_libraries(
+  velox_stateful_append_only_firstn_ranker_test
+  velox_stateful_exec
+  velox_stateful_agg
+  velox_stateful_join
+  velox_stateful_rank
+  velox_stateful_state
+  velox_stateful_window
+  velox_stateful_udf
+  velox_vector_test_lib
+  velox_exec_test_lib
+  velox_exec
+  velox_common_base
+  GTest::gtest
+  GTest::gtest_main)
+
 add_executable(velox_stateful_fast_top1_ranker_test FastTop1RankerTest.cpp)
 
 add_test(velox_stateful_fast_top1_ranker_test

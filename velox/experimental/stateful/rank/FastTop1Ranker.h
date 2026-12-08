@@ -57,7 +57,9 @@ class FastTop1RankerTest;
 class FastTop1Ranker : public AbstractTopNRanker {
  public:
   /// The same four parameters as the base constructor; 'node' must be a
-  /// StreamTopNNode of the [1,1] rank range (fail loud otherwise).
+  /// StreamTopNNode of the [1,1] rank range that is not the FirstN shape
+  /// (AbstractTopNRanker::isTop1 and not isFirstN - fail loud otherwise:
+  /// the proctime-ordered [1,1] window belongs to AppendOnlyFirstNRanker).
   FastTop1Ranker(
       int32_t operatorId,
       exec::DriverCtx* driverCtx,

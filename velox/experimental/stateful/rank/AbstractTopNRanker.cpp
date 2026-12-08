@@ -139,6 +139,14 @@ bool AbstractTopNRanker::isTop1(const StreamTopNNode& node) {
   return node.rankStart() == 1 && rankEndOf(node) == 1;
 }
 
+bool AbstractTopNRanker::isFirstN(const StreamTopNNode& node) {
+  // The FirstN identification (a single proctime ascending sort key) runs
+  // on the Flink logical types at the translation; the plan flag it sets
+  // is the only carrier - a proctime column reaches this side as a plain
+  // timestamp, so the shape cannot be recognized here again.
+  return node.firstN();
+}
+
 AbstractTopNRanker::AbstractTopNRanker(
     int32_t operatorId,
     exec::DriverCtx* driverCtx,
@@ -167,9 +175,9 @@ AbstractTopNRanker::AbstractTopNRanker(
           std::max<int64_t>(1, node_->cacheSize() / rankEnd_))),
       sortKeyChannels_(sortKeyChannelsOf(*node_)),
       sortFlags_(sortFlagsOf(*node_)) {
-  // Plan constraints pinned at construction, shared by both derived
-  // classes; each derived class pins its own rank range on top (the
-  // planner routes by the same isTop1()).
+  // Plan constraints pinned at construction, shared by the three derived
+  // classes; each derived class pins its own shape on top (the planner
+  // routes by the same isFirstN() and isTop1()).
   VELOX_CHECK(
       node_->keyedStateSpec() != nullptr,
       "StreamTopNNode needs a KeyedStateSpec (the partition key channels)");
@@ -237,9 +245,11 @@ void AbstractTopNRanker::initializeStateBackend(StateBackend* stateBackend) {
   keySerializer_ = keySelector_->keySerializer();
   // Step 3: the derived class registers its rank state handle - exactly
   // one per operator (FastTop1Ranker the "rank-top-1" ValueState,
-  // AppendOnlyTopNRanker the "rank-top-n" ListState) and builds its cache
-  // above it. The element serializer of either is the fail-loud
-  // RowPtrSerializer (there is no checkpoint plane in this version).
+  // AppendOnlyTopNRanker the "rank-top-n" ListState, AppendOnlyFirstNRanker
+  // the "rank-first-n-counter" ValueState) and builds its cache above it
+  // where it has one (the FirstN class has none). The element serializer of
+  // the two row-bearing states is the fail-loud RowPtrSerializer (there is
+  // no checkpoint plane in this version).
   registerState();
   // Step 4: AggregatingState wiring does not apply (Value/List handles
   // have no accumulator layout).

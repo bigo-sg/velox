@@ -143,17 +143,23 @@ struct RankTestSpec {
   // Null for the default (k, v) BIGINT fixture; the DECIMAL/DATE sort-key
   // tests supply their own (k, typed-column) row types.
   RowTypePtr inputTypeOverride;
+  // The FirstN shape flag crossing the plan: true marks the node the
+  // translation identified as FirstN (a single proctime ascending sort
+  // key); the default keeps the TopN and Top1 nodes unchanged.
+  bool firstN = false;
 };
 
-// The shared fixture of the two rank operator test targets
-// (AppendOnlyTopNRankerTest and FastTop1RankerTest): the task and driver
-// context, the plan construction, the input batches, the changelog decoding
-// and the expectation helpers. Every helper that touches the operator is a
-// template on the concrete ranker class R, because the ranker classes
-// befriend this fixture and friendship does not extend to a base class: a
-// protected base member is reachable through an R object only. At named
-// scope (not the anonymous namespace) so the friend declarations in the
-// ranker headers name this exact class.
+// The shared fixture of the three rank operator test targets
+// (AppendOnlyTopNRankerTest, FastTop1RankerTest and
+// AppendOnlyFirstNRankerTest): the task and driver context, the plan
+// construction, the input batches, the changelog decoding and the expectation
+// helpers. Every helper that touches the operator is a template on the concrete
+// ranker class R, because the ranker classes befriend this fixture and
+// friendship does not extend to a base class: a protected base member is
+// reachable through an R object only. The feed helpers read R::cache_ and so
+// instantiate for the two cache-bearing ranker classes only; the FirstN target
+// feeds its operator directly. At named scope (not the anonymous namespace) so
+// the friend declarations in the ranker headers name this exact class.
 class AbstractTopNRankerTestBase : public exec::test::OperatorTestBase {
  protected:
   static constexpr uint32_t kMaxParallelism = 128;
@@ -226,7 +232,8 @@ class AbstractTopNRankerTestBase : public exec::test::OperatorTestBase {
   // Builds the upstream three-piece ranker plan of one spec: the core TopN
   // child (TopNRowNumberNode or TopNNode - the sort specification and the
   // rankEnd carrier) under a StreamTopNNode carrying the rank start, the
-  // KeyedStateSpec (the partition key channels) and the input type.
+  // KeyedStateSpec (the partition key channels), the input type and the
+  // FirstN flag of the spec.
   // 'rowNumberChild' picks the child shape; it pairs with outputRankNumber
   // unless a construction-check test breaks the pairing on purpose.
   std::shared_ptr<const StreamTopNNode> makeNodeWithChild(
@@ -276,7 +283,8 @@ class AbstractTopNRankerTestBase : public exec::test::OperatorTestBase {
         spec.rankStart,
         std::make_shared<const KeyedStateSpec>(
             std::move(keyChannels), std::move(keyTypes)),
-        inType);
+        inType,
+        spec.firstN);
   }
 
   std::shared_ptr<const StreamTopNNode> makeNode(
@@ -298,7 +306,8 @@ class AbstractTopNRankerTestBase : public exec::test::OperatorTestBase {
     std::unique_ptr<HashMapStateBackend> backend;
   };
 
-  // Unique plan node id per chain, shared by both concrete fixtures:
+  // Unique plan node id per chain, shared by the concrete fixtures (the
+  // rank operator test targets and their direct-construction cases):
   // several chains share one task in the LRU comparison tests, and
   // operators name their memory pools after the plan node id + operator
   // id.
@@ -373,8 +382,10 @@ class AbstractTopNRankerTestBase : public exec::test::OperatorTestBase {
 
   // Every batch leaves zero pins behind (the pin/release pairing is the
   // RAII scope guard of one row's processing), and the cache stays within
-  // its key bound. Both ranker classes build their cache in registerState,
-  // so the cache exists on every fed chain.
+  // its key bound. The two cache-bearing ranker classes (FastTop1Ranker
+  // and AppendOnlyTopNRanker) build their cache in registerState, so the
+  // cache exists on every fed chain of theirs; AppendOnlyFirstNRanker has
+  // no cache member and does not instantiate these helpers.
   template <typename R>
   void expectNoPins(const R& rank, const char* context) {
     const auto stats = rank.cache_->stats();

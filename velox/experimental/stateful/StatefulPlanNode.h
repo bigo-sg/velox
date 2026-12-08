@@ -804,7 +804,10 @@ class DeduplicateNode : public core::PlanNode {
 /// the partition key: the operator builds its keyed backend from it in
 /// initializeStateBackend while the Flink-side transformation stays
 /// non-keyed. TopNRowNumberNode pairs with outputRankNumber, TopNNode with
-/// the no-rank-number output.
+/// the no-rank-number output. The firstN flag carries the FirstN
+/// identification (a single proctime ascending sort key, decided on the
+/// Flink logical types at the translation): the operator class is picked
+/// by the flag first, then by the rank range.
 class StreamTopNNode : public core::PlanNode {
  public:
   StreamTopNNode(
@@ -818,7 +821,11 @@ class StreamTopNNode : public core::PlanNode {
       int64_t cacheSize,
       int64_t rankStart,
       std::shared_ptr<const KeyedStateSpec> keyedStateSpec,
-      RowTypePtr inputType)
+      RowTypePtr inputType,
+      // The FirstN flag. The default serves the source compatibility of
+      // the existing construction sites only; the serde reads the key
+      // unconditionally (a missing key is a field mismatch).
+      bool firstN = false)
       : core::PlanNode(id),
         topN_(std::move(topN)),
         sortKeySelectorSpec_(std::move(sortKeySelectorSpec)),
@@ -828,7 +835,8 @@ class StreamTopNNode : public core::PlanNode {
         cacheSize_(cacheSize),
         rankStart_(rankStart),
         keyedStateSpec_(std::move(keyedStateSpec)),
-        inputType_(std::move(inputType)) {
+        inputType_(std::move(inputType)),
+        firstN_(firstN) {
     VELOX_CHECK(
         keyedStateSpec_ != nullptr,
         "StreamTopNNode needs a KeyedStateSpec (the partition key channels)");
@@ -884,6 +892,13 @@ class StreamTopNNode : public core::PlanNode {
     return inputType_;
   }
 
+  /// The FirstN shape flag: the translation identified a single proctime
+  /// ascending sort key and the planner routes the node to
+  /// AppendOnlyFirstNRanker ahead of the Top1 and TopN classes.
+  bool firstN() const {
+    return firstN_;
+  }
+
   folly::dynamic serialize() const override;
 
   static core::PlanNodePtr create(const folly::dynamic& obj, void* context);
@@ -900,6 +915,7 @@ class StreamTopNNode : public core::PlanNode {
   int64_t rankStart_;
   const std::shared_ptr<const KeyedStateSpec> keyedStateSpec_;
   const RowTypePtr inputType_;
+  bool firstN_;
 };
 
 class GroupAggsHandlerNode : public core::PlanNode {

@@ -62,6 +62,7 @@
 #include "velox/experimental/stateful/agg/AggsHandleFunction.h"
 #include "velox/experimental/stateful/agg/GroupAggregator.h"
 #include "velox/experimental/stateful/rank/AbstractTopNRanker.h"
+#include "velox/experimental/stateful/rank/AppendOnlyFirstNRanker.h"
 #include "velox/experimental/stateful/rank/AppendOnlyTopNRanker.h"
 #include "velox/experimental/stateful/rank/FastTop1Ranker.h"
 #include "velox/experimental/stateful/rank/RowTimeDeduplicateRanker.h"
@@ -426,14 +427,19 @@ StatefulOperatorPtr StatefulPlanner::transformStreamRankOperator(
   // the stateful rank operator built directly - it owns its keyed backend
   // through the node's KeyedStateSpec and emits from addInput, so the
   // StreamKeyedOperator host does not apply; every other ranker (the
-  // deduplication node) keeps the keyed host path. The rank range picks
-  // the operator class through the one identification
-  // AbstractTopNRanker::isTop1 (the Flink RankUtil.isTop1): the [1,1]
-  // range (grouped Top1) builds FastTop1Ranker, every other range builds
-  // AppendOnlyTopNRanker. The FirstN shape never reaches this point (the
-  // translation rejects it ahead of the range identification).
+  // deduplication node) keeps the keyed host path. The shape picks the
+  // operator class through the identifications of AbstractTopNRanker, in
+  // the Flink StreamExecRank order: the FirstN shape (isFirstN - the flag
+  // the translation sets for a single proctime ascending sort key, under
+  // any rank range including [1,1]) builds AppendOnlyFirstNRanker, then the
+  // [1,1] rank range (isTop1, the Flink RankUtil.isTop1: grouped Top1)
+  // builds FastTop1Ranker, every other range builds AppendOnlyTopNRanker.
   if (auto topNNode =
           std::dynamic_pointer_cast<const StreamTopNNode>(rankNode->ranker())) {
+    if (AbstractTopNRanker::isFirstN(*topNNode)) {
+      return std::make_unique<AppendOnlyFirstNRanker>(
+          nextOperatorId(), ctx_, topNNode, std::move(targets));
+    }
     if (AbstractTopNRanker::isTop1(*topNNode)) {
       return std::make_unique<FastTop1Ranker>(
           nextOperatorId(), ctx_, topNNode, std::move(targets));
