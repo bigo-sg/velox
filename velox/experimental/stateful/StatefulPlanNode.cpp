@@ -531,7 +531,16 @@ folly::dynamic StreamTopNNode::serialize() const {
   obj["generateUpdateBefore"] = generateUpdateBefore_;
   obj["outputRankNumber"] = outputRankNumber_;
   obj["cacheSize"] = cacheSize_;
+  obj["rankStart"] = rankStart_;
+  auto specObj = keyedStateSpec_->serialize();
+  // The nested spec has no "name" of its own (KeyedStateSpec::serialize
+  // writes only its fields); the deserialization registry dispatches on
+  // "name", so stamp it here to keep C++ and Java round-trips working.
+  specObj["name"] = "KeyedStateSpec";
+  obj["keyedStateSpec"] = std::move(specObj);
+  obj["inputType"] = inputType_->serialize();
   obj["outputType"] = outputType_->serialize();
+  obj["firstN"] = firstN_;
   return obj;
 }
 
@@ -539,6 +548,17 @@ void StreamTopNNode::addDetails(std::stringstream& stream) const {
   stream << "generateUpdateBefore: " << generateUpdateBefore_;
   stream << ", outputRankNumber: " << outputRankNumber_;
   stream << ", cacheSize: " << cacheSize_;
+  stream << ", rankStart: " << rankStart_;
+  stream << ", firstN: " << firstN_;
+  stream << ", keyChannels: [";
+  const auto& keyChannels = keyedStateSpec_->keyChannels();
+  for (size_t i = 0; i < keyChannels.size(); ++i) {
+    if (i > 0) {
+      stream << ", ";
+    }
+    stream << keyChannels[i];
+  }
+  stream << "]";
 }
 
 // static
@@ -551,6 +571,9 @@ core::PlanNodePtr StreamTopNNode::create(
       ISerializable::deserialize<core::PartitionFunctionSpec>(
           obj["sortKeySelectorSpec"], context);
   auto outputType = ISerializable::deserialize<RowType>(obj["outputType"]);
+  auto keyedStateSpec = ISerializable::deserialize<KeyedStateSpec>(
+      obj["keyedStateSpec"], context);
+  auto inputType = ISerializable::deserialize<RowType>(obj["inputType"]);
   return std::make_shared<const StreamTopNNode>(
       planNodeId,
       topN,
@@ -558,7 +581,18 @@ core::PlanNodePtr StreamTopNNode::create(
       outputType,
       obj["generateUpdateBefore"].asBool(),
       obj["outputRankNumber"].asBool(),
-      obj["cacheSize"].asInt());
+      // The keys are read unconditionally: the plan JSON is regenerated
+      // per task over JNI and there is no persisted format, so a missing
+      // key is a real field mismatch between the Java mirror and this
+      // serde and fails loud instead of deserializing as a default.
+      obj["cacheSize"].asInt(),
+      obj["rankStart"].asInt(),
+      std::move(keyedStateSpec),
+      std::move(inputType),
+      // Required the same way: the FirstN flag is decided at translation
+      // and a missing key would silently route the node to the Top1 or TopN
+      // class (the constructor default is source compatibility only).
+      obj["firstN"].asBool());
 }
 
 const std::vector<core::PlanNodePtr>& GroupAggsHandlerNode::sources() const {

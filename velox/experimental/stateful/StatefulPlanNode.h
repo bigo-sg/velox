@@ -17,6 +17,7 @@
 #include <cstdint>
 
 #include "velox/core/PlanNode.h"
+#include "velox/experimental/stateful/KeyedStateSpec.h"
 
 namespace facebook::velox::stateful {
 
@@ -795,6 +796,18 @@ class DeduplicateNode : public core::PlanNode {
   bool keepLastRow_;
 };
 
+/// The ranker node of the streaming TopN rank (Flink StreamExecRank with
+/// ROW_NUMBER over a ConstantRankRange): the core TopN child carries the
+/// sort specification (sortingKeys/sortingOrders) and the rank window end
+/// (TopNRowNumberNode::limit / TopNNode::count) as specification only -
+/// never instantiated as a batch operator - and the KeyedStateSpec declares
+/// the partition key: the operator builds its keyed backend from it in
+/// initializeStateBackend while the Flink-side transformation stays
+/// non-keyed. TopNRowNumberNode pairs with outputRankNumber, TopNNode with
+/// the no-rank-number output. The firstN flag carries the FirstN
+/// identification (a single proctime ascending sort key, decided on the
+/// Flink logical types at the translation): the operator class is picked
+/// by the flag first, then by the rank range.
 class StreamTopNNode : public core::PlanNode {
  public:
   StreamTopNNode(
@@ -805,14 +818,30 @@ class StreamTopNNode : public core::PlanNode {
       RowTypePtr outputType,
       bool generateUpdateBefore,
       bool outputRankNumber,
-      int64_t cacheSize)
+      int64_t cacheSize,
+      int64_t rankStart,
+      std::shared_ptr<const KeyedStateSpec> keyedStateSpec,
+      RowTypePtr inputType,
+      // The FirstN flag. The default serves the source compatibility of
+      // the existing construction sites only; the serde reads the key
+      // unconditionally (a missing key is a field mismatch).
+      bool firstN = false)
       : core::PlanNode(id),
         topN_(std::move(topN)),
         sortKeySelectorSpec_(std::move(sortKeySelectorSpec)),
         outputType_(std::move(outputType)),
         generateUpdateBefore_(generateUpdateBefore),
         outputRankNumber_(outputRankNumber),
-        cacheSize_(cacheSize) {}
+        cacheSize_(cacheSize),
+        rankStart_(rankStart),
+        keyedStateSpec_(std::move(keyedStateSpec)),
+        inputType_(std::move(inputType)),
+        firstN_(firstN) {
+    VELOX_CHECK(
+        keyedStateSpec_ != nullptr,
+        "StreamTopNNode needs a KeyedStateSpec (the partition key channels)");
+    VELOX_CHECK_NOT_NULL(inputType_, "StreamTopNNode needs an input type");
+  }
 
   const RowTypePtr& outputType() const override {
     return outputType_;
@@ -845,6 +874,31 @@ class StreamTopNNode : public core::PlanNode {
     return cacheSize_;
   }
 
+  /// The rank window start of the constant rank range (1-based).
+  int64_t rankStart() const {
+    return rankStart_;
+  }
+
+  /// The partition key of the rank: the input channels making up the user
+  /// key and their types (pure plan data, the keyed backend is built from
+  /// it at execution time).
+  const std::shared_ptr<const KeyedStateSpec>& keyedStateSpec() const {
+    return keyedStateSpec_;
+  }
+
+  /// The input schema of the rank (the stored rows and the key/sort
+  /// channels refer to it).
+  const RowTypePtr& inputType() const {
+    return inputType_;
+  }
+
+  /// The FirstN shape flag: the translation identified a single proctime
+  /// ascending sort key and the planner routes the node to
+  /// AppendOnlyFirstNRanker ahead of the Top1 and TopN classes.
+  bool firstN() const {
+    return firstN_;
+  }
+
   folly::dynamic serialize() const override;
 
   static core::PlanNodePtr create(const folly::dynamic& obj, void* context);
@@ -858,6 +912,10 @@ class StreamTopNNode : public core::PlanNode {
   bool generateUpdateBefore_;
   bool outputRankNumber_;
   int64_t cacheSize_;
+  int64_t rankStart_;
+  const std::shared_ptr<const KeyedStateSpec> keyedStateSpec_;
+  const RowTypePtr inputType_;
+  bool firstN_;
 };
 
 class GroupAggsHandlerNode : public core::PlanNode {
