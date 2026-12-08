@@ -194,8 +194,12 @@ class StateMap {
   /// through *nsPtr like the other overload.
   void
   put(const LogicalKey& key, std::shared_ptr<const Namespace> nsPtr, S state) {
-    std::shared_ptr<StateMapEntry<S>> e =
-        putEntry(key, *nsPtr, std::move(nsPtr));
+    // The reference is bound before the move: the initializations of a
+    // call's parameters are indeterminately sequenced, so dereferencing
+    // the pointer in the same call that moves it is undefined when the
+    // move happens first.
+    const Namespace& ns = *nsPtr;
+    std::shared_ptr<StateMapEntry<S>> e = putEntry(key, ns, std::move(nsPtr));
     e->state_ = state;
     e->stateVersion_ = stateMapVersion_;
   }
