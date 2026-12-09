@@ -19,13 +19,13 @@
 #include <type_traits>
 #include <typeinfo>
 #include "simdjson.h"
-#include "velox/connectors/kafka/format/KafkaRecordDeserializer.h"
+#include "velox/connectors/format/RecordDeserializer.h"
 #include "velox/type/StringView.h"
 #include "velox/type/Timestamp.h"
 #include "velox/type/TimestampConversion.h"
 #include "velox/type/Type.h"
 
-namespace facebook::velox::connector::kafka {
+namespace facebook::velox::connector::format {
 
 using Element = simdjson::dom::element;
 using Elements = std::vector<simdjson::dom::element>;
@@ -136,18 +136,19 @@ struct MapDeserializer : public JSONDeserializer {
   std::shared_ptr<JSONDeserializer> valueDeserializer_;
 };
 
-/// Class for kafka record deserialization of json format.
-class KafkaJSONRecordDeserializer : public KafkaRecordDeserializer {
+/// Class for connector record deserialization of json format.
+class JSONRecordDeserializer : public RecordDeserializer {
  public:
-  KafkaJSONRecordDeserializer(
+  JSONRecordDeserializer(
       const RowTypePtr& outputType,
-      memory::MemoryPool* memoryPool)
-      : KafkaRecordDeserializer(outputType, memoryPool),
+      memory::MemoryPool* memoryPool,
+      bool ignoreParseErrors = false)
+      : RecordDeserializer(outputType, memoryPool, ignoreParseErrors),
         deserializer_(std::dynamic_pointer_cast<RowDeserializer>(
             JSONDeserializer::create(outputType))),
         parser_(std::make_shared<simdjson::dom::parser>()) {}
 
-  const void deserialize(
+  bool deserialize(
       const std::string& message,
       const size_t index,
       VectorPtr& vec) override;
@@ -157,4 +158,4 @@ class KafkaJSONRecordDeserializer : public KafkaRecordDeserializer {
   std::shared_ptr<simdjson::dom::parser> parser_;
 };
 
-} // namespace facebook::velox::connector::kafka
+} // namespace facebook::velox::connector::format

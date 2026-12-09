@@ -414,6 +414,60 @@ TEST(PulsarConnectorIntegrationTest, jsonMessagesFromStandalone) {
   ASSERT_EQ(names->valueAt(1).str(), "second");
 }
 
+TEST(PulsarConnectorIntegrationTest, ignoresMalformedJsonWhenConfigured) {
+  const auto serviceUrl =
+      getEnvOrDefault("PULSAR_SERVICE_URL", "pulsar://127.0.0.1:6650");
+  const auto topic = fmt::format(
+      "persistent://public/default/velox-pulsar-json-ignore-it-{}", getpid());
+  const auto subscription = fmt::format("velox-json-ignore-sub-{}", getpid());
+  const auto connectorId = "test-pulsar-json-ignore";
+  auto pool = memory::memoryManager()->addLeafPool();
+
+  connector::registerConnectorFactory(
+      std::make_shared<connector::pulsar::PulsarConnectorFactory>());
+  ConnectorCleanup cleanup(connectorId);
+
+  auto configValues = makeRawConfig(
+                          serviceUrl,
+                          topic,
+                          subscription,
+                          "100",
+                          "3",
+                          "individual",
+                          "json")
+                          ->rawConfigsCopy();
+  configValues[ConnectionConfig::kIgnoreParseErrors] = "true";
+  auto connectorConfig =
+      std::make_shared<const config::ConfigBase>(std::move(configValues));
+  auto source = createRawDataSource(
+      pool,
+      connectorConfig,
+      connectorId,
+      serviceUrl,
+      topic,
+      subscription,
+      "",
+      -1,
+      "json",
+      ROW({"id"}, {INTEGER()}));
+
+  std::vector<::pulsar::MessageId> messageIds;
+  produceRawMessages(
+      serviceUrl,
+      topic,
+      messageIds,
+      {R"({"id": 11})", R"({"id": "bad"})", R"({"id": 12})"});
+
+  auto result = readNextResult(source.get());
+  ASSERT_TRUE(result.has_value());
+  ASSERT_NE(result.value(), nullptr);
+  ASSERT_EQ(result.value()->size(), 2);
+  auto ids = result.value()->childAt(0)->as<FlatVector<int32_t>>();
+  EXPECT_EQ(ids->valueAt(0), 11);
+  EXPECT_EQ(ids->valueAt(1), 12);
+  EXPECT_EQ(source->runtimeStats().at("deserializeFailed").value, 1);
+}
+
 TEST(PulsarConnectorIntegrationTest, csvDeserializeFailureNacksMessage) {
   const auto serviceUrl =
       getEnvOrDefault("PULSAR_SERVICE_URL", "pulsar://127.0.0.1:6650");

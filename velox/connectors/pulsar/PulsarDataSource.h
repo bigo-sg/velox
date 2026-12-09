@@ -21,7 +21,7 @@
 #include "velox/common/base/RuntimeMetrics.h"
 #include "velox/common/future/VeloxPromise.h"
 #include "velox/connectors/Connector.h"
-#include "velox/connectors/kafka/format/KafkaRecordDeserializer.h"
+#include "velox/connectors/format/RecordDeserializer.h"
 #include "velox/connectors/pulsar/PulsarConfig.h"
 #include "velox/connectors/pulsar/PulsarConnectorSplit.h"
 #include "velox/connectors/pulsar/PulsarConsumer.h"
@@ -74,7 +74,7 @@ class PulsarDataSource : public DataSource {
     return consumer_;
   }
 
-  const kafka::KafkaRecordDeserializerPtr& getDeserializer() const {
+  const format::RecordDeserializerPtr& getDeserializer() const {
     return deserializer_;
   }
 
@@ -84,7 +84,7 @@ class PulsarDataSource : public DataSource {
   RowTypePtr outputType_;
   std::string connectorId_;
   PulsarConsumerPtr consumer_;
-  kafka::KafkaRecordDeserializerPtr deserializer_;
+  format::RecordDeserializerPtr deserializer_;
   folly::FunctionScheduler scheduler_;
   std::optional<ContinuePromise> blockingPromise_;
   uint64_t blockingSequence_{0};

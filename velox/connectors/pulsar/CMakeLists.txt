@@ -28,7 +28,7 @@ velox_add_library(
 
 velox_link_libraries(
   velox_pulsar_connector
-  velox_kafka_connector_format
+  velox_connector_format
   velox_common_io
   velox_connector
   Folly::folly

@@ -15,20 +15,25 @@
  */
 #pragma once
 
+#include <vector>
+
 #include "velox/common/memory/MemoryPool.h"
 #include "velox/type/Type.h"
 #include "velox/vector/ComplexVector.h"
 #include "velox/vector/FlatVector.h"
 
-namespace facebook::velox::connector::kafka {
+namespace facebook::velox::connector::format {
 
-/// Base class for kafka record deserialization.
-class KafkaRecordDeserializer {
+/// Base class for connector record deserialization.
+class RecordDeserializer {
  public:
-  KafkaRecordDeserializer(
+  RecordDeserializer(
       const RowTypePtr& outputType,
-      memory::MemoryPool* memoryPool)
-      : outputType_(outputType), memoryPool_(memoryPool) {
+      memory::MemoryPool* memoryPool,
+      bool ignoreParseErrors = false)
+      : outputType_(outputType),
+        memoryPool_(memoryPool),
+        ignoreParseErrors_(ignoreParseErrors) {
     VELOX_CHECK_GT(
         outputType_->size(),
         0,
@@ -37,19 +42,36 @@ class KafkaRecordDeserializer {
         memoryPool_, "Memory pool of record deserializer must not be null.");
   }
 
-  virtual ~KafkaRecordDeserializer() = default;
+  virtual ~RecordDeserializer() = default;
 
-  /// Deserialize a single message.
-  virtual const void deserialize(
+  uint64_t getDeserializeFailed() const {
+    return deserializeFailed_;
+  }
+
+  /// Returns false when a malformed message is ignored.
+  virtual bool deserialize(
       const std::string& message,
       const size_t index,
       VectorPtr& vec) = 0;
 
+  /// Records the index if an ignored malformed message is encountered.
+  virtual void deserialize(
+      const std::string& message,
+      const size_t index,
+      VectorPtr& vec,
+      std::vector<vector_size_t>& invalidRows) {
+    if (!deserialize(message, index, vec)) {
+      invalidRows.push_back(index);
+    }
+  }
+
  protected:
   RowTypePtr outputType_;
   memory::MemoryPool* memoryPool_;
+  bool ignoreParseErrors_;
+  uint64_t deserializeFailed_{0};
 };
 
-using KafkaRecordDeserializerPtr = std::shared_ptr<KafkaRecordDeserializer>;
+using RecordDeserializerPtr = std::shared_ptr<RecordDeserializer>;
 
-} // namespace facebook::velox::connector::kafka
+} // namespace facebook::velox::connector::format

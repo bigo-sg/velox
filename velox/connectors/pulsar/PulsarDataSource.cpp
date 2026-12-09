@@ -27,9 +27,9 @@
 #include <cctype>
 #include <limits>
 #include "velox/common/base/RuntimeMetrics.h"
-#include "velox/connectors/kafka/format/CSVRecordDeserializer.h"
-#include "velox/connectors/kafka/format/RawRecordDeserializer.h"
-#include "velox/connectors/kafka/format/StreamJSONRecordDeserializer.h"
+#include "velox/connectors/format/CSVRecordDeserializer.h"
+#include "velox/connectors/format/RawRecordDeserializer.h"
+#include "velox/connectors/format/StreamJSONRecordDeserializer.h"
 #include "velox/connectors/pulsar/PulsarConnectorSplit.h"
 #include "velox/connectors/pulsar/PulsarPartitionUtils.h"
 #include "velox/connectors/pulsar/PulsarTableHandle.h"
@@ -411,13 +411,13 @@ void PulsarDataSource::createRecordDeserializer(
     const std::string& format,
     const RowTypePtr& outputType) {
   if (format == "json") {
-    deserializer_ = std::make_shared<kafka::KafkaStreamJSONRecordDeserializer>(
-        outputType, queryCtx_->memoryPool());
+    deserializer_ = std::make_shared<format::StreamJSONRecordDeserializer>(
+        outputType, queryCtx_->memoryPool(), config_->getIgnoreParseErrors());
   } else if (format == "csv") {
-    deserializer_ = std::make_shared<kafka::KafkaCSVRecordDeserializer>(
+    deserializer_ = std::make_shared<format::CSVRecordDeserializer>(
         outputType, queryCtx_->memoryPool());
   } else if (format == "raw") {
-    deserializer_ = std::make_shared<kafka::KafkaRawRecordDeserializer>(
+    deserializer_ = std::make_shared<format::RawRecordDeserializer>(
         outputType, queryCtx_->memoryPool());
   } else {
     VELOX_FAIL_UNSUPPORTED_INPUT_UNCATCHABLE(
@@ -593,9 +593,13 @@ std::optional<RowVectorPtr> PulsarDataSource::next(
       ? queue_.size()
       : config_->getDataBatchSize();
   outRow_->resize(processDataSize);
+  std::vector<vector_size_t> invalidRows;
   for (size_t pos = 0; pos < processDataSize; ++pos) {
     const auto& message = queue_[pos + consumePos_];
-    deserializer_->deserialize(message.payload, pos, outRow_);
+    deserializer_->deserialize(message.payload, pos, outRow_, invalidRows);
+    // Always advance progress, including rows skipped by
+    // json.ignore-parse-errors: ack (or checkpoint offsets) so poison
+    // messages are not redelivered.
     const auto consumedTopicPartitionOffset =
         consumer_->topicPartitionOffset(message.message);
     if (!config_->getCheckpointEnabled()) {
@@ -605,13 +609,38 @@ std::optional<RowVectorPtr> PulsarDataSource::next(
         consumedTopicPartitionOffset.partitionedTopic,
         consumedTopicPartitionOffset);
     completedBytes_ += message.payload.size();
-    completedRows_ += 1;
   }
-  res.emplace(std::dynamic_pointer_cast<RowVector>(outRow_));
+  completedRows_ += processDataSize - invalidRows.size();
   consumePos_ += processDataSize;
   if (consumePos_ >= queue_.size()) {
     queue_.clear();
     consumePos_ = 0;
+  }
+  if (invalidRows.empty()) {
+    res.emplace(std::dynamic_pointer_cast<RowVector>(outRow_));
+  } else {
+    // Progress already committed/acked for skipped rows. Return a (possibly
+    // empty) compacted batch instead of blocking, so all-invalid batches are
+    // not mistaken for "no data / wait for receive".
+    auto compact = RowVector::createEmpty(outputType_, queryCtx_->memoryPool());
+    const auto validCount = processDataSize - invalidRows.size();
+    compact->resize(validCount);
+    if (validCount > 0) {
+      std::vector<vector_size_t> sourceRows(validCount);
+      vector_size_t invalidIndex = 0;
+      vector_size_t validIndex = 0;
+      for (vector_size_t pos = 0; pos < processDataSize; ++pos) {
+        if (invalidIndex < invalidRows.size() &&
+            invalidRows[invalidIndex] == pos) {
+          ++invalidIndex;
+        } else {
+          sourceRows[validIndex++] = pos;
+        }
+      }
+      SelectivityVector rows(validCount);
+      compact->copy(outRow_.get(), rows, sourceRows.data());
+    }
+    res.emplace(std::move(compact));
   }
   return res;
 }
@@ -746,6 +775,8 @@ PulsarDataSource::runtimeStats() {
       {"completedBytes",
        RuntimeCounter(completedBytes_, RuntimeCounter::Unit::kBytes)},
       {"committedMessages", RuntimeCounter(acknowledgedMessages_)},
+      {"deserializeFailed",
+       RuntimeCounter(deserializer_ ? deserializer_->getDeserializeFailed() : 0)},
   };
 }
 

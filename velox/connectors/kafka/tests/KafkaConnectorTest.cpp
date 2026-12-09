@@ -20,10 +20,11 @@
 #include "velox/common/base/tests/GTestUtils.h"
 #include "velox/connectors/Connector.h"
 #include "velox/connectors/kafka/KafkaDataSource.h"
-#include "velox/connectors/kafka/format/StreamJSONRecordDeserializer.h"
+#include "velox/connectors/format/StreamJSONRecordDeserializer.h"
 #include "velox/connectors/kafka/tests/KafkaConnectorTestBase.h"
 #include "velox/type/StringView.h"
 #include "velox/type/Timestamp.h"
+#include "velox/type/TimestampConversion.h"
 #include "velox/vector/ComplexVector.h"
 
 namespace facebook::velox::connector::kafka::test {
@@ -187,8 +188,8 @@ TEST_F(KafkaConnectorTest, testCreateDeserializer) {
       reinterpret_cast<KafkaDataSource*>(dataSource.get());
   ASSERT_TRUE(kafkaDataSource != nullptr);
   const auto& deserializer = kafkaDataSource->getDeserializer();
-  const std::shared_ptr<KafkaStreamJSONRecordDeserializer> jsonDeserializer =
-      std::dynamic_pointer_cast<KafkaStreamJSONRecordDeserializer>(
+  const std::shared_ptr<format::StreamJSONRecordDeserializer> jsonDeserializer =
+      std::dynamic_pointer_cast<format::StreamJSONRecordDeserializer>(
           deserializer);
   ASSERT_TRUE(jsonDeserializer != nullptr);
 }
@@ -233,6 +234,261 @@ TEST_F(KafkaConnectorTest, testDeserializeMessages) {
   ASSERT_TRUE(f3->valueAt(0).toMillis() == 1750245753000);
 }
 
+TEST_F(KafkaConnectorTest, testDeserializeFlinkHiveTypes) {
+  auto nestedRow = ROW(
+      {"id", "name", "score", "ts"},
+      {BIGINT(), VARCHAR(), DOUBLE(), TIMESTAMP()});
+  auto arrayRow = ROW({"a", "b"}, {INTEGER(), VARCHAR()});
+  auto type = ROW(
+      {"flag",
+       "tiny",
+       "small",
+       "integer",
+       "big",
+       "real",
+       "doubleValue",
+       "decimalValue",
+       "text",
+       "binaryValue",
+       "dateValue",
+       "timestampValue",
+       "arrayInt",
+       "arrayString",
+       "mapValue",
+       "rowValue",
+       "arrayRow"},
+      {BOOLEAN(),
+       TINYINT(),
+       SMALLINT(),
+       INTEGER(),
+       BIGINT(),
+       REAL(),
+       DOUBLE(),
+       DECIMAL(20, 6),
+       VARCHAR(),
+       VARBINARY(),
+       DATE(),
+       TIMESTAMP(),
+       ARRAY(INTEGER()),
+       ARRAY(VARCHAR()),
+       MAP(VARCHAR(), INTEGER()),
+       nestedRow,
+       ARRAY(arrayRow)});
+  format::StreamJSONRecordDeserializer deserializer(type, memoryPool.get());
+  VectorPtr vector = RowVector::createEmpty(type, memoryPool.get());
+  vector->resize(2);
+  deserializer.deserialize(
+      R"({"flag":true,"tiny":1,"small":2,"integer":3,"big":4,"real":1.5,"doubleValue":2.5,"decimalValue":123456.789012,"text":"hello","binaryValue":"AQIDBA==","dateValue":"2025-09-23","timestampValue":"2025-09-23 07:57:11.884","arrayInt":[1,null,3],"arrayString":["a","b"],"mapValue":{"k1":10,"k2":20},"rowValue":{"id":1000,"name":"nexmark","score":99.9,"ts":"2025-09-23 07:57:11.884"},"arrayRow":[{"a":1,"b":"x"},null,{"a":2,"b":"y"}]})",
+      0,
+      vector);
+  deserializer.deserialize(
+      R"({"flag":false,"tiny":-1,"small":-2,"integer":-3,"big":-4,"real":-1.5,"doubleValue":-2.5,"decimalValue":"-0.000001","text":"world","binaryValue":"AA==","dateValue":"1970-01-01","timestampValue":"1970-01-01 00:00:00","arrayInt":[],"arrayString":null,"mapValue":{"only":null},"rowValue":null,"arrayRow":[]})",
+      1,
+      vector);
+
+  auto row = std::dynamic_pointer_cast<RowVector>(vector);
+  ASSERT_TRUE(row->childAt(0)->asFlatVector<bool>()->valueAt(0));
+  ASSERT_EQ(row->childAt(1)->asFlatVector<int8_t>()->valueAt(0), 1);
+  ASSERT_EQ(row->childAt(2)->asFlatVector<int16_t>()->valueAt(0), 2);
+  ASSERT_EQ(row->childAt(3)->asFlatVector<int32_t>()->valueAt(0), 3);
+  ASSERT_EQ(row->childAt(4)->asFlatVector<int64_t>()->valueAt(0), 4);
+  ASSERT_FLOAT_EQ(row->childAt(5)->asFlatVector<float>()->valueAt(0), 1.5);
+  ASSERT_DOUBLE_EQ(row->childAt(6)->asFlatVector<double>()->valueAt(0), 2.5);
+  ASSERT_EQ(
+      row->childAt(7)->asFlatVector<int128_t>()->valueAt(0),
+      static_cast<int128_t>(123456789012LL));
+  ASSERT_EQ(row->childAt(7)->asFlatVector<int128_t>()->valueAt(1), -1);
+  ASSERT_EQ(row->childAt(8)->asFlatVector<StringView>()->valueAt(0).str(), "hello");
+  ASSERT_EQ(
+      row->childAt(9)->asFlatVector<StringView>()->valueAt(0).str(),
+      std::string("\x01\x02\x03\x04", 4));
+  ASSERT_EQ(
+      row->childAt(10)->asFlatVector<int32_t>()->valueAt(0),
+      util::fromDateString("2025-09-23", util::ParseMode::kPrestoCast).value());
+  ASSERT_EQ(
+      row->childAt(11)->asFlatVector<Timestamp>()->valueAt(0).toMillis(),
+      1758614231884);
+
+  auto ints = std::dynamic_pointer_cast<ArrayVector>(row->childAt(12));
+  ASSERT_EQ(ints->sizeAt(0), 3);
+  ASSERT_EQ(ints->sizeAt(1), 0);
+  ASSERT_EQ(ints->elements()->asFlatVector<int32_t>()->valueAt(0), 1);
+  ASSERT_TRUE(ints->elements()->isNullAt(1));
+  ASSERT_EQ(ints->elements()->asFlatVector<int32_t>()->valueAt(2), 3);
+  ASSERT_TRUE(row->childAt(13)->isNullAt(1));
+
+  auto map = std::dynamic_pointer_cast<MapVector>(row->childAt(14));
+  ASSERT_EQ(map->sizeAt(0), 2);
+  ASSERT_EQ(map->sizeAt(1), 1);
+  ASSERT_EQ(map->mapKeys()->asFlatVector<StringView>()->valueAt(0).str(), "k1");
+  ASSERT_EQ(map->mapValues()->asFlatVector<int32_t>()->valueAt(1), 20);
+  ASSERT_TRUE(map->mapValues()->isNullAt(2));
+
+  auto nested = std::dynamic_pointer_cast<RowVector>(row->childAt(15));
+  ASSERT_EQ(nested->childAt(0)->asFlatVector<int64_t>()->valueAt(0), 1000);
+  ASSERT_DOUBLE_EQ(nested->childAt(2)->asFlatVector<double>()->valueAt(0), 99.9);
+  ASSERT_TRUE(nested->isNullAt(1));
+
+  auto rows = std::dynamic_pointer_cast<ArrayVector>(row->childAt(16));
+  ASSERT_EQ(rows->sizeAt(0), 3);
+  ASSERT_EQ(rows->sizeAt(1), 0);
+  auto elements = std::dynamic_pointer_cast<RowVector>(rows->elements());
+  ASSERT_EQ(elements->childAt(0)->asFlatVector<int32_t>()->valueAt(0), 1);
+  ASSERT_TRUE(elements->isNullAt(1));
+  ASSERT_EQ(elements->childAt(1)->asFlatVector<StringView>()->valueAt(2).str(), "y");
+}
+
+TEST_F(KafkaConnectorTest, testHugeIntUnsupported) {
+  auto type = ROW({"huge"}, {HUGEINT()});
+  EXPECT_THROW(
+      format::StreamJSONRecordDeserializer(type, memoryPool.get()),
+      std::exception);
+}
+
+TEST_F(KafkaConnectorTest, testDecimalWithJsonWhitespace) {
+  auto type = ROW({"decimalValue"}, {DECIMAL(20, 6)});
+  format::StreamJSONRecordDeserializer deserializer(type, memoryPool.get());
+  VectorPtr vector = RowVector::createEmpty(type, memoryPool.get());
+  vector->resize(1);
+
+  deserializer.deserialize(R"({"decimalValue":123.45  })", 0, vector);
+  auto row = std::dynamic_pointer_cast<RowVector>(vector);
+  ASSERT_EQ(row->childAt(0)->asFlatVector<int128_t>()->valueAt(0), 123450000);
+}
+
+TEST_F(KafkaConnectorTest, testIgnoreJsonParseErrors) {
+  auto config = std::make_shared<const config::ConfigBase>(
+      std::unordered_map<std::string, std::string>{
+          {ConnectionConfig::kIgnoreParseErrors, "true"}});
+  ASSERT_TRUE(ConnectionConfig(config).getIgnoreParseErrors());
+  // Align with Pulsar: accept true/1/false/0 case-insensitively.
+  ASSERT_TRUE(ConnectionConfig(
+                  std::make_shared<const config::ConfigBase>(
+                      std::unordered_map<std::string, std::string>{
+                          {ConnectionConfig::kIgnoreParseErrors, "1"}}))
+                  .getIgnoreParseErrors());
+  ASSERT_FALSE(ConnectionConfig(
+                   std::make_shared<const config::ConfigBase>(
+                       std::unordered_map<std::string, std::string>{
+                           {ConnectionConfig::kIgnoreParseErrors, "FALSE"}}))
+                   .getIgnoreParseErrors());
+  EXPECT_THROW(
+      ConnectionConfig(
+          std::make_shared<const config::ConfigBase>(
+              std::unordered_map<std::string, std::string>{
+                  {ConnectionConfig::kIgnoreParseErrors, "yes"}}))
+          .getIgnoreParseErrors(),
+      std::exception);
+  auto type = ROW({"value", "items"}, {INTEGER(), ARRAY(INTEGER())});
+  VectorPtr vector = RowVector::createEmpty(type, memoryPool.get());
+  vector->resize(1);
+  format::StreamJSONRecordDeserializer strict(type, memoryPool.get());
+  EXPECT_THROW(
+      strict.deserialize(R"({"value":1,"items":[1,"bad"]})", 0, vector),
+      std::exception);
+  ASSERT_EQ(strict.getDeserializeFailed(), 0);
+  // Kafka/Pulsar next() uses the 4-arg overload; it must still fail closed.
+  std::vector<vector_size_t> strictInvalidRows;
+  EXPECT_THROW(
+      strict.deserialize(
+          R"({"value":1,"items":[1,"bad"]})", 0, vector, strictInvalidRows),
+      std::exception);
+  ASSERT_TRUE(strictInvalidRows.empty());
+  ASSERT_EQ(strict.getDeserializeFailed(), 0);
+
+  format::StreamJSONRecordDeserializer ignoring(type, memoryPool.get(), true);
+  std::vector<vector_size_t> invalidRows;
+  ignoring.deserialize(
+      R"({"value":1,"items":[1,"bad"]})", 0, vector, invalidRows);
+  ASSERT_EQ(invalidRows, std::vector<vector_size_t>{0});
+  ASSERT_EQ(ignoring.getDeserializeFailed(), 1);
+  vector->prepareForReuse();
+  vector->resize(1);
+  ASSERT_TRUE(ignoring.deserialize(R"({"value":2,"items":[3]})", 0, vector));
+  ASSERT_EQ(ignoring.getDeserializeFailed(), 1);
+  auto row = std::dynamic_pointer_cast<RowVector>(vector);
+  ASSERT_EQ(row->childAt(0)->asFlatVector<int32_t>()->valueAt(0), 2);
+  auto items = std::dynamic_pointer_cast<ArrayVector>(row->childAt(1));
+  ASSERT_EQ(items->sizeAt(0), 1);
+  ASSERT_EQ(items->elements()->asFlatVector<int32_t>()->valueAt(0), 3);
+}
+
+TEST_F(KafkaConnectorTest, testEscapedFieldsAndDuplicateMapKeys) {
+  auto type = ROW(
+      {"a", "b", "mapValue", "nested"},
+      {INTEGER(), INTEGER(), MAP(VARCHAR(), INTEGER()), ROW({"a"}, {INTEGER()})});
+  format::StreamJSONRecordDeserializer deserializer(type, memoryPool.get());
+  VectorPtr vector = RowVector::createEmpty(type, memoryPool.get());
+  vector->resize(2);
+
+  deserializer.deserialize(
+      R"({"b":2,"\u0061":1,"unused":{"x":[1,2]},"mapValue":{"k":1,"\u006b":2},"nested":{"\u0061":3}})",
+      0,
+      vector);
+  deserializer.deserialize(
+      R"({"a":4,"a":5,"mapValue":{"k":null,"k":7},"nested":null})",
+      1,
+      vector);
+
+  auto row = std::dynamic_pointer_cast<RowVector>(vector);
+  ASSERT_EQ(row->childAt(0)->asFlatVector<int32_t>()->valueAt(0), 1);
+  ASSERT_EQ(row->childAt(0)->asFlatVector<int32_t>()->valueAt(1), 5);
+  ASSERT_EQ(row->childAt(1)->asFlatVector<int32_t>()->valueAt(0), 2);
+  ASSERT_TRUE(row->childAt(1)->isNullAt(1));
+  auto map = std::dynamic_pointer_cast<MapVector>(row->childAt(2));
+  ASSERT_EQ(map->sizeAt(0), 1);
+  ASSERT_EQ(map->sizeAt(1), 1);
+  ASSERT_EQ(map->mapKeys()->asFlatVector<StringView>()->valueAt(0).str(), "k");
+  ASSERT_EQ(map->mapValues()->asFlatVector<int32_t>()->valueAt(0), 2);
+  ASSERT_EQ(map->mapValues()->asFlatVector<int32_t>()->valueAt(1), 7);
+  auto nested = std::dynamic_pointer_cast<RowVector>(row->childAt(3));
+  ASSERT_EQ(nested->childAt(0)->asFlatVector<int32_t>()->valueAt(0), 3);
+  ASSERT_TRUE(nested->isNullAt(1));
+}
+
+TEST_F(KafkaConnectorTest, testTypedMapKeys) {
+  auto type = ROW(
+      {"intMap", "boolMap", "decimalMap", "dateMap"},
+      {MAP(INTEGER(), VARCHAR()),
+       MAP(BOOLEAN(), INTEGER()),
+       MAP(DECIMAL(20, 6), INTEGER()),
+       MAP(DATE(), INTEGER())});
+  format::StreamJSONRecordDeserializer deserializer(type, memoryPool.get());
+  VectorPtr vector = RowVector::createEmpty(type, memoryPool.get());
+  vector->resize(1);
+  deserializer.deserialize(
+      R"({"intMap":{"01":"first","1":"last","-2":"negative"},"boolMap":{"true":1,"false":2},"decimalMap":{"1.00":3,"1.000000":4},"dateMap":{"2025-09-23":5}})",
+      0,
+      vector);
+
+  auto row = std::dynamic_pointer_cast<RowVector>(vector);
+  auto ints = std::dynamic_pointer_cast<MapVector>(row->childAt(0));
+  ASSERT_EQ(ints->sizeAt(0), 2);
+  ASSERT_EQ(ints->mapKeys()->asFlatVector<int32_t>()->valueAt(0), 1);
+  ASSERT_EQ(ints->mapValues()->asFlatVector<StringView>()->valueAt(0).str(), "last");
+  ASSERT_EQ(ints->mapKeys()->asFlatVector<int32_t>()->valueAt(1), -2);
+
+  auto bools = std::dynamic_pointer_cast<MapVector>(row->childAt(1));
+  ASSERT_EQ(bools->sizeAt(0), 2);
+  ASSERT_TRUE(bools->mapKeys()->asFlatVector<bool>()->valueAt(0));
+  ASSERT_EQ(bools->mapValues()->asFlatVector<int32_t>()->valueAt(1), 2);
+
+  auto decimals = std::dynamic_pointer_cast<MapVector>(row->childAt(2));
+  ASSERT_EQ(decimals->sizeAt(0), 1);
+  ASSERT_EQ(decimals->mapKeys()->asFlatVector<int128_t>()->valueAt(0), 1000000);
+  ASSERT_EQ(decimals->mapValues()->asFlatVector<int32_t>()->valueAt(0), 4);
+
+  auto dates = std::dynamic_pointer_cast<MapVector>(row->childAt(3));
+  ASSERT_EQ(dates->sizeAt(0), 1);
+  ASSERT_EQ(
+      dates->mapKeys()->asFlatVector<int32_t>()->valueAt(0),
+      util::fromDateString("2025-09-23", util::ParseMode::kPrestoCast).value());
+
+  EXPECT_THROW(
+      deserializer.deserialize(R"({"intMap":{"2147483648":"bad"}})", 0, vector),
+      std::exception);
+}
+
 TEST_F(KafkaConnectorTest, testKafkaSourceNext) {
   const std::unique_ptr<DataSource> dataSource = createDataSource();
   KafkaDataSource* kafkaDataSource =
@@ -266,6 +522,59 @@ TEST_F(KafkaConnectorTest, testKafkaSourceNext) {
     ASSERT_TRUE(flat->valueAt(i) == i + 1);
     ASSERT_TRUE(subF1->valueAt(i) == i + 1);
   }
+}
+
+TEST_F(KafkaConnectorTest, testKafkaSourceSkipsMalformedJson) {
+  auto tableHandle = createKafkaTableHandle();
+  tableHandle->getTableParameters()[ConnectionConfig::kIgnoreParseErrors] =
+      "true";
+  std::unordered_map<std::string, std::shared_ptr<ColumnHandle>> columnHandles;
+  auto dataSource = getConnector(kKafkaConnectorId)
+                        ->createDataSource(
+                            outputType,
+                            tableHandle,
+                            columnHandles,
+                            createQueryCtx().get());
+  auto* kafkaDataSource = static_cast<KafkaDataSource*>(dataSource.get());
+  kafkaDataSource->addSplit(createKafkaSplit());
+
+  sendMessageToKafka(R"({"event_type":1,"bid":{"auction":9}})");
+  sendMessageToKafka(R"({"event_type":3,"bid":{"auction":"bad"}})");
+  sendMessageToKafka(R"({"event_type":2,"bid":{"auction":10}})");
+  auto future = facebook::velox::ContinueFuture{folly::Unit{}};
+  auto result = kafkaDataSource->next(0, future);
+  ASSERT_TRUE(result.has_value());
+  ASSERT_EQ(result.value()->size(), 2);
+  ASSERT_EQ(result.value()->childAt(0)->asFlatVector<int32_t>()->valueAt(0), 1);
+  ASSERT_EQ(result.value()->childAt(0)->asFlatVector<int32_t>()->valueAt(1), 2);
+  ASSERT_EQ(
+      kafkaDataSource->runtimeStats().at("deserializeFailed").value, 1);
+}
+
+TEST_F(KafkaConnectorTest, testKafkaSourceAllMalformedJsonReturnsEmpty) {
+  auto tableHandle = createKafkaTableHandle();
+  tableHandle->getTableParameters()[ConnectionConfig::kIgnoreParseErrors] =
+      "true";
+  std::unordered_map<std::string, std::shared_ptr<ColumnHandle>> columnHandles;
+  auto dataSource = getConnector(kKafkaConnectorId)
+                        ->createDataSource(
+                            outputType,
+                            tableHandle,
+                            columnHandles,
+                            createQueryCtx().get());
+  auto* kafkaDataSource = static_cast<KafkaDataSource*>(dataSource.get());
+  kafkaDataSource->addSplit(createKafkaSplit());
+
+  sendMessageToKafka(R"({"event_type":1,"bid":{"auction":"bad"}})");
+  sendMessageToKafka(R"({"event_type":2,"bid":{"auction":"also-bad"}})");
+  auto future = facebook::velox::ContinueFuture{folly::Unit{}};
+  auto result = kafkaDataSource->next(0, future);
+  // Consumed and skipped; do not block as if no data arrived.
+  ASSERT_TRUE(result.has_value());
+  ASSERT_NE(result.value(), nullptr);
+  ASSERT_EQ(result.value()->size(), 0);
+  ASSERT_EQ(
+      kafkaDataSource->runtimeStats().at("deserializeFailed").value, 2);
 }
 
 TEST_F(KafkaConnectorTest, testSnapshotStateRecordsSplitOffset) {
