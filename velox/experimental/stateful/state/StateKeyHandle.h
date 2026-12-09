@@ -31,15 +31,15 @@ namespace facebook::velox::stateful {
 
 class StateKeyOps;
 
-/// The one key handle every operator, backend, key index and state works
+/// The one key handle every operator, backend, key space and state works
 /// with. It carries no heap allocation and promises no physical layout:
-/// the backend's physical key - a key table row, a run of encoded bytes -
+/// the backend's physical key - a heap key space row, a run of encoded bytes -
 /// stays behind 'handle', and the 'ops' object owned by the backend's key
 /// index knows how to compare, serialize and read columns of
 /// that representation. 'hash' and 'keyGroup' are computed once, by the
 /// index that produced the key, and cached here.
 ///
-/// Lifetime: 'ops' lives as long as the key index / backend. 'handle' is
+/// Lifetime: 'ops' lives as long as the key space / backend. 'handle' is
 /// valid only as long as the producing index promised it - the heap's key
 /// table pins its rows by entry reference count, a byte-keyed index
 /// guarantees its encoded buffer for the current probe only. A handle owns
@@ -82,7 +82,7 @@ class StateKeyHandle {
   bool equals(const StateKeyHandle& other) const;
 
   // Framework-only access: operators pass keys on and read key values
-  // through KeyIndex::extractKeyColumn; they never dereference a handle.
+  // through StateKeySpace::extractKeyColumn; they never dereference a handle.
   const StateKeyOps* ops() const {
     return ops_;
   }
@@ -106,10 +106,10 @@ class StateKeyHandle {
   uint32_t keyGroup_{0};
 };
 
-/// What a backend's key index knows about its physical key: how to compare
+/// What a backend's key space knows about its physical key: how to compare
 /// two handles, encode one into this backend's checkpoint bytes, decode
 /// such bytes back into a key of this index, read a key column of a batch
-/// of keys. One implementation per key space - the heap's over key table
+/// of keys. One implementation per key space - the heap's over heap key space
 /// rows, a byte-keyed backend's over encoded bytes - owned by the key
 /// index and living as long as it.
 class StateKeyOps {

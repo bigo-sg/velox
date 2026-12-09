@@ -36,16 +36,16 @@
 #include "velox/exec/VectorHasher.h"
 #include "velox/experimental/stateful/TypeSerializer.h"
 #include "velox/experimental/stateful/state/CheckpointStream.h"
-#include "velox/experimental/stateful/state/HeapAggregatingState.h"
 #include "velox/experimental/stateful/state/KeyColumnCodec.h"
-#include "velox/experimental/stateful/state/KeyIndex.h"
 #include "velox/experimental/stateful/state/KeyedStateBackend.h"
 #include "velox/experimental/stateful/state/Namespace.h"
 #include "velox/experimental/stateful/state/NamespaceSerializer.h"
 #include "velox/experimental/stateful/state/State.h"
 #include "velox/experimental/stateful/state/StateDescriptor.h"
 #include "velox/experimental/stateful/state/StateKeyHandle.h"
+#include "velox/experimental/stateful/state/StateKeySpace.h"
 #include "velox/experimental/stateful/state/StateRegistry.h"
+#include "velox/experimental/stateful/state/heap/HeapAggregatingState.h"
 #include "velox/serializers/PrestoSerializer.h"
 #include "velox/type/Type.h"
 #include "velox/vector/BaseVector.h"
@@ -54,10 +54,10 @@
 namespace facebook::velox::stateful {
 
 /// A second key space for the contract suite: keys addressed by encoded
-/// bytes, sharing nothing with the heap's key table. Every key is still a
+/// bytes, sharing nothing with the heap's key space. Every key is still a
 /// StateKeyHandle, so the typed states, the registry and the operator code are
 /// the same as on the heap - only the ops behind the handle differ. This is
-/// the shape a RocksDB backend's key index will have (its handles will be
+/// the shape a RocksDB backend's key space will have (its handles will be
 /// views into a per-batch encoding buffer); here the encoded bytes are
 /// interned for the backend's life, which keeps the double simple. Test
 /// only: no RocksDB, no spill, no reclaim (keys are never retired).
@@ -205,9 +205,9 @@ class ByteKeyOps : public StateKeyOps {
 /// The byte-keyed index: probe encodes the batch's key columns into bytes
 /// (the codec) and interns the distinct ones, deduping by bytes. No key
 /// table, no refcounts: the interned bytes live as long as the backend.
-class ByteKeyIndex : public KeyIndex {
+class ByteKeySpace : public StateKeySpace {
  public:
-  ByteKeyIndex(
+  ByteKeySpace(
       std::vector<TypePtr> keyTypes,
       uint32_t maxParallelism,
       memory::MemoryPool* pool)
@@ -310,7 +310,7 @@ struct ByteEntry {
 class ByteEntries {
  public:
   ByteEntries(
-      std::shared_ptr<ByteKeyIndex> index,
+      std::shared_ptr<ByteKeySpace> index,
       std::shared_ptr<NamespaceSerializer> nsSerializer)
       : index_(std::move(index)),
         keySerializer_(index_->keySerializer()),
@@ -385,7 +385,7 @@ class ByteEntries {
  private:
   // Keeps the key space alive as long as the entries hold handles into
   // it: the interned key bytes live in the index's ops.
-  std::shared_ptr<ByteKeyIndex> index_;
+  std::shared_ptr<ByteKeySpace> index_;
   std::shared_ptr<TypeSerializer<StateKeyHandle>> keySerializer_;
   std::shared_ptr<NamespaceSerializer> nsSerializer_;
   // Committed entries by id; the map's order is the snapshot order.
@@ -398,7 +398,7 @@ class ByteValueStateStorage : public ValueStateStorage {
  public:
   ByteValueStateStorage(
       StateMeta meta,
-      std::shared_ptr<ByteKeyIndex> index,
+      std::shared_ptr<ByteKeySpace> index,
       TypeSerializerPtr valueSerializer,
       std::shared_ptr<NamespaceSerializer> nsSerializer)
       : ValueStateStorage(nsSerializer),
@@ -462,7 +462,7 @@ class ByteListStateStorage : public ListStateStorage {
 
   ByteListStateStorage(
       StateMeta meta,
-      std::shared_ptr<ByteKeyIndex> index,
+      std::shared_ptr<ByteKeySpace> index,
       TypeSerializerPtr elementSerializer,
       std::shared_ptr<NamespaceSerializer> nsSerializer)
       : ListStateStorage(nsSerializer),
@@ -560,7 +560,7 @@ class ByteMapStateStorage : public MapStateStorage {
 
   ByteMapStateStorage(
       StateMeta meta,
-      std::shared_ptr<ByteKeyIndex> index,
+      std::shared_ptr<ByteKeySpace> index,
       TypeSerializerPtr userKeySerializer,
       TypeSerializerPtr userValueSerializer,
       std::shared_ptr<NamespaceSerializer> nsSerializer)
@@ -693,7 +693,7 @@ class ByteAggregatingState : public AggregatingState {
  public:
   ByteAggregatingState(
       StateMeta meta,
-      std::shared_ptr<ByteKeyIndex> index,
+      std::shared_ptr<ByteKeySpace> index,
       const AggregatingStateDescriptor& descriptor,
       std::shared_ptr<NamespaceSerializer> nsSerializer)
       : AggregatingState(std::move(nsSerializer)),
@@ -988,7 +988,7 @@ class ByteAggregatingState : public AggregatingState {
   std::map<std::string, StagedRow> staged_;
 };
 
-/// The byte-keyed backend: the key index, the registry of byte storages
+/// The byte-keyed backend: the key space, the registry of byte storages
 /// and the checkpoint plane over per-key-group blocks in the heap layout
 /// (header, key schema id, schema table, one block per key group with one
 /// count-headed block per state, CRC trailer), so the contract suite's
@@ -1001,7 +1001,7 @@ class ByteKeyedStateBackend : public KeyedStateBackend {
       uint32_t startKeyGroup,
       uint32_t numKeyGroups,
       memory::MemoryPool* pool)
-      : index_(std::make_shared<ByteKeyIndex>(
+      : index_(std::make_shared<ByteKeySpace>(
             std::move(keyTypes),
             maxParallelism,
             pool)),
@@ -1012,7 +1012,7 @@ class ByteKeyedStateBackend : public KeyedStateBackend {
     VELOX_CHECK(numKeyGroups > 0, "numKeyGroups must be greater than 0");
   }
 
-  KeyIndex& keyIndex() override {
+  StateKeySpace& keySpace() override {
     return *index_;
   }
 
@@ -1305,7 +1305,7 @@ class ByteKeyedStateBackend : public KeyedStateBackend {
  private:
   static constexpr size_t kRestoreChunkBytes = 4096;
 
-  std::shared_ptr<ByteKeyIndex> index_;
+  std::shared_ptr<ByteKeySpace> index_;
   std::shared_ptr<TypeSerializer<StateKeyHandle>> keySerializer_;
   const uint32_t maxParallelism_;
   const uint32_t startKeyGroup_;

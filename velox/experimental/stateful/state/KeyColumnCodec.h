@@ -25,7 +25,7 @@
 #include "velox/common/memory/MemoryPool.h"
 #include "velox/experimental/stateful/TypeSerializer.h"
 #include "velox/experimental/stateful/state/CheckpointStream.h"
-#include "velox/experimental/stateful/state/StateKey.h"
+#include "velox/experimental/stateful/state/KeyTypeSupport.h"
 #include "velox/vector/BaseVector.h"
 #include "velox/vector/FlatVector.h"
 
@@ -35,7 +35,7 @@ namespace facebook::velox::stateful {
 /// schema: one length-prefixed component per key column, each a null flag
 /// byte followed by the per-type value serializer's payload (the framing
 /// of SharedPtrSerializer). The bytes carry the column values only. The
-/// heap's key ops encode a key table row through it and decode into the
+/// heap's key ops encode a heap key space row through it and decode into the
 /// one-row column vectors its restore door probes with; a byte-keyed
 /// index encodes each probed row's key columns through it and decodes
 /// them back when a key column is read. Snapshot / restore and the
@@ -122,7 +122,7 @@ class KeyColumnCodec {
     }
   }
 
-  /// Encodes every key column of a key table row through the container's
+  /// Encodes every key column of a heap key space row through the container's
   /// extractColumn, in key column order.
   std::string encodeContainerRow(const char* row, exec::RowContainer* container)
       const {

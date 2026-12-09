@@ -61,7 +61,7 @@ class AppendOnlyTopNRanker : public exec::Operator,
 
   void close() override;
 
-  void open(StreamOperatorStateHandler* stateHandler) override;
+  void open(KeyedStateBackend* keyedStateBackend) override;
 
   RowVectorPtr processElements(int64_t key, RowVectorPtr input) override;
 

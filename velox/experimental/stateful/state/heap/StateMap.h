@@ -18,9 +18,9 @@
 #include <utility>
 #include "velox/common/base/BitUtil.h"
 #include "velox/common/base/Exceptions.h"
-#include "velox/experimental/stateful/state/KeyRowLifecycleObserver.h"
 #include "velox/experimental/stateful/state/Namespace.h"
 #include "velox/experimental/stateful/state/StateKeyHandle.h"
+#include "velox/experimental/stateful/state/heap/KeyRowLifecycleObserver.h"
 
 #include <algorithm>
 #include <climits>

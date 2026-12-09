@@ -74,10 +74,10 @@ class RocksDBKeyedStateBackend : public KeyedStateBackend {
   createGroupWindowAggTimerService(
       Triggerable<int64_t, TimeWindow>* triggerable) override;
 
-  // The key index and the key-group range of the non-template
+  // The key space and the key-group range of the non-template
   // KeyedStateBackend face: no engine behind them yet, so not
   // implemented - kept so the declaration compiles, not a capability.
-  KeyIndex& keyIndex() override;
+  StateKeySpace& keySpace() override;
 
   uint32_t maxParallelism() const override;
 

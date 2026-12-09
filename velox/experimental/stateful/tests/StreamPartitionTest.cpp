@@ -32,8 +32,8 @@
 #include "velox/experimental/stateful/RowKind.h"
 #include "velox/experimental/stateful/StatefulTask.h"
 #include "velox/experimental/stateful/StreamElement.h"
-#include "velox/experimental/stateful/state/HeapKeyedStateBackend.h"
 #include "velox/experimental/stateful/state/StateKeyHandle.h"
+#include "velox/experimental/stateful/state/heap/HeapKeyedStateBackend.h"
 #include "velox/type/Type.h"
 
 namespace facebook::velox::stateful::test {
@@ -209,13 +209,13 @@ TEST_F(StreamPartitionTest, carriesRowKindAcrossPartitions) {
 // the same key values (hash same-source), and the channel must be the
 // contiguous-range map of that key group: channel = keyGroup * P / maxP,
 // the dual of the ownership range [ceil(i*maxP/P), floor(((i+1)*maxP-1)/P)].
-// The state side's key groups come from a real backend key table probed
+// The state side's key groups come from a real backend heap key space probed
 // through a KeySelector, never recomputed in the test.
 TEST_F(StreamPartitionTest, keyGroupRoutingMatchesStateOwnership) {
   constexpr uint32_t kMaxP = 128;
   constexpr int kNumPartitions = 4;
   HeapKeyedStateBackend backend({BIGINT()}, kMaxP, 0, kMaxP, pool());
-  KeySelector selector(backend.keyIndex(), {0});
+  KeySelector selector(backend.keySpace(), {0});
 
   std::vector<std::optional<int64_t>> values;
   for (int64_t v = 0; v < 256; ++v) {

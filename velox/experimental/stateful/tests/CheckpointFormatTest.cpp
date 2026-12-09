@@ -27,8 +27,8 @@
 #include "velox/experimental/stateful/KeySelector.h"
 #include "velox/experimental/stateful/TypeSerializer.h"
 #include "velox/experimental/stateful/state/CheckpointStream.h"
-#include "velox/experimental/stateful/state/HeapKeyedStateBackend.h"
 #include "velox/experimental/stateful/state/Namespace.h"
+#include "velox/experimental/stateful/state/heap/HeapKeyedStateBackend.h"
 #include "velox/type/Timestamp.h"
 #include "velox/type/Type.h"
 #include "velox/vector/tests/utils/VectorTestBase.h"
@@ -183,7 +183,7 @@ TEST_F(CheckpointFormatTest, timestampValueEncoding) {
 TEST_F(CheckpointFormatTest, roundTripTimestampNanosAndSharedNull) {
   HeapKeyedStateBackend backendA(
       {BIGINT()}, kMaxParallelism, 0, kMaxParallelism, pool());
-  KeySelector selectorA(backendA.keyIndex(), {0});
+  KeySelector selectorA(backendA.keySpace(), {0});
   auto keysA = probeKeys(selectorA, {17, 34, 51});
   auto tsList = backendA.getOrCreateListState<VoidNamespace>(
       ListStateDescriptor<Timestamp>(
@@ -206,7 +206,7 @@ TEST_F(CheckpointFormatTest, roundTripTimestampNanosAndSharedNull) {
 
   HeapKeyedStateBackend backendB(
       {BIGINT()}, kMaxParallelism, 0, kMaxParallelism, pool());
-  KeySelector selectorB(backendB.keyIndex(), {0});
+  KeySelector selectorB(backendB.keySpace(), {0});
   auto keysB = probeKeys(selectorB, {17, 34, 51});
   auto tsListB = backendB.getOrCreateListState<VoidNamespace>(
       ListStateDescriptor<Timestamp>(
@@ -248,7 +248,7 @@ TEST_F(CheckpointFormatTest, roundTripTimestampNanosAndSharedNull) {
 TEST_F(CheckpointFormatTest, crossProducerStreamRestores) {
   HeapKeyedStateBackend backend(
       {BIGINT()}, kMaxParallelism, 0, kMaxParallelism, pool());
-  KeySelector selector(backend.keyIndex(), {0});
+  KeySelector selector(backend.keySpace(), {0});
   auto key = probeKeys(selector, {42})[0];
   const auto group = key.keyGroup();
   auto list = backend.getOrCreateListState<VoidNamespace>(
@@ -288,7 +288,7 @@ TEST_F(CheckpointFormatTest, crossProducerStreamRestores) {
 TEST_F(CheckpointFormatTest, restoreRejectsCrcMismatch) {
   HeapKeyedStateBackend backendA(
       {BIGINT()}, kMaxParallelism, 0, kMaxParallelism, pool());
-  KeySelector selectorA(backendA.keyIndex(), {0});
+  KeySelector selectorA(backendA.keySpace(), {0});
   auto keysA = probeKeys(selectorA, {42});
   auto listA = backendA.getOrCreateListState<VoidNamespace>(
       ListStateDescriptor<int64_t>("list", int64Serializer(), pool()));
@@ -319,7 +319,7 @@ TEST_F(CheckpointFormatTest, restoreRejectsCrcMismatch) {
 TEST_F(CheckpointFormatTest, restoreWorksWithoutCrcTrailer) {
   HeapKeyedStateBackend backendA(
       {BIGINT()}, kMaxParallelism, 0, kMaxParallelism, pool());
-  KeySelector selectorA(backendA.keyIndex(), {0});
+  KeySelector selectorA(backendA.keySpace(), {0});
   auto keysA = probeKeys(selectorA, {42});
   auto listA = backendA.getOrCreateListState<VoidNamespace>(
       ListStateDescriptor<int64_t>("list", int64Serializer(), pool()));
@@ -334,7 +334,7 @@ TEST_F(CheckpointFormatTest, restoreWorksWithoutCrcTrailer) {
 
   HeapKeyedStateBackend backendB(
       {BIGINT()}, kMaxParallelism, 0, kMaxParallelism, pool());
-  KeySelector selectorB(backendB.keyIndex(), {0});
+  KeySelector selectorB(backendB.keySpace(), {0});
   auto keysB = probeKeys(selectorB, {42});
   auto listB = backendB.getOrCreateListState<VoidNamespace>(
       ListStateDescriptor<int64_t>("list", int64Serializer(), pool()));
@@ -453,7 +453,7 @@ TEST_F(CheckpointFormatTest, restoreRejectsForeignMagicAndVersion) {
 TEST_F(CheckpointFormatTest, timestampKeyColumnRoundTrip) {
   HeapKeyedStateBackend backendA(
       {TIMESTAMP()}, kMaxParallelism, 0, kMaxParallelism, pool());
-  KeySelector selectorA(backendA.keyIndex(), {0});
+  KeySelector selectorA(backendA.keySpace(), {0});
   selectorA.probe(makeRowVector(
       {makeNullableFlatVector<Timestamp>({Timestamp(1700000000, 123456789)})}));
   auto keysA = std::vector<StateKeyHandle>(
@@ -466,7 +466,7 @@ TEST_F(CheckpointFormatTest, timestampKeyColumnRoundTrip) {
 
   HeapKeyedStateBackend backendB(
       {TIMESTAMP()}, kMaxParallelism, 0, kMaxParallelism, pool());
-  KeySelector selectorB(backendB.keyIndex(), {0});
+  KeySelector selectorB(backendB.keySpace(), {0});
   selectorB.probe(makeRowVector(
       {makeNullableFlatVector<Timestamp>({Timestamp(1700000000, 123456789)})}));
   auto keysB = std::vector<StateKeyHandle>(

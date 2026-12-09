@@ -23,10 +23,10 @@
 #include "velox/experimental/stateful/InternalTimerService.h"
 #include "velox/experimental/stateful/state/CheckpointListener.h"
 #include "velox/experimental/stateful/state/CheckpointStream.h"
-#include "velox/experimental/stateful/state/KeyIndex.h"
 #include "velox/experimental/stateful/state/NamespaceSerializer.h"
 #include "velox/experimental/stateful/state/State.h"
 #include "velox/experimental/stateful/state/StateDescriptor.h"
+#include "velox/experimental/stateful/state/StateKeySpace.h"
 #include "velox/experimental/stateful/state/TypedState.h"
 #include "velox/experimental/stateful/window/Window.h"
 #include "velox/vector/ComplexVector.h"
@@ -40,7 +40,7 @@ enum class BackendPhase { kRegistering, kRestoring, kRunning, kClosed };
 // This class is relevant to Flink
 // org.apache.flink.runtime.state.KeyedStateBackend.
 ///
-/// The keyed state backend an operator works through: the key index and
+/// The keyed state backend an operator works through: the key space and
 /// the key-group range, the typed state factories, and the checkpoint /
 /// lifecycle plane - all on one non-template class, since the key type
 /// is fixed (StateKeyHandle) and a backend is created for the operator through
@@ -77,7 +77,7 @@ class KeyedStateBackend : public CheckpointListener {
 
   /// The key-resolution door KeySelectors bind to and probe through; also
   /// the source of the key serializer restore constructs keys with.
-  virtual KeyIndex& keyIndex() = 0;
+  virtual StateKeySpace& keySpace() = 0;
 
   /// Size of the key-group space: keyGroup = hash % maxParallelism.
   virtual uint32_t maxParallelism() const = 0;
@@ -220,7 +220,7 @@ class KeyedStateBackend : public CheckpointListener {
     }
   }
 
-  /// Releases the backend's resources (storages, key table, ...). Valid in
+  /// Releases the backend's resources (storages, heap key space, ...). Valid in
   /// any phase and idempotent: an operator's close() and its destructor
   /// both call it, and the second call finds nothing to do. Nothing but
   /// close() is allowed afterwards.

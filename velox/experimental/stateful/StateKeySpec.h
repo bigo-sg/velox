@@ -36,7 +36,7 @@ namespace facebook::velox::stateful {
 /// initializeStateBackend, not at plan time: the backend additionally
 /// needs the key-group range, which lives only in the task's state
 /// backend parameters (maxParallelism has that one source), and building
-/// there gives the backend ownership of the key table before the first
+/// there gives the backend ownership of the heap key space before the first
 /// input arrives. The spec is the plan-side half of that handshake.
 ///
 /// An empty key set declares global state, as Flink does for keyless

@@ -24,23 +24,23 @@
 #include "velox/common/base/Exceptions.h"
 #include "velox/experimental/stateful/TypeSerializer.h"
 #include "velox/experimental/stateful/state/CheckpointStream.h"
-#include "velox/experimental/stateful/state/HeapAggregatingState.h"
-#include "velox/experimental/stateful/state/HeapStateStorage.h"
-#include "velox/experimental/stateful/state/KeyTable.h"
 #include "velox/experimental/stateful/state/KeyedStateBackend.h"
 #include "velox/experimental/stateful/state/StateRegistry.h"
-#include "velox/experimental/stateful/state/StateTable.h"
+#include "velox/experimental/stateful/state/heap/HeapAggregatingState.h"
+#include "velox/experimental/stateful/state/heap/HeapStateKeySpace.h"
+#include "velox/experimental/stateful/state/heap/HeapStateStorage.h"
+#include "velox/experimental/stateful/state/heap/StateTable.h"
 
 namespace facebook::velox::stateful {
 
 /// Heap-backed keyed state storage, as in Flink AbstractKeyedStateBackend:
-/// the one non-template KeyedStateBackend over the heap's key table. The
-/// backend owns its key table (KeyTable, built at construction from the
-/// plan-declared key types) and every key it hands out is a StateKeyHandle
-/// over a row of that table: every state handle, every KeySelector bound
-/// through keyIndex() and every restored key probes this one table, so a
-/// key restored from a checkpoint and a key probed at runtime are the same
-/// row and the same bucket entry. The namespace is a runtime object on
+/// the one non-template KeyedStateBackend over the heap's key space. The
+/// backend owns its heap key space (HeapStateKeySpace, built at construction
+/// from the plan-declared key types) and every key it hands out is a
+/// StateKeyHandle over a row of that table: every state handle, every
+/// KeySelector bound through keySpace() and every restored key probes this one
+/// table, so a key restored from a checkpoint and a key probed at runtime are
+/// the same row and the same bucket entry. The namespace is a runtime object on
 /// every plane: each family's storage is created under a namespace
 /// serializer, so no state here depends on a concrete namespace type at
 /// compile time.
@@ -76,11 +76,11 @@ class HeapKeyedStateBackend : public KeyedStateBackend {
       uint32_t startKeyGroup,
       uint32_t numKeyGroups,
       memory::MemoryPool* pool)
-      : keyTable_(std::make_unique<KeyTable>(
+      : keySpace_(std::make_unique<HeapStateKeySpace>(
             std::move(keyTypes),
             maxParallelism,
             pool)),
-        keySerializer_(keyTable_->keySerializer()),
+        keySerializer_(keySpace_->keySerializer()),
         maxParallelism_(maxParallelism),
         startKeyGroup_(startKeyGroup),
         numKeyGroups_(numKeyGroups) {
@@ -93,10 +93,10 @@ class HeapKeyedStateBackend : public KeyedStateBackend {
         maxParallelism);
   }
 
-  /// The backend-owned key table; KeySelectors bind to it and probe
+  /// The backend-owned heap key space; KeySelectors bind to it and probe
   /// through their own scratch, restore goes through its private door.
-  KeyIndex& keyIndex() override {
-    return *keyTable_;
+  StateKeySpace& keySpace() override {
+    return *keySpace_;
   }
 
   uint32_t maxParallelism() const override {
@@ -123,11 +123,11 @@ class HeapKeyedStateBackend : public KeyedStateBackend {
   void commit() override {}
 
   /// Erases key rows no state entry references any more (see
-  /// KeyTable::advance). Operators call this at the end of each input
+  /// HeapStateKeySpace::advance). Operators call this at the end of each input
   /// batch; the snapshot runs it first, so dead key rows never sit across
   /// a checkpoint barrier.
   void reclaim() override {
-    keyTable_->advance();
+    keySpace_->advance();
   }
 
   // The pre-generic interface of the base; the stateful operators migrate
@@ -203,7 +203,7 @@ class HeapKeyedStateBackend : public KeyedStateBackend {
         [&](const StateMeta&) {
           return std::make_shared<HeapAggregatingState>(
               std::make_shared<StateTable<char*>>(
-                  startKeyGroup_, numKeyGroups_, keyTable_->keyLifecycle()),
+                  startKeyGroup_, numKeyGroups_, keySpace_->keyLifecycle()),
               descriptor,
               keySerializer_,
               nsSerializer);
@@ -212,7 +212,7 @@ class HeapKeyedStateBackend : public KeyedStateBackend {
 
   // The value / list / map families, engine half (the typed templates on
   // the base wrap these): one erased storage per name in the registry, its
-  // StateTable reporting entry existence to the key table's lifecycle like
+  // StateTable reporting entry existence to the heap key space's lifecycle like
   // the aggregating state's. A second call with the same name returns the
   // storage after the registry's check (kind, namespace and value types
   // by schema and runtime type).
@@ -226,7 +226,7 @@ class HeapKeyedStateBackend : public KeyedStateBackend {
           return std::make_shared<HeapValueStateStorage>(
               meta,
               std::make_shared<StateTable<std::shared_ptr<const void>>>(
-                  startKeyGroup_, numKeyGroups_, keyTable_->keyLifecycle()),
+                  startKeyGroup_, numKeyGroups_, keySpace_->keyLifecycle()),
               valueSerializer,
               keySerializer_,
               nsSerializer);
@@ -244,7 +244,7 @@ class HeapKeyedStateBackend : public KeyedStateBackend {
               meta,
               std::make_shared<StateTable<
                   std::shared_ptr<typename HeapListStateStorage::List>>>(
-                  startKeyGroup_, numKeyGroups_, keyTable_->keyLifecycle()),
+                  startKeyGroup_, numKeyGroups_, keySpace_->keyLifecycle()),
               elementSerializer,
               keySerializer_,
               nsSerializer);
@@ -264,7 +264,7 @@ class HeapKeyedStateBackend : public KeyedStateBackend {
               meta,
               std::make_shared<StateTable<
                   std::shared_ptr<typename HeapMapStateStorage::Map>>>(
-                  startKeyGroup_, numKeyGroups_, keyTable_->keyLifecycle()),
+                  startKeyGroup_, numKeyGroups_, keySpace_->keyLifecycle()),
               userKeySerializer,
               userValueSerializer,
               keySerializer_,
@@ -352,11 +352,11 @@ class HeapKeyedStateBackend : public KeyedStateBackend {
     restoreStream(bytes);
   }
 
-  /// Releases the registry and the key table. Idempotent through close();
+  /// Releases the registry and the heap key space. Idempotent through close();
   /// never throws, since the operator's destructor reaches it too.
   void onClose() override {
     registry_.clear();
-    keyTable_.reset();
+    keySpace_.reset();
     keySerializer_.reset();
   }
 
@@ -493,7 +493,7 @@ class HeapKeyedStateBackend : public KeyedStateBackend {
 
   // Declared before the members seeded from it: the table is the single
   // owner of the key container, the probe machinery and the serializer.
-  std::unique_ptr<KeyTable> keyTable_;
+  std::unique_ptr<HeapStateKeySpace> keySpace_;
   std::shared_ptr<TypeSerializer<StateKeyHandle>> keySerializer_;
   const uint32_t maxParallelism_;
   const uint32_t startKeyGroup_;

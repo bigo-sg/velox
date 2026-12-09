@@ -63,8 +63,8 @@ void WindowAggregator::initializeState() {
       "WindowAggregator is not yet migrated to operator-owned keyed state; "
       "there is no state handler to initialize");
   StateDescriptor stateDesc("window-aggs", "", memoryPool());
-  windowState_ = stateHandler()->getValueState(stateDesc);
-  windowTimerService_ = stateHandler()->createTimerService(this);
+  windowState_ = ownedKeyedStateBackend()->getOrCreateValueState(stateDesc);
+  windowTimerService_ = ownedKeyedStateBackend()->createTimerService(this);
 }
 
 void WindowAggregator::addInput(StreamElementPtr input) {

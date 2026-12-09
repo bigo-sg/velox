@@ -51,10 +51,12 @@ void WindowJoin::initializeState() {
       "WindowJoin is not yet migrated to operator-owned keyed state; there "
       "is no state handler to initialize");
   StateDescriptor leftStateDesc("left-records");
-  leftWindowState_ = stateHandler()->getListState(leftStateDesc);
+  leftWindowState_ =
+      ownedKeyedStateBackend()->getOrCreateListState(leftStateDesc);
   StateDescriptor rightStateDesc("right-records");
-  rightWindowState_ = stateHandler()->getListState(rightStateDesc);
-  timerService_ = stateHandler()->createTimerService(this);
+  rightWindowState_ =
+      ownedKeyedStateBackend()->getOrCreateListState(rightStateDesc);
+  timerService_ = ownedKeyedStateBackend()->createTimerService(this);
 }
 
 bool WindowJoin::isFinished() {

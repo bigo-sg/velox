@@ -28,7 +28,7 @@
 
 namespace facebook::velox::stateful {
 
-/// The probe scratch a key index parks in a client's ProbeResult: allocated
+/// The probe scratch a key space parks in a client's ProbeResult: allocated
 /// by the index on the client's first probe and dying with the result, so
 /// one client's probes never touch another's scratch and the index itself
 /// holds no per-client state. Opaque to the client.
@@ -36,9 +36,9 @@ struct ProbeScratch {
   virtual ~ProbeScratch() = default;
 };
 
-/// One batch's key resolution, filled by KeyIndex::probe for one client.
-/// The keys are the index's StateKeyHandles - the heap's handles are key table
-/// rows the table pins, a byte-keyed index's handles are views into the
+/// One batch's key resolution, filled by StateKeySpace::probe for one client.
+/// The keys are the index's StateKeyHandles - the heap's handles are heap key
+/// space rows the table pins, a byte-keyed index's handles are views into the
 /// encoded buffer this probe filled - and stay valid at least until the
 /// client's next probe; nothing stores a handle beyond that scope. A key
 /// must not be used after the backend's reclaim().
@@ -63,10 +63,10 @@ struct ProbeResult {
   }
 };
 
-/// A key index resolves the keys of a batch: the distinct keys, which input
+/// A key space resolves the keys of a batch: the distinct keys, which input
 /// row carries which, and the first row of each. Every key it hands out is
-/// a StateKeyHandle whose ops is the index's own - the heap's wraps key table
-/// rows, a byte-keyed index's wraps encoded bytes - so nothing in this
+/// a StateKeyHandle whose ops is the index's own - the heap's wraps heap key
+/// space rows, a byte-keyed index's wraps encoded bytes - so nothing in this
 /// surface assumes key rows, a hash table or a persistent key space, and
 /// nothing above it sees a physical key. A KeySelector binds to an index
 /// and contributes its key channels and its result object only.
@@ -77,9 +77,9 @@ struct ProbeResult {
 /// an operator needs to tell a first sight (+I) from a continuation
 /// (-U/+U) - restored entries exist, and an entry removed earlier is created
 /// again on its next rows().
-class KeyIndex {
+class StateKeySpace {
  public:
-  virtual ~KeyIndex() = default;
+  virtual ~StateKeySpace() = default;
 
   /// Resolves one batch of key columns (one VectorPtr per key column, all
   /// of size 'numInput') into 'out'. 'numInput' is explicit because an

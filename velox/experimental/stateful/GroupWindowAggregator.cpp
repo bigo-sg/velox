@@ -54,8 +54,10 @@ void GroupWindowAggregator::initializeState() {
       "GroupWindowAggregator is not yet migrated to operator-owned keyed "
       "state; there is no state handler to initialize");
   StateDescriptor stateDesc("window-aggs");
-  windowState_ = stateHandler()->getGroupValueState(stateDesc);
-  windowTimerService_ = stateHandler()->createGroupWindowAggTimerService(this);
+  windowState_ =
+      ownedKeyedStateBackend()->getOrCreateGroupValueState(stateDesc);
+  windowTimerService_ =
+      ownedKeyedStateBackend()->createGroupWindowAggTimerService(this);
   trigger_ = std::make_shared<AfterEndOfWindow>();
   triggerContext_ = std::make_shared<WindowTriggerContext>(
       trigger_, windowTimerService_, shiftTimeZone_);
@@ -70,7 +72,7 @@ void GroupWindowAggregator::initializeState() {
       windowState_,
       windowTimerService_,
       triggerContext_,
-      stateHandler(),
+      ownedKeyedStateBackend(),
       shiftTimeZone_,
       isEventTime_,
       allowedLateness_);
@@ -301,7 +303,7 @@ WindowContext::WindowContext(
     std::shared_ptr<ValueState<uint32_t, TimeWindow, RowVectorPtr>> windowState,
     std::shared_ptr<InternalTimerService<int64_t, TimeWindow>> timerService,
     std::shared_ptr<TriggerContext> triggerContext,
-    std::shared_ptr<StreamOperatorStateHandler> stateHandler,
+    KeyedStateBackend* keyedStateBackend,
     int shiftTimeZone,
     bool isEventTime,
     int64_t allowedLateness)
@@ -309,13 +311,13 @@ WindowContext::WindowContext(
       windowState_(std::move(windowState)),
       timerService_(std::move(timerService)),
       triggerContext_(std::move(triggerContext)),
-      stateHandler_(std::move(stateHandler)),
+      keyedStateBackend_(keyedStateBackend),
       shiftTimeZone_(shiftTimeZone),
       isEventTime_(isEventTime),
       allowedLateness_(allowedLateness) {}
 
 StatePtr WindowContext::getPartitionedState(StateDescriptor& stateDescriptor) {
-  return stateHandler_->getGroupMapState(stateDescriptor);
+  return keyedStateBackend_->getOrCreateGroupMapState(stateDescriptor);
 }
 
 int64_t WindowContext::currentProcessingTime() {

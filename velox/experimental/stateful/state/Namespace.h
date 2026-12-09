@@ -22,9 +22,10 @@ namespace facebook::velox::stateful {
 
 /// Abstract namespace of keyed state: the second dimension of (key, ns)
 /// addressing, e.g. the window id for window operators. Relevant to Flink's
-/// namespace type N. Orthogonal to StateKey: the namespace must be stripped
-/// out of the key RowContainer because it is dynamically generated (window
-/// ids are not known up front) and cannot be probed jointly with the key.
+/// namespace type N. Orthogonal to StateKeyHandle: the namespace must be
+/// stripped out of the key RowContainer because it is dynamically generated
+/// (window ids are not known up front) and cannot be probed jointly with the
+/// key.
 ///
 /// The namespace crosses engine boundaries as this runtime contract, not as
 /// a static type: state storages erase their namespace dimension to

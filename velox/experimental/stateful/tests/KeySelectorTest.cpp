@@ -24,10 +24,9 @@
 #include "velox/common/memory/MemoryPool.h"
 #include "velox/exec/RowContainer.h"
 #include "velox/experimental/stateful/KeySelector.h"
-#include "velox/experimental/stateful/state/HeapKeyedStateBackend.h"
-#include "velox/experimental/stateful/state/KeyTable.h"
-#include "velox/experimental/stateful/state/StateKey.h"
 #include "velox/experimental/stateful/state/StateKeyHandle.h"
+#include "velox/experimental/stateful/state/heap/HeapKeyedStateBackend.h"
+#include "velox/experimental/stateful/state/heap/HeapStateKeySpace.h"
 #include "velox/type/Type.h"
 #include "velox/vector/tests/utils/VectorTestBase.h"
 
@@ -55,8 +54,8 @@ class KeySelectorTest : public testing::Test, public test::VectorTestBase {
 
 // The collision pair lands on two different rows; nothing merges.
 TEST_F(KeySelectorTest, collisionPairLandsOnDifferentRows) {
-  KeyTable keyTable({BIGINT()}, 128, pool());
-  KeySelector selector(keyTable, {0});
+  HeapStateKeySpace keySpace({BIGINT()}, 128, pool());
+  KeySelector selector(keySpace, {0});
   selector.probe(makeInput({kCollisionKeyA, kCollisionKeyB}));
 
   auto keys = selector.keys();
@@ -89,8 +88,8 @@ TEST_F(KeySelectorTest, collisionPairLandsOnDifferentRows) {
 // Usage 1 (per-row): keys are 1:1 with input rows, equal keys share the row
 // pointer, and repeated probes are idempotent.
 TEST_F(KeySelectorTest, perRowKeys) {
-  KeyTable keyTable({BIGINT()}, 128, pool());
-  KeySelector selector(keyTable, {0});
+  HeapStateKeySpace keySpace({BIGINT()}, 128, pool());
+  KeySelector selector(keySpace, {0});
   selector.probe(makeInput(
       {kCollisionKeyA,
        kCollisionKeyB,
@@ -140,8 +139,8 @@ TEST_F(KeySelectorTest, perRowKeys) {
 // Row pointers stay stable across probes; a key the table has seen is not
 // a new key row again.
 TEST_F(KeySelectorTest, probesAreIncremental) {
-  KeyTable keyTable({BIGINT()}, 128, pool());
-  KeySelector selector(keyTable, {0});
+  HeapStateKeySpace keySpace({BIGINT()}, 128, pool());
+  KeySelector selector(keySpace, {0});
 
   selector.probe(makeInput({kCollisionKeyA}));
   auto firstRows = selector.keys();
@@ -150,7 +149,7 @@ TEST_F(KeySelectorTest, probesAreIncremental) {
   // vector may reallocate); the row itself never moves, so capture the row
   // pointer by value for the cross-probe comparisons below.
   const void* firstRow = firstRows[0].handle();
-  ASSERT_EQ(1, keyTable.keyRows()->numRows());
+  ASSERT_EQ(1, keySpace.keyRows()->numRows());
 
   // The second key is new to the table: its row is the second one, first
   // seen at input row 1.
@@ -158,7 +157,7 @@ TEST_F(KeySelectorTest, probesAreIncremental) {
   auto keys = selector.keys();
   ASSERT_EQ(2, keys.size());
   EXPECT_EQ(firstRow, keys[0].handle());
-  ASSERT_EQ(2, keyTable.keyRows()->numRows());
+  ASSERT_EQ(2, keySpace.keyRows()->numRows());
   auto repRow = selector.repRow();
   ASSERT_EQ(2, repRow.size());
   EXPECT_EQ(0, repRow[0]);
@@ -168,14 +167,14 @@ TEST_F(KeySelectorTest, probesAreIncremental) {
   selector.probe(makeInput({kCollisionKeyB, kCollisionKeyA}));
   keys = selector.keys();
   EXPECT_EQ(firstRow, keys[1].handle());
-  EXPECT_EQ(2, keyTable.keyRows()->numRows());
+  EXPECT_EQ(2, keySpace.keyRows()->numRows());
   EXPECT_EQ(2, selector.distinctKeys().size());
 }
 
 // Null keys form their own group: null equals null, one distinct key.
 TEST_F(KeySelectorTest, nullKeysFormOneGroup) {
-  KeyTable keyTable({BIGINT()}, 128, pool());
-  KeySelector selector(keyTable, {0});
+  HeapStateKeySpace keySpace({BIGINT()}, 128, pool());
+  KeySelector selector(keySpace, {0});
   selector.probe(makeInput({std::nullopt, kCollisionKeyA, std::nullopt}));
 
   auto keys = selector.keys();
@@ -197,8 +196,8 @@ TEST_F(KeySelectorTest, compositeKey) {
       {makeNullableFlatVector<std::string>({"a", "b", "a", "a"}),
        makeNullableFlatVector<int64_t>({1, 1, 1, 2})});
 
-  KeyTable keyTable({VARCHAR(), BIGINT()}, 128, pool());
-  KeySelector selector(keyTable, {0, 1});
+  HeapStateKeySpace keySpace({VARCHAR(), BIGINT()}, 128, pool());
+  KeySelector selector(keySpace, {0, 1});
   selector.probe(input);
 
   auto keys = selector.keys();
@@ -219,8 +218,8 @@ TEST_F(KeySelectorTest, compositeKey) {
 // kHash on rehash). Previously returned row pointers must survive such
 // transitions and the collision pair must stay distinct afterwards.
 TEST_F(KeySelectorTest, rowPointersSurviveHashModeTransitions) {
-  KeyTable keyTable({BIGINT()}, 128, pool());
-  KeySelector selector(keyTable, {0});
+  HeapStateKeySpace keySpace({BIGINT()}, 128, pool());
+  KeySelector selector(keySpace, {0});
 
   // Small non-negative values keep the table in kArray mode.
   selector.probe(makeInput({kCollisionKeyA, kCollisionKeyB}));
@@ -230,14 +229,14 @@ TEST_F(KeySelectorTest, rowPointersSurviveHashModeTransitions) {
   // Large and negative values overflow the value-ID ranges and force the
   // table to rehash into a generic mode.
   selector.probe(makeInput({1LL << 40, -(1LL << 40), -5}));
-  EXPECT_EQ(5, keyTable.keyRows()->numRows());
+  EXPECT_EQ(5, keySpace.keyRows()->numRows());
 
   selector.probe(makeInput({kCollisionKeyA, kCollisionKeyB}));
   auto keys = selector.keys();
   ASSERT_EQ(2, keys.size());
   EXPECT_EQ(rowA, keys[0].handle());
   EXPECT_EQ(rowB, keys[1].handle());
-  EXPECT_EQ(5, keyTable.keyRows()->numRows());
+  EXPECT_EQ(5, keySpace.keyRows()->numRows());
   // distinctKeys() reflects the last probe() input only; the five keys seen
   // so far live on in the key RowContainer / the table.
   EXPECT_EQ(2, selector.distinctKeys().size());
@@ -245,8 +244,8 @@ TEST_F(KeySelectorTest, rowPointersSurviveHashModeTransitions) {
 
 // Empty input is a no-op probe with empty results.
 TEST_F(KeySelectorTest, emptyInput) {
-  KeyTable keyTable({BIGINT()}, 128, pool());
-  KeySelector selector(keyTable, {0});
+  HeapStateKeySpace keySpace({BIGINT()}, 128, pool());
+  KeySelector selector(keySpace, {0});
   selector.probe(makeInput({}));
 
   EXPECT_TRUE(selector.keys().empty());
@@ -264,8 +263,8 @@ TEST_F(KeySelectorTest, emptyInput) {
 // hash and keyGroup are identical at probe time and after a restart, and a
 // restored key lands on the very row it had at probe time.
 TEST_F(KeySelectorTest, probeHashMatchesSerializerChain) {
-  KeyTable keyTable({BIGINT()}, 128, pool());
-  KeySelector selector(keyTable, {0});
+  HeapStateKeySpace keySpace({BIGINT()}, 128, pool());
+  KeySelector selector(keySpace, {0});
   selector.probe(makeInput({kCollisionKeyA, kCollisionKeyB, kCollisionKeyA}));
 
   auto distinct = selector.distinctKeys();
@@ -287,7 +286,7 @@ TEST_F(KeySelectorTest, probeHashMatchesSerializerChain) {
 // serializer round trip.
 TEST_F(KeySelectorTest, floatKeyGroupingSemantics) {
   const auto nan = std::numeric_limits<double>::quiet_NaN();
-  KeyTable doubleTable({DOUBLE()}, 128, pool());
+  HeapStateKeySpace doubleTable({DOUBLE()}, 128, pool());
   KeySelector selector(doubleTable, {0});
 
   selector.probe(makeRowVector({makeNullableFlatVector<double>(
@@ -349,7 +348,7 @@ TEST_F(KeySelectorTest, floatKeyGroupingSemantics) {
 
   // REAL keys follow the same rules.
   const auto nanFloat = std::numeric_limits<float>::quiet_NaN();
-  KeyTable floatTable({REAL()}, 128, pool());
+  HeapStateKeySpace floatTable({REAL()}, 128, pool());
   KeySelector floatSelector(floatTable, {0});
   floatSelector.probe(makeRowVector(
       {makeNullableFlatVector<float>({nanFloat, nanFloat, -0.0f, 0.0f})}));
@@ -361,19 +360,20 @@ TEST_F(KeySelectorTest, floatKeyGroupingSemantics) {
   EXPECT_TRUE(floatKeys[2].equals(floatKeys[3]));
 }
 
-// Unsupported key column types fail at construction of the key table
+// Unsupported key column types fail at construction of the heap key space
 // instead of midway through a probe, a comparison or a serialization.
 TEST_F(KeySelectorTest, unsupportedKeyTypeFailsAtConstruction) {
-  EXPECT_THROW(KeyTable({ARRAY(BIGINT())}, 128, pool()), VeloxException);
+  EXPECT_THROW(
+      HeapStateKeySpace({ARRAY(BIGINT())}, 128, pool()), VeloxException);
 }
 
-// Two selectors bound to one backend's key table probe through their own
+// Two selectors bound to one backend's heap key space probe through their own
 // scratch: one selector's cached results (keys, distinct mapping) survive
 // the other's probes, and both see the same rows through the shared table.
 TEST_F(KeySelectorTest, boundSelectorsDoNotDisturbEachOther) {
   HeapKeyedStateBackend backend({BIGINT()}, 128, 0, 128, pool());
-  KeySelector selectorA(backend.keyIndex(), {0});
-  KeySelector selectorB(backend.keyIndex(), {0});
+  KeySelector selectorA(backend.keySpace(), {0});
+  KeySelector selectorB(backend.keySpace(), {0});
 
   selectorA.probe(makeInput({kCollisionKeyA, kCollisionKeyB}));
   ASSERT_EQ(2, selectorA.distinctKeys().size());
@@ -404,11 +404,11 @@ TEST_F(KeySelectorTest, boundSelectorsDoNotDisturbEachOther) {
 TEST_F(KeySelectorTest, keySerializerIsOwnedByTheTable) {
   HeapKeyedStateBackend backend({BIGINT()}, 128, 0, 128, pool());
   EXPECT_EQ(
-      backend.keyIndex().keySerializer().get(),
-      backend.keyIndex().keySerializer().get());
+      backend.keySpace().keySerializer().get(),
+      backend.keySpace().keySerializer().get());
 
-  KeySelector selectorA(backend.keyIndex(), {0});
-  KeySelector selectorB(backend.keyIndex(), {0});
+  KeySelector selectorA(backend.keySpace(), {0});
+  KeySelector selectorB(backend.keySpace(), {0});
   selectorA.probe(makeInput({kCollisionKeyA}));
   selectorB.probe(makeInput({kCollisionKeyB}));
 
@@ -437,8 +437,8 @@ TEST_F(KeySelectorTest, keySerializerIsOwnedByTheTable) {
 // occurrences, and new again once the entry is gone. The empty key
 // round-trips through the serializer onto that same row.
 TEST_F(KeySelectorTest, globalKeyMapsEveryRowToOneKey) {
-  KeyTable keyTable({}, 128, pool());
-  KeySelector selector(keyTable, {});
+  HeapStateKeySpace keySpace({}, 128, pool());
+  KeySelector selector(keySpace, {});
   selector.probe(makeInput({7, std::nullopt, 7}));
 
   auto keys = selector.keys();
@@ -462,16 +462,16 @@ TEST_F(KeySelectorTest, globalKeyMapsEveryRowToOneKey) {
   ASSERT_EQ(1, selector.repRow().size());
   EXPECT_EQ(0, selector.repRow()[0]);
   EXPECT_EQ(3, selector.groupRows()[0].countSelected());
-  EXPECT_EQ(1, keyTable.keyRows()->numRows());
+  EXPECT_EQ(1, keySpace.keyRows()->numRows());
 
   selector.probe(makeInput({9}));
   keys = selector.keys();
   ASSERT_EQ(1, keys.size());
   EXPECT_EQ(distinct[0].handle(), keys[0].handle());
-  EXPECT_EQ(1, keyTable.keyRows()->numRows());
+  EXPECT_EQ(1, keySpace.keyRows()->numRows());
 
   // The empty key serializes to nothing and lands on the same row.
-  auto serializer = keyTable.keySerializer();
+  auto serializer = keySpace.keySerializer();
   const auto bytes = serializer->serialize(keys[0]);
   EXPECT_TRUE(bytes.empty());
   const auto restored = serializer->deserialize(bytes);

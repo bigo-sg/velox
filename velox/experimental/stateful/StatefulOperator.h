@@ -25,7 +25,6 @@
 #include "velox/experimental/stateful/NativeCallbackBridge.h"
 #include "velox/experimental/stateful/StreamElement.h"
 #include "velox/experimental/stateful/state/StateBackend.h"
-#include "velox/experimental/stateful/state/StreamOperatorStateHandler.h"
 
 namespace facebook::velox::stateful {
 
@@ -135,10 +134,6 @@ class StatefulOperator {
 
   void notifyCheckpointAborted(int64_t checkpointId);
 
-  StreamOperatorStateHandlerPtr stateHandler() const {
-    return stateHandler_;
-  }
-
   memory::MemoryPool* memoryPool() {
     return operator_->pool();
   }
@@ -222,7 +217,6 @@ class StatefulOperator {
   bool sink_;
   bool sourceEmpty_ = true;
   std::unique_ptr<CombinedWatermarkStatus> combinedWatermarkStatus_;
-  StreamOperatorStateHandlerPtr stateHandler_;
   static std::shared_ptr<JniCaller> jniCaller_;
 };
 

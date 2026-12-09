@@ -18,9 +18,9 @@
 #include <memory>
 #include "velox/common/memory/MemoryPool.h"
 #include "velox/experimental/stateful/TypeSerializer.h"
-#include "velox/experimental/stateful/state/RocksDBKeyedStateBackend.h"
-#include "velox/experimental/stateful/state/RocksDBState.h"
 #include "velox/experimental/stateful/state/State.h"
+#include "velox/experimental/stateful/state/rocksdb/RocksDBKeyedStateBackend.h"
+#include "velox/experimental/stateful/state/rocksdb/RocksDBState.h"
 #include "velox/type/Type.h"
 #include "velox/vector/ComplexVector.h"
 
@@ -191,24 +191,24 @@ RocksDBKeyedStateBackend::createGroupWindowAggTimerService(
   VELOX_NYI("RocksDBKeyedStateBackend does not support this legacy state yet");
 }
 
-KeyIndex& RocksDBKeyedStateBackend::keyIndex() {
+StateKeySpace& RocksDBKeyedStateBackend::keySpace() {
   // TODO: implement this with the engine
-  VELOX_NYI("RocksDBKeyedStateBackend does not have a key index yet");
+  VELOX_NYI("RocksDBKeyedStateBackend does not have a key space yet");
 }
 
 uint32_t RocksDBKeyedStateBackend::maxParallelism() const {
   // TODO: implement this with the engine
-  VELOX_NYI("RocksDBKeyedStateBackend does not have a key index yet");
+  VELOX_NYI("RocksDBKeyedStateBackend does not have a key space yet");
 }
 
 uint32_t RocksDBKeyedStateBackend::startKeyGroup() const {
   // TODO: implement this with the engine
-  VELOX_NYI("RocksDBKeyedStateBackend does not have a key index yet");
+  VELOX_NYI("RocksDBKeyedStateBackend does not have a key space yet");
 }
 
 uint32_t RocksDBKeyedStateBackend::numKeyGroups() const {
   // TODO: implement this with the engine
-  VELOX_NYI("RocksDBKeyedStateBackend does not have a key index yet");
+  VELOX_NYI("RocksDBKeyedStateBackend does not have a key space yet");
 }
 
 void RocksDBKeyedStateBackend::onSnapshot(CheckpointSink& /*sink*/) {

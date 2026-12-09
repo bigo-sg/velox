@@ -24,13 +24,13 @@ namespace facebook::velox::stateful {
 KeySelector::~KeySelector() = default;
 
 KeySelector::KeySelector(
-    KeyIndex& keyIndex,
+    StateKeySpace& keySpace,
     std::vector<column_index_t> keyChannels)
-    : keyIndex_(&keyIndex), keyChannels_(std::move(keyChannels)) {
+    : keySpace_(&keySpace), keyChannels_(std::move(keyChannels)) {
   VELOX_CHECK_EQ(
       keyChannels_.size(),
-      keyIndex.keyTypes().size(),
-      "One key channel per key column of the bound key index is required");
+      keySpace.keyTypes().size(),
+      "One key channel per key column of the bound key space is required");
 }
 
 void KeySelector::probe(const RowVectorPtr& input) {
@@ -53,7 +53,7 @@ void KeySelector::probe(const RowVectorPtr& input) {
     keyChildren.push_back(
         BaseVector::loadedVectorShared(input->childAt(channel)));
   }
-  keyIndex_->probe(numInput, std::move(keyChildren), result_);
+  keySpace_->probe(numInput, std::move(keyChildren), result_);
   keys_.clear();
   keys_.reserve(numInput);
   for (vector_size_t row = 0; row < numInput; ++row) {

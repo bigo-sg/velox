@@ -27,7 +27,7 @@
 #include "velox/experimental/stateful/state/Namespace.h"
 #include "velox/experimental/stateful/state/NamespaceSerializer.h"
 #include "velox/experimental/stateful/state/State.h"
-#include "velox/experimental/stateful/state/StateTable.h"
+#include "velox/experimental/stateful/state/heap/StateTable.h"
 
 namespace facebook::velox::stateful {
 
@@ -35,7 +35,7 @@ namespace facebook::velox::stateful {
 /// the three families (ValueStateStorage and its siblings in State.h).
 /// Each storage holds the StateMeta it was created under (name, kind,
 /// namespace and value types), lives in a StateTable keyed by (key,
-/// namespace) and reports entry existence to the key table's lifecycle (so
+/// namespace) and reports entry existence to the heap key space's lifecycle (so
 /// keys whose entries are all gone are reclaimed at the batch boundary);
 /// the user values are erased handles - a shared_ptr value aliases its
 /// pointee, any other value is boxed (eraseType) - serialized through the

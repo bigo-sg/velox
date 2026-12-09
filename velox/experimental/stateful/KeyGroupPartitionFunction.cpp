@@ -41,9 +41,9 @@ std::optional<uint32_t> KeyGroupPartitionFunction::partition(
   rows_.setAll();
 
   // The same per-column decode-and-hash chain the state side runs over
-  // the key columns (KeyTable::runStableHashChain). The channel number is
-  // not mixed into the hash value, so hashes here are bit-identical to
-  // the state side's for the same key values, in the same column order.
+  // the key columns (HeapStateKeySpace::runStableHashChain). The channel number
+  // is not mixed into the hash value, so hashes here are bit-identical to the
+  // state side's for the same key values, in the same column order.
   hashes_.resize(size);
   for (auto i = 0; i < hashers_.size(); ++i) {
     hashers_[i]->decode(*input.childAt(hashers_[i]->channel()), rows_);

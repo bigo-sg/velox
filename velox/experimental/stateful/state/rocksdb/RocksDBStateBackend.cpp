@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-#include "velox/experimental/stateful/state/RocksDBStateBackend.h"
+#include "velox/experimental/stateful/state/rocksdb/RocksDBStateBackend.h"
 
 #include <folly/json/dynamic.h>
 #include <rocksdb/db.h>
@@ -22,8 +22,8 @@
 #include <memory>
 #include <unordered_map>
 #include "velox/common/base/Exceptions.h"
-#include "velox/experimental/stateful/state/RocksDBKeyedStateBackend.h"
 #include "velox/experimental/stateful/state/StateBackend.h"
+#include "velox/experimental/stateful/state/rocksdb/RocksDBKeyedStateBackend.h"
 
 namespace facebook::velox::stateful {
 

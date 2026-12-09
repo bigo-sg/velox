@@ -36,12 +36,12 @@
 #include "velox/experimental/stateful/StatefulTask.h"
 #include "velox/experimental/stateful/TypeSerializer.h"
 #include "velox/experimental/stateful/state/CheckpointStream.h"
-#include "velox/experimental/stateful/state/HashMapStateBackend.h"
 #include "velox/experimental/stateful/state/KeyedStateBackend.h"
 #include "velox/experimental/stateful/state/Namespace.h"
 #include "velox/experimental/stateful/state/StateBackend.h"
 #include "velox/experimental/stateful/state/StateDescriptor.h"
 #include "velox/experimental/stateful/state/TypedState.h"
+#include "velox/experimental/stateful/state/heap/HashMapStateBackend.h"
 
 namespace facebook::velox::stateful::test {
 namespace {
@@ -188,7 +188,7 @@ class KeyedSpyOperator : public StatefulOperator {
 
   /// Stores 'value' under the key of row 'row' of 'input'.
   void store(const RowVectorPtr& input, vector_size_t row, int64_t value) {
-    KeySelector selector(keyedBackend_->keyIndex(), {0});
+    KeySelector selector(keyedBackend_->keySpace(), {0});
     selector.probe(input);
     value_->update(
         selector.keys()[row],
@@ -198,7 +198,7 @@ class KeyedSpyOperator : public StatefulOperator {
 
   // The value under the key of row 0 of 'input', nullopt on a miss.
   std::optional<int64_t> read(const RowVectorPtr& input) {
-    KeySelector selector(keyedBackend_->keyIndex(), {0});
+    KeySelector selector(keyedBackend_->keySpace(), {0});
     selector.probe(input);
     const auto value =
         value_->value(selector.keys()[0], VoidNamespace::instance());

@@ -19,7 +19,7 @@
 #include <vector>
 
 #include "velox/common/base/Exceptions.h"
-#include "velox/experimental/stateful/state/StateMap.h"
+#include "velox/experimental/stateful/state/heap/StateMap.h"
 
 namespace facebook::velox::stateful {
 
@@ -31,7 +31,7 @@ namespace facebook::velox::stateful {
 /// (key, namespace), with the namespace erased to the Namespace contract. All
 /// StateMaps are created eagerly at construction, as in Flink
 /// org.apache.flink.runtime.state.heap.StateTable. Keys are StateKeyHandles of
-/// the backend's key index; the bucket index comes from the key's cached
+/// the backend's key space; the bucket index comes from the key's cached
 /// key group.
 /// @param <S> type of state, a nullable pointer type (miss is nullptr)
 template <typename S>

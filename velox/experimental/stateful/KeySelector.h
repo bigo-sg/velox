@@ -27,13 +27,13 @@
 #include "velox/common/memory/MemoryPool.h"
 #include "velox/experimental/stateful/StatefulPlanNode.h"
 #include "velox/experimental/stateful/TypeSerializer.h"
-#include "velox/experimental/stateful/state/KeyIndex.h"
+#include "velox/experimental/stateful/state/StateKeySpace.h"
 #include "velox/vector/ComplexVector.h"
 #include "velox/vector/SelectivityVector.h"
 
 namespace facebook::velox::stateful {
 
-/// A client of a backend-owned key index: contributes the key channels of
+/// A client of a backend-owned key space: contributes the key channels of
 /// the probe input and its own result object, and nothing else - the key
 /// storage, the probe machinery and the per-client scratch live on the
 /// index (the scratch in the result), so several selectors can bind to one
@@ -53,11 +53,11 @@ namespace facebook::velox::stateful {
 /// selector shape serves every backend's key space.
 class KeySelector {
  public:
-  /// Binds a selector to a backend-owned key index over the user key
+  /// Binds a selector to a backend-owned key space over the user key
   /// channels of the probe input. Empty 'keyChannels' binds to an index
   /// with an empty key set (global state): every input row maps to the one
   /// global key.
-  KeySelector(KeyIndex& keyIndex, std::vector<column_index_t> keyChannels);
+  KeySelector(StateKeySpace& keySpace, std::vector<column_index_t> keyChannels);
 
   /// Deprecated. Kept only until the stateful operators migrate to probe();
   /// see partition().
@@ -107,13 +107,13 @@ class KeySelector {
       column_index_t keyColumn,
       vector_size_t resultOffset,
       const VectorPtr& result) const {
-    keyIndex_->extractKeyColumn(
+    keySpace_->extractKeyColumn(
         keys, rowNumbers, keyColumn, resultOffset, result);
   }
 
   /// The key column types of the bound index, available from construction.
   const std::vector<TypePtr> keyTypes() const {
-    return keyIndex_->keyTypes();
+    return keySpace_->keyTypes();
   }
 
   /// The key serializer over the bound index: serialize(key) encodes a key,
@@ -121,11 +121,11 @@ class KeySelector {
   /// state backend), which it must outlive; two calls return the same
   /// instance.
   std::shared_ptr<TypeSerializer<StateKeyHandle>> keySerializer() {
-    return keyIndex_->keySerializer();
+    return keySpace_->keySerializer();
   }
 
   uint32_t maxParallelism() const {
-    return keyIndex_->maxParallelism();
+    return keySpace_->maxParallelism();
   }
 
   /// Deprecated: partitions 'input' by hash-derived partition id. Distinct
@@ -145,7 +145,7 @@ class KeySelector {
   // Fixed at construction: the bound index and this selector's key
   // channels into the probe input. Null in the deprecated partition()
   // form.
-  KeyIndex* const keyIndex_ = nullptr;
+  StateKeySpace* const keySpace_ = nullptr;
   const std::vector<column_index_t> keyChannels_ = {};
 
   // This client's result and per-row keys, valid until this selector's

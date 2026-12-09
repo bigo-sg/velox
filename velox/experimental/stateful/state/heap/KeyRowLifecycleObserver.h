@@ -21,10 +21,10 @@ namespace facebook::velox::stateful {
 
 /// Reports (key, namespace) entry existence changes to the owner of the
 /// key space. The state tables of a backend notify their observer - the
-/// backend's key index - so it can count, per physical key, how many state
+/// backend's key space - so it can count, per physical key, how many state
 /// entries reference it across all states, and reclaim keys that nothing
-/// references any more (see KeyTable::advance()). An entry overwritten in
-/// place is neither added nor removed: the notifications track existence,
+/// references any more (see HeapStateKeySpace::advance()). An entry overwritten
+/// in place is neither added nor removed: the notifications track existence,
 /// not writes. Tables without an observer (the default) do no bookkeeping.
 class KeyRowLifecycleObserver {
  public:

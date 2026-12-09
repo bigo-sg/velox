@@ -43,7 +43,6 @@
 #include "velox/experimental/stateful/KeySelector.h"
 #include "velox/experimental/stateful/TypeSerializer.h"
 #include "velox/experimental/stateful/state/CheckpointStream.h"
-#include "velox/experimental/stateful/state/HeapKeyedStateBackend.h"
 #include "velox/experimental/stateful/state/KeyedStateBackend.h"
 #include "velox/experimental/stateful/state/Namespace.h"
 #include "velox/experimental/stateful/state/NamespaceSerializer.h"
@@ -51,6 +50,7 @@
 #include "velox/experimental/stateful/state/StateDescriptor.h"
 #include "velox/experimental/stateful/state/StateKeyHandle.h"
 #include "velox/experimental/stateful/state/TypedState.h"
+#include "velox/experimental/stateful/state/heap/HeapKeyedStateBackend.h"
 #include "velox/experimental/stateful/tests/ByteKeyedStateBackend.h"
 #include "velox/functions/prestosql/aggregates/RegisterAggregateFunctions.h"
 #include "velox/type/Type.h"
@@ -63,7 +63,7 @@ using namespace facebook::velox;
 namespace facebook::velox::stateful {
 
 // The backends the contract runs against: the heap storage, whose keys are
-// key-table rows and which commits in place, and the byte-keyed storage,
+// key-space rows and which commits in place, and the byte-keyed storage,
 // whose keys are interned encoded bytes and which commits through a
 // write-back step and so makes the commit() rules observable.
 using BackendTypes =
@@ -374,7 +374,7 @@ TYPED_TEST_SUITE(KeyedStateBackendContractTest, BackendTypes);
 TYPED_TEST(KeyedStateBackendContractTest, rowsHandsOutWiredHandles) {
   SumAggregate sum;
   auto backend = this->makeBackend();
-  KeySelector selector(backend->keyIndex(), {0});
+  KeySelector selector(backend->keySpace(), {0});
   const auto keys = this->probeKeys(
       selector, {kCollisionKeyA, kCollisionKeyB, kCollisionKeyA});
   auto state = this->aggState(*backend, sum.descriptor(this->pool()));
@@ -409,7 +409,7 @@ TYPED_TEST(
     commitKeepsEntriesAndReclaimKeepsTheirKeys) {
   SumAggregate sum;
   auto backend = this->makeBackend();
-  KeySelector selector(backend->keyIndex(), {0});
+  KeySelector selector(backend->keySpace(), {0});
   const auto keys = this->probeKeys(selector, {kCollisionKeyA, kCollisionKeyB});
   auto state = this->aggState(*backend, sum.descriptor(this->pool()));
   const auto rows = this->handles(state, keys);
@@ -456,7 +456,7 @@ TYPED_TEST(
     checkpointStreamsThroughSinkAndSource) {
   SumAggregate sumA;
   auto backendA = this->makeBackend();
-  KeySelector selectorA(backendA->keyIndex(), {0});
+  KeySelector selectorA(backendA->keySpace(), {0});
   const auto keysA =
       this->probeKeys(selectorA, {kCollisionKeyA, kCollisionKeyB});
   auto stateA = this->aggState(*backendA, sumA.descriptor(this->pool()));
@@ -475,7 +475,7 @@ TYPED_TEST(
 
   SumAggregate sumB;
   auto backendB = this->makeBackend();
-  KeySelector selectorB(backendB->keyIndex(), {0});
+  KeySelector selectorB(backendB->keySpace(), {0});
   auto stateB = this->aggState(*backendB, sumB.descriptor(this->pool()));
 
   ChunkingSource source(bytes, 7);
@@ -501,7 +501,7 @@ TYPED_TEST(
   // restoreBytes() takes the same stream through the convenience.
   SumAggregate sumC;
   auto backendC = this->makeBackend();
-  KeySelector selectorC(backendC->keyIndex(), {0});
+  KeySelector selectorC(backendC->keySpace(), {0});
   auto stateC = this->aggState(*backendC, sumC.descriptor(this->pool()));
   backendC->restoreBytes(bytes);
   const auto keysC =
@@ -514,14 +514,14 @@ TYPED_TEST(
 // restore() merges the stream into the states registered beforehand, as in
 // Flink: an entry of the stream overwrites a live entry of the same key, a
 // live entry the stream does not carry is left alone, and a key the stream
-// adds lands in the key table (no new group on probe).
+// adds lands in the heap key space (no new group on probe).
 TYPED_TEST(
     KeyedStateBackendContractTest,
     restoreAccumulatesStreamsOverExistingEntries) {
   constexpr int64_t kLiveOnlyKey = 5;
   SumAggregate sumA;
   auto backendA = this->makeBackend();
-  KeySelector selectorA(backendA->keyIndex(), {0});
+  KeySelector selectorA(backendA->keySpace(), {0});
   const auto keysA =
       this->probeKeys(selectorA, {kCollisionKeyA, kCollisionKeyB});
   auto stateA = this->aggState(*backendA, sumA.descriptor(this->pool()));
@@ -534,7 +534,7 @@ TYPED_TEST(
   // stream does not carry.
   SumAggregate sumB;
   auto backendB = this->makeBackend();
-  KeySelector selectorB(backendB->keyIndex(), {0});
+  KeySelector selectorB(backendB->keySpace(), {0});
   const auto keysDirty =
       this->probeKeys(selectorB, {kCollisionKeyA, kLiveOnlyKey});
   auto stateB = this->aggState(*backendB, sumB.descriptor(this->pool()));
@@ -568,7 +568,7 @@ TYPED_TEST(
   constexpr int64_t kOtherKey = 5;
   SumAggregate sumA;
   auto backendA = this->makeBackend();
-  KeySelector selectorA(backendA->keyIndex(), {0});
+  KeySelector selectorA(backendA->keySpace(), {0});
   const auto keysA = this->probeKeys(selectorA, {kCollisionKeyA});
   auto stateA = this->aggState(*backendA, sumA.descriptor(this->pool()));
   const auto rowsA = this->handles(stateA, keysA);
@@ -577,7 +577,7 @@ TYPED_TEST(
 
   SumAggregate sumC;
   auto backendC = this->makeBackend();
-  KeySelector selectorC(backendC->keyIndex(), {0});
+  KeySelector selectorC(backendC->keySpace(), {0});
   const auto keysC = this->probeKeys(selectorC, {kOtherKey});
   auto stateC = this->aggState(*backendC, sumC.descriptor(this->pool()));
   const auto rowsC = this->handles(stateC, keysC);
@@ -586,7 +586,7 @@ TYPED_TEST(
 
   SumAggregate sumB;
   auto backendB = this->makeBackend();
-  KeySelector selectorB(backendB->keyIndex(), {0});
+  KeySelector selectorB(backendB->keySpace(), {0});
   auto stateB = this->aggState(*backendB, sumB.descriptor(this->pool()));
   backendB->beginRestore();
   BufferCheckpointSource sourceA(bytesA);
@@ -611,7 +611,7 @@ TYPED_TEST(
 TYPED_TEST(KeyedStateBackendContractTest, restoreFlushesUncommittedRows) {
   SumAggregate sumA;
   auto backendA = this->makeBackend();
-  KeySelector selectorA(backendA->keyIndex(), {0});
+  KeySelector selectorA(backendA->keySpace(), {0});
   const auto keysA =
       this->probeKeys(selectorA, {kCollisionKeyA, kCollisionKeyB});
   auto stateA = this->aggState(*backendA, sumA.descriptor(this->pool()));
@@ -624,7 +624,7 @@ TYPED_TEST(KeyedStateBackendContractTest, restoreFlushesUncommittedRows) {
   // storage this is exactly the row the next rows() would hand back.
   SumAggregate sumB;
   auto backendB = this->makeBackend();
-  KeySelector selectorB(backendB->keyIndex(), {0});
+  KeySelector selectorB(backendB->keySpace(), {0});
   const auto keysStaged = this->probeKeys(selectorB, {kCollisionKeyA});
   auto stateB = this->aggState(*backendB, sumB.descriptor(this->pool()));
   const auto rowsStaged = this->handles(stateB, keysStaged);
@@ -655,7 +655,7 @@ TYPED_TEST(KeyedStateBackendContractTest, restoreFlushesUncommittedRows) {
 TYPED_TEST(KeyedStateBackendContractTest, rowsReportsCreatedEntries) {
   SumAggregate sumA;
   auto backendA = this->makeBackend();
-  KeySelector selectorA(backendA->keyIndex(), {0});
+  KeySelector selectorA(backendA->keySpace(), {0});
   const auto keysA =
       this->probeKeys(selectorA, {kCollisionKeyA, kCollisionKeyB});
   auto stateA = this->aggState(*backendA, sumA.descriptor(this->pool()));
@@ -672,7 +672,7 @@ TYPED_TEST(KeyedStateBackendContractTest, rowsReportsCreatedEntries) {
 
   SumAggregate sumB;
   auto backendB = this->makeBackend();
-  KeySelector selectorB(backendB->keyIndex(), {0});
+  KeySelector selectorB(backendB->keySpace(), {0});
   auto stateB = this->aggState(*backendB, sumB.descriptor(this->pool()));
   backendB->restoreBytes(bytes);
   const auto keysB =
@@ -699,7 +699,7 @@ TYPED_TEST(
     operatorColumnsStartAtTheirInitialValuesAndRoundTrip) {
   SumAggregate sumA;
   auto backendA = this->makeBackend();
-  KeySelector selectorA(backendA->keyIndex(), {0});
+  KeySelector selectorA(backendA->keySpace(), {0});
   const auto keysA =
       this->probeKeys(selectorA, {kCollisionKeyA, kCollisionKeyB});
   auto stateA = this->aggState(*backendA, sumA.descriptor(this->pool(), true));
@@ -731,7 +731,7 @@ TYPED_TEST(
   // written values come back, next to the accumulators.
   SumAggregate sumB;
   auto backendB = this->makeBackend();
-  KeySelector selectorB(backendB->keyIndex(), {0});
+  KeySelector selectorB(backendB->keySpace(), {0});
   auto stateB = this->aggState(*backendB, sumB.descriptor(this->pool(), true));
   backendB->restoreBytes(bytes);
   const auto keysB =
@@ -759,7 +759,7 @@ TYPED_TEST(
     restoreSkipsKeyGroupsOutsideTheBackendRange) {
   SumAggregate sumA;
   auto backendA = this->makeBackend();
-  KeySelector selectorA(backendA->keyIndex(), {0});
+  KeySelector selectorA(backendA->keySpace(), {0});
   const auto keysA =
       this->probeKeys(selectorA, {kCollisionKeyA, kCollisionKeyB});
   ASSERT_NE(keysA[0].keyGroup(), keysA[1].keyGroup());
@@ -772,7 +772,7 @@ TYPED_TEST(
   // The backend owns A's key group alone.
   SumAggregate sumB;
   auto backendB = this->makeBackend(keysA[0].keyGroup(), 1);
-  KeySelector selectorB(backendB->keyIndex(), {0});
+  KeySelector selectorB(backendB->keySpace(), {0});
   auto stateB = this->aggState(*backendB, sumB.descriptor(this->pool()));
   backendB->restoreBytes(bytes);
 
@@ -794,7 +794,7 @@ TYPED_TEST(
 // records, and a disjoint one is the normal case.
 TYPED_TEST(KeyedStateBackendContractTest, restoreSkipsDisjointStream) {
   auto backendProbe = this->makeBackend();
-  KeySelector selectorProbe(backendProbe->keyIndex(), {0});
+  KeySelector selectorProbe(backendProbe->keySpace(), {0});
   const auto probed =
       this->probeKeys(selectorProbe, {kCollisionKeyA, kCollisionKeyB});
   ASSERT_NE(probed[0].keyGroup(), probed[1].keyGroup());
@@ -802,7 +802,7 @@ TYPED_TEST(KeyedStateBackendContractTest, restoreSkipsDisjointStream) {
   // A's stream covers A's key group alone.
   SumAggregate sumA;
   auto backendA = this->makeBackend(probed[0].keyGroup(), 1);
-  KeySelector selectorA(backendA->keyIndex(), {0});
+  KeySelector selectorA(backendA->keySpace(), {0});
   auto stateA = this->aggState(*backendA, sumA.descriptor(this->pool()));
   const auto keysA = this->probeKeys(selectorA, {kCollisionKeyA});
   sumA.add(this->handles(stateA, keysA)[0], this->one(7));
@@ -815,7 +815,7 @@ TYPED_TEST(KeyedStateBackendContractTest, restoreSkipsDisjointStream) {
   backendB->restoreBytes(bytes);
   EXPECT_EQ(1, backendB->skippedNonOverlappingStreams());
   EXPECT_EQ(BackendPhase::kRunning, backendB->phase());
-  KeySelector selectorB(backendB->keyIndex(), {0});
+  KeySelector selectorB(backendB->keySpace(), {0});
   const auto keysB = this->probeKeys(selectorB, {kCollisionKeyB});
   bool created[1] = {false};
   this->handles(stateB, {keysB[0]}, created);
@@ -830,7 +830,7 @@ TYPED_TEST(KeyedStateBackendContractTest, restoreSkipsDisjointStream) {
 TYPED_TEST(KeyedStateBackendContractTest, closeReleasesAndLifecycleIsChecked) {
   SumAggregate sum;
   auto backend = this->makeBackend();
-  KeySelector selector(backend->keyIndex(), {0});
+  KeySelector selector(backend->keySpace(), {0});
   this->probeKeys(selector, {kCollisionKeyA});
   this->aggState(*backend, sum.descriptor(this->pool()));
   const auto bytes = backend->snapshotBytes();
@@ -894,7 +894,7 @@ TYPED_TEST(KeyedStateBackendContractTest, registryRefusesConflictingReuse) {
   EXPECT_EQ(2, backend->registry().size());
   // The registered states are the ones asked for: same storage, same
   // adapter checks, a write through one adapter reads through the other.
-  KeySelector selector(backend->keyIndex(), {0});
+  KeySelector selector(backend->keySpace(), {0});
   const auto keys = this->probeKeys(selector, {kCollisionKeyA});
   value->update(keys[0], this->ns, std::make_shared<int64_t>(7));
   const auto reread =
@@ -912,7 +912,7 @@ TYPED_TEST(KeyedStateBackendContractTest, registryRefusesConflictingReuse) {
 TYPED_TEST(KeyedStateBackendContractTest, stateRefusesNamespaceOfAnotherKind) {
   SumAggregate sum;
   auto backend = this->makeBackend();
-  KeySelector selector(backend->keyIndex(), {0});
+  KeySelector selector(backend->keySpace(), {0});
   const auto keys = this->probeKeys(selector, {kCollisionKeyA});
   this->sharedValueState(*backend, "v");
   const auto valueStorage = std::dynamic_pointer_cast<ValueStateStorage>(
@@ -936,7 +936,7 @@ TYPED_TEST(KeyedStateBackendContractTest, stateRefusesNamespaceOfAnotherKind) {
 // identity nor the values extractKeyColumn reads back.
 TYPED_TEST(KeyedStateBackendContractTest, keysOwnTheirValues) {
   auto backend = this->makeBackend();
-  KeySelector selector(backend->keyIndex(), {0});
+  KeySelector selector(backend->keySpace(), {0});
   auto state = this->sharedValueState(*backend, "value");
   auto input = this->int64s({kCollisionKeyA});
   const auto rowVector = this->makeRowVector({input});
@@ -969,7 +969,7 @@ TYPED_TEST(KeyedStateBackendContractTest, keysOwnTheirValues) {
 // behind the index.
 TYPED_TEST(KeyedStateBackendContractTest, extractKeyColumnReadsKeyValues) {
   auto backend = this->makeBackend();
-  KeySelector selector(backend->keyIndex(), {0});
+  KeySelector selector(backend->keySpace(), {0});
   this->probeKeys(selector, {kCollisionKeyA, kCollisionKeyB, kCollisionKeyA});
   const auto distinct = selector.distinctKeys();
   ASSERT_EQ(2, distinct.size());
@@ -984,7 +984,7 @@ TYPED_TEST(KeyedStateBackendContractTest, extractKeyColumnReadsKeyValues) {
   // the positions in reverse order.
   auto shifted = this->int64s({0, 0, 0});
   const std::vector<vector_size_t> reversed{1, 0};
-  backend->keyIndex().extractKeyColumn(distinct, reversed, 0, 1, shifted);
+  backend->keySpace().extractKeyColumn(distinct, reversed, 0, 1, shifted);
   EXPECT_EQ(0, shifted->valueAt(0));
   EXPECT_EQ(kCollisionKeyB, shifted->valueAt(1));
   EXPECT_EQ(kCollisionKeyA, shifted->valueAt(2));
@@ -994,12 +994,12 @@ TYPED_TEST(KeyedStateBackendContractTest, extractKeyColumnReadsKeyValues) {
   // foreign row pointer.
   auto withNull = this->int64s({0, 0});
   const std::vector<vector_size_t> negative{0, -1};
-  backend->keyIndex().extractKeyColumn(distinct, negative, 0, 0, withNull);
+  backend->keySpace().extractKeyColumn(distinct, negative, 0, 0, withNull);
   EXPECT_EQ(kCollisionKeyA, withNull->valueAt(0));
   EXPECT_TRUE(withNull->isNullAt(1));
   const std::vector<vector_size_t> pastEnd{0, 2};
   VELOX_ASSERT_THROW(
-      backend->keyIndex().extractKeyColumn(distinct, pastEnd, 0, 0, withNull),
+      backend->keySpace().extractKeyColumn(distinct, pastEnd, 0, 0, withNull),
       "past the end of the keys");
 }
 
@@ -1009,7 +1009,7 @@ TYPED_TEST(KeyedStateBackendContractTest, extractKeyColumnReadsKeyValues) {
 // update removes the entry: nothing stored carries a null.
 TYPED_TEST(KeyedStateBackendContractTest, valueStateRoundTrips) {
   auto backendA = this->makeBackend();
-  KeySelector selectorA(backendA->keyIndex(), {0});
+  KeySelector selectorA(backendA->keySpace(), {0});
   const auto keysA =
       this->probeKeys(selectorA, {kCollisionKeyA, kCollisionKeyB});
   auto stateA = this->sharedValueState(*backendA, "value");
@@ -1030,7 +1030,7 @@ TYPED_TEST(KeyedStateBackendContractTest, valueStateRoundTrips) {
   const auto bytes = backendA->snapshotBytes();
 
   auto backendB = this->makeBackend();
-  KeySelector selectorB(backendB->keyIndex(), {0});
+  KeySelector selectorB(backendB->keySpace(), {0});
   auto stateB = this->sharedValueState(*backendB, "value");
   backendB->restoreBytes(bytes);
   const auto keysB =
@@ -1046,7 +1046,7 @@ TYPED_TEST(KeyedStateBackendContractTest, valueStateRoundTrips) {
 // survive a checkpoint.
 TYPED_TEST(KeyedStateBackendContractTest, scalarValueStateTellsMissFromZero) {
   auto backendA = this->makeBackend();
-  KeySelector selectorA(backendA->keyIndex(), {0});
+  KeySelector selectorA(backendA->keySpace(), {0});
   const auto keysA =
       this->probeKeys(selectorA, {kCollisionKeyA, kCollisionKeyB});
   auto stateA =
@@ -1062,7 +1062,7 @@ TYPED_TEST(KeyedStateBackendContractTest, scalarValueStateTellsMissFromZero) {
   const auto bytes = backendA->snapshotBytes();
 
   auto backendB = this->makeBackend();
-  KeySelector selectorB(backendB->keyIndex(), {0});
+  KeySelector selectorB(backendB->keySpace(), {0});
   auto stateB =
       backendB->template getOrCreateValueState<VoidNamespace, int64_t>(
           ValueStateDescriptor<int64_t>(
@@ -1082,7 +1082,7 @@ TYPED_TEST(KeyedStateBackendContractTest, scalarValueStateTellsMissFromZero) {
 // pointer-like null element is an element: stored as null, read as null.
 TYPED_TEST(KeyedStateBackendContractTest, listStateRoundTrips) {
   auto backendA = this->makeBackend();
-  KeySelector selectorA(backendA->keyIndex(), {0});
+  KeySelector selectorA(backendA->keySpace(), {0});
   const auto keysA =
       this->probeKeys(selectorA, {kCollisionKeyA, kCollisionKeyB});
   auto stateA = backendA->template getOrCreateListState<VoidNamespace, int64_t>(
@@ -1105,7 +1105,7 @@ TYPED_TEST(KeyedStateBackendContractTest, listStateRoundTrips) {
   const auto bytes = backendA->snapshotBytes();
 
   auto backendB = this->makeBackend();
-  KeySelector selectorB(backendB->keyIndex(), {0});
+  KeySelector selectorB(backendB->keySpace(), {0});
   auto stateB = backendB->template getOrCreateListState<VoidNamespace, int64_t>(
       ListStateDescriptor<int64_t>(
           "list", this->int64Serializer(), this->pool()));
@@ -1132,7 +1132,7 @@ TYPED_TEST(KeyedStateBackendContractTest, listStateRoundTrips) {
 // an engaged optional holding null, entries() carries it.
 TYPED_TEST(KeyedStateBackendContractTest, mapStateRoundTrips) {
   auto backendA = this->makeBackend();
-  KeySelector selectorA(backendA->keyIndex(), {0});
+  KeySelector selectorA(backendA->keySpace(), {0});
   const auto keysA =
       this->probeKeys(selectorA, {kCollisionKeyA, kCollisionKeyB});
   auto stateA =
@@ -1170,7 +1170,7 @@ TYPED_TEST(KeyedStateBackendContractTest, mapStateRoundTrips) {
   const auto bytes = backendA->snapshotBytes();
 
   auto backendB = this->makeBackend();
-  KeySelector selectorB(backendB->keyIndex(), {0});
+  KeySelector selectorB(backendB->keySpace(), {0});
   auto stateB =
       backendB->template getOrCreateMapState<VoidNamespace, int64_t, int64_t>(
           MapStateDescriptor<int64_t, int64_t>(

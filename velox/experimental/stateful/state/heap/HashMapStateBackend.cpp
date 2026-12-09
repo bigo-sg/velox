@@ -13,9 +13,9 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-#include "velox/experimental/stateful/state/HashMapStateBackend.h"
+#include "velox/experimental/stateful/state/heap/HashMapStateBackend.h"
 
-#include "velox/experimental/stateful/state/HeapKeyedStateBackend.h"
+#include "velox/experimental/stateful/state/heap/HeapKeyedStateBackend.h"
 
 namespace facebook::velox::stateful {
 

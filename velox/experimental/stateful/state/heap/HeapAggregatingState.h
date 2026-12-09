@@ -33,7 +33,7 @@
 #include "velox/experimental/stateful/state/NamespaceSerializer.h"
 #include "velox/experimental/stateful/state/State.h"
 #include "velox/experimental/stateful/state/StateDescriptor.h"
-#include "velox/experimental/stateful/state/StateTable.h"
+#include "velox/experimental/stateful/state/heap/StateTable.h"
 #include "velox/serializers/PrestoSerializer.h"
 #include "velox/type/Type.h"
 #include "velox/vector/BaseVector.h"
@@ -76,7 +76,7 @@ class HeapAggregatingState : public AggregatingState {
       : AggregatingState(std::move(nsSerializer)),
         stateTable_(std::move(stateTable)),
         valueRows_(std::make_unique<exec::RowContainer>(
-            // No key columns: keys live in the backend's key table and the
+            // No key columns: keys live in the backend's heap key space and the
             // value rows host the accumulators and the operator columns.
             std::vector<TypePtr>{},
             true,

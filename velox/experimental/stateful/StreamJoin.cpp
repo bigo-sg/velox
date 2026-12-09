@@ -45,9 +45,9 @@ void StreamJoin::initializeState() {
       "StreamJoin is not yet migrated to operator-owned keyed state; there "
       "is no state handler to initialize");
   leftRecordStateView_ =
-      JoinRecordStateViews::create(stateHandler().get(), "left-records", 0);
-  rightRecordStateView_ =
-      JoinRecordStateViews::create(stateHandler().get(), "right-records", 0);
+      JoinRecordStateViews::create(ownedKeyedStateBackend(), "left-records", 0);
+  rightRecordStateView_ = JoinRecordStateViews::create(
+      ownedKeyedStateBackend(), "right-records", 0);
 }
 
 bool StreamJoin::isFinished() {

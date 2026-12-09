@@ -17,6 +17,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstring>
 #include <functional>
 #include <memory>
 #include <string>
@@ -29,11 +30,16 @@
 #include "velox/common/memory/MemoryPool.h"
 #include "velox/common/memory/RawVector.h"
 #include "velox/exec/HashTable.h"
+#include "velox/exec/RowContainer.h"
 #include "velox/exec/VectorHasher.h"
 #include "velox/experimental/stateful/state/KeyColumnCodec.h"
-#include "velox/experimental/stateful/state/KeyIndex.h"
-#include "velox/experimental/stateful/state/KeyRowLifecycleObserver.h"
-#include "velox/experimental/stateful/state/StateKey.h"
+#include "velox/experimental/stateful/state/KeyTypeSupport.h"
+#include "velox/experimental/stateful/state/StateKeySpace.h"
+#include "velox/experimental/stateful/state/heap/KeyRowLifecycleObserver.h"
+#include "velox/type/FloatingPointUtil.h"
+#include "velox/type/HugeInt.h"
+#include "velox/type/StringView.h"
+#include "velox/type/Timestamp.h"
 #include "velox/type/Type.h"
 #include "velox/vector/BaseVector.h"
 #include "velox/vector/ComplexVector.h"
@@ -41,9 +47,9 @@
 
 namespace facebook::velox::stateful {
 
-/// The heap's StateKeyOps: the physical key is one row of the key table's
+/// The heap's StateKeyOps: the physical key is one row of the heap key space's
 /// RowContainer, so a handle is that row's address. Equality is the exact
-/// column-wise comparison of RowContainerKeySchema (hash only buckets, so
+/// column-wise comparison of the key columns (hash only buckets, so
 /// distinct keys never merge, not even under hash collisions); serde goes
 /// through the column codec and decode re-interns the decoded columns
 /// through the table's probe door, so a restored key and a runtime-probed
@@ -57,21 +63,22 @@ class HeapStateKeyOps : public StateKeyOps {
       std::function<StateKeyHandle(std::vector<VectorPtr> keyColumns)>;
 
   HeapStateKeyOps(
-      const RowContainerKeySchema* schema,
+      exec::RowContainer* rows,
+      std::vector<TypePtr> keyTypes,
       memory::MemoryPool* pool,
       Probe probe)
-      : schema_(schema),
-        codec_(schema->keyTypes(), pool),
+      : rows_(rows),
+        keyTypes_(std::move(keyTypes)),
+        codec_(keyTypes_, pool),
         probe_(std::move(probe)) {}
 
   bool equalHandles(const void* lhs, const void* rhs) const override {
-    return schema_->rowsEqual(
+    return rowsEqual(
         static_cast<const char*>(lhs), static_cast<const char*>(rhs));
   }
 
   std::string serialize(const void* handle) const override {
-    return codec_.encodeContainerRow(
-        static_cast<const char*>(handle), schema_->container());
+    return codec_.encodeContainerRow(static_cast<const char*>(handle), rows_);
   }
 
   StateKeyHandle deserialize(std::string_view bytes) const override {
@@ -105,7 +112,7 @@ class HeapStateKeyOps : public StateKeyOps {
           "extractKeyColumn received a key of another key space");
       rows[i] = static_cast<const char*>(keys[i].handle());
     }
-    schema_->container()->extractColumn(
+    rows_->extractColumn(
         const_cast<char**>(rows.data()),
         rowNumbers,
         static_cast<int32_t>(keyColumn),
@@ -114,12 +121,85 @@ class HeapStateKeyOps : public StateKeyOps {
   }
 
  private:
-  const RowContainerKeySchema* schema_;
+  /// Exact column-wise equality of two key rows: the null flags first, then
+  /// the fixed-width, float (NaN-aware) and string columns - the rules the
+  /// probe hash chain applies, so equality never disagrees with the hash.
+  bool rowsEqual(const char* lhs, const char* rhs) const {
+    for (size_t i = 0; i < keyTypes_.size(); ++i) {
+      const auto column = rows_->columnAt(i);
+      // For a non-nullable column nullMask() is 0, so the check is always
+      // false and always safe (see RowColumn::PackOffsets).
+      const bool lhsNull = (lhs[column.nullByte()] & column.nullMask()) != 0;
+      const bool rhsNull = (rhs[column.nullByte()] & column.nullMask()) != 0;
+      if (lhsNull != rhsNull) {
+        return false;
+      }
+      if (lhsNull) {
+        continue;
+      }
+      const char* lhsValue = lhs + column.offset();
+      const char* rhsValue = rhs + column.offset();
+      switch (keyTypes_[i]->kind()) {
+#define VELOX_STATEFUL_COMPARE_FIXED_WIDTH(KIND)      \
+  case TypeKind::KIND: {                              \
+    using T = TypeTraits<TypeKind::KIND>::NativeType; \
+    if (*reinterpret_cast<const T*>(lhsValue) !=      \
+        *reinterpret_cast<const T*>(rhsValue)) {      \
+      return false;                                   \
+    }                                                 \
+    break;                                            \
+  }
+#define VELOX_STATEFUL_COMPARE_FLOAT(KIND)                       \
+  case TypeKind::KIND: {                                         \
+    using T = TypeTraits<TypeKind::KIND>::NativeType;            \
+    /* Mirrors the probe-side grouping semantics: NaN equals NaN \
+       (one group) and -0.0 equals +0.0, the same rules the      \
+       NaN-aware hash chain applies, so equality never disagrees \
+       with the hash. */                                         \
+    if (!util::floating_point::NaNAwareEquals<T>{}(              \
+            *reinterpret_cast<const T*>(lhsValue),               \
+            *reinterpret_cast<const T*>(rhsValue))) {            \
+      return false;                                              \
+    }                                                            \
+    break;                                                       \
+  }
+        VELOX_STATEFUL_COMPARE_FIXED_WIDTH(BOOLEAN)
+        VELOX_STATEFUL_COMPARE_FIXED_WIDTH(TINYINT)
+        VELOX_STATEFUL_COMPARE_FIXED_WIDTH(SMALLINT)
+        VELOX_STATEFUL_COMPARE_FIXED_WIDTH(INTEGER)
+        VELOX_STATEFUL_COMPARE_FIXED_WIDTH(BIGINT)
+        VELOX_STATEFUL_COMPARE_FIXED_WIDTH(HUGEINT)
+        VELOX_STATEFUL_COMPARE_FLOAT(REAL)
+        VELOX_STATEFUL_COMPARE_FLOAT(DOUBLE)
+        VELOX_STATEFUL_COMPARE_FIXED_WIDTH(TIMESTAMP)
+#undef VELOX_STATEFUL_COMPARE_FIXED_WIDTH
+#undef VELOX_STATEFUL_COMPARE_FLOAT
+        case TypeKind::VARCHAR:
+        case TypeKind::VARBINARY: {
+          const auto& lhsView = *reinterpret_cast<const StringView*>(lhsValue);
+          const auto& rhsView = *reinterpret_cast<const StringView*>(rhsValue);
+          if (lhsView.size() != rhsView.size() ||
+              std::memcmp(lhsView.data(), rhsView.data(), lhsView.size()) !=
+                  0) {
+            return false;
+          }
+          break;
+        }
+        default:
+          VELOX_NYI(
+              "State key column type {} is not supported yet",
+              keyTypes_[i]->kindName());
+      }
+    }
+    return true;
+  }
+  exec::RowContainer* rows_;
+  const std::vector<TypePtr> keyTypes_;
   const KeyColumnCodec codec_;
   const Probe probe_;
 };
 
-/// The heap backend's key table: one native hash table groupProbe path
+/// The heap backend's heap key space: one native hash table groupProbe path
 /// over the user key columns, the stable hash chain that defines key
 /// identity (hash / key group), the key RowContainer, the key ops and the
 /// key serializer over it. The hash is used only for bucketing; after a
@@ -140,7 +220,7 @@ class HeapStateKeyOps : public StateKeyOps {
 /// the row at the next one.
 ///
 /// Owned by the state backend for its lifetime. KeySelectors bind to it
-/// as the backend's KeyIndex; each client's probe scratch (the lookup, the
+/// as the backend's StateKeySpace; each client's probe scratch (the lookup, the
 /// stable hashes, the row-to-distinct map) lives in that client's
 /// ProbeResult, so several clients probe the same table without disturbing
 /// each other, and the table itself holds no per-client state. Restore
@@ -157,7 +237,7 @@ class HeapStateKeyOps : public StateKeyOps {
 /// decided by the planner as in Flink; the creation entry
 /// (StateBackend::createKeyedStateBackend) rejects a global key set on a
 /// subtask that does not own key group 0.
-class KeyTable : public KeyIndex, public KeyRowLifecycleObserver {
+class HeapStateKeySpace : public StateKeySpace, public KeyRowLifecycleObserver {
  public:
   /// 'keyTypes' are the key column types as declared by the plan, empty
   /// for global state (see the class comment); the container, the hash
@@ -166,7 +246,7 @@ class KeyTable : public KeyIndex, public KeyRowLifecycleObserver {
   /// arrives. 'maxParallelism' feeds keyGroup() = hash % maxParallelism and
   /// must be the same in every place that derives key groups (shuffle,
   /// probe, snapshot, restore).
-  KeyTable(
+  HeapStateKeySpace(
       std::vector<TypePtr> keyTypes,
       uint32_t maxParallelism,
       memory::MemoryPool* pool)
@@ -221,12 +301,11 @@ class KeyTable : public KeyIndex, public KeyRowLifecycleObserver {
         stableHashers_.push_back(exec::VectorHasher::create(keyTypes_[i], i));
       }
     }
-    schema_ = std::make_unique<RowContainerKeySchema>(rows, keyTypes_);
     // The ops and the serializer bind the schema and re-probe restored keys
     // through this table; ownership here makes it a structural guarantee
     // that no key outlives its ops. Declared after the schema they read.
     ops_ = std::make_unique<HeapStateKeyOps>(
-        schema_.get(), pool_, [this](std::vector<VectorPtr> keyColumns) {
+        rows, keyTypes_, pool_, [this](std::vector<VectorPtr> keyColumns) {
           return probeKey(std::move(keyColumns));
         });
     // The key schema id: this backend's key format plus the logical key
@@ -240,7 +319,7 @@ class KeyTable : public KeyIndex, public KeyRowLifecycleObserver {
         hashTable_ ? hashTable_->hashers() : noHashers_, pool_);
   }
 
-  // KeyIndex:
+  // StateKeySpace:
   void probe(
       vector_size_t numInput,
       std::vector<VectorPtr> keyColumns,
@@ -315,7 +394,7 @@ class KeyTable : public KeyIndex, public KeyRowLifecycleObserver {
 
   /// The key RowContainer holding one row per distinct key seen so far,
   /// with the user key columns only (plus the trailing refcount column of
-  /// the class comment). Not part of KeyIndex: operators read key values
+  /// the class comment). Not part of StateKeySpace: operators read key values
   /// through extractKeyColumn(); the container is reachable for the heap
   /// storage's own bookkeeping (tests read its row count).
   exec::RowContainer* keyRows() {
@@ -326,17 +405,10 @@ class KeyTable : public KeyIndex, public KeyRowLifecycleObserver {
   /// restore create rows, shrinks as advance() retires rows whose entries
   /// are all gone. RowContainer::numRows() counts allocations and never
   /// shrinks, so this is the observable for reclamation. Not part of
-  /// KeyIndex: the index reports the keys of a batch, not the size of the
+  /// StateKeySpace: the index reports the keys of a batch, not the size of the
   /// key space.
   int64_t numLiveKeyRows() const {
     return numLiveKeyRows_;
-  }
-
-  /// The key schema of the key rows: the heap's physical key
-  /// representation, for the ops and the tests. Not part of KeyIndex -
-  /// operators read the key column types through keyTypes().
-  const RowContainerKeySchema* keySchema() const {
-    return schema_.get();
   }
 
   std::vector<TypePtr> keyTypes() const override {
@@ -359,7 +431,7 @@ class KeyTable : public KeyIndex, public KeyRowLifecycleObserver {
   /// on this table's own lookup, without touching any client's scratch.
   /// Used by the key ops, so a restored key lands in the same row and
   /// bucket entry as a runtime-probed key of the same value. Not part of
-  /// KeyIndex: restore constructs keys through keySerializer().
+  /// StateKeySpace: restore constructs keys through keySerializer().
   StateKeyHandle probeKey(std::vector<VectorPtr> keyColumns) {
     if (keyTypes_.empty()) {
       // The restore door in the global mode: the empty key lands on the one
@@ -536,8 +608,7 @@ class KeyTable : public KeyIndex, public KeyRowLifecycleObserver {
   std::unique_ptr<exec::RowContainer> globalRows_;
   char* globalRow_{nullptr};
   int64_t numLiveKeyRows_{0};
-  std::unique_ptr<RowContainerKeySchema> schema_;
-  // Declared after the schema it reads; the serializer binds the ops, so
+  // Declared after the rows it reads; the serializer binds the ops, so
   // it comes last. Both are const for the table's lifetime: ownership here
   // makes it a structural guarantee that no key outlives its ops.
   std::unique_ptr<HeapStateKeyOps> ops_;
@@ -547,7 +618,7 @@ class KeyTable : public KeyIndex, public KeyRowLifecycleObserver {
   // The heap's per-client probe scratch (see ProbeScratch): the lookup the
   // hash table fills, the stable hashes and the pointer-keyed distinct map.
   struct HeapProbeScratch : public ProbeScratch {
-    explicit HeapProbeScratch(const KeyTable& table) {
+    explicit HeapProbeScratch(const HeapStateKeySpace& table) {
       const auto& hashers =
           table.hashTable_ ? table.hashTable_->hashers() : table.noHashers_;
       lookup = std::make_unique<exec::HashLookup>(hashers, table.pool_);

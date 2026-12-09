@@ -37,7 +37,7 @@ void StreamKeyedOperator::initializeState() {
   VELOX_NYI(
       "StreamKeyedOperator is not yet migrated to operator-owned keyed "
       "state; there is no state handler to initialize");
-  processor_->open(stateHandler().get());
+  processor_->open(ownedKeyedStateBackend());
 }
 
 bool StreamKeyedOperator::isFinished() {

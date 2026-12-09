@@ -20,8 +20,8 @@
 #include "velox/exec/OperatorStats.h"
 #include "velox/exec/OperatorUtils.h"
 #include "velox/experimental/stateful/StatefulPlanner.h"
-#include "velox/experimental/stateful/state/HashMapStateBackend.h"
-#include "velox/experimental/stateful/state/RocksDBStateBackend.h"
+#include "velox/experimental/stateful/state/heap/HashMapStateBackend.h"
+#include "velox/experimental/stateful/state/rocksdb/RocksDBStateBackend.h"
 #include "velox/experimental/stateful/window/TimeWindowUtil.h"
 
 namespace facebook::velox::stateful {
