@@ -53,7 +53,25 @@ StatefulTask::StatefulTask(
           0,
           nullptr) {}
 
-StatefulTask::~StatefulTask() {}
+StatefulTask::~StatefulTask() {
+  // The operator chain is normally closed by finish(); a task that dies
+  // without it (a failed run, a cancelled task) is closed here, so every
+  // operator releases its keyed backend while its own members are still
+  // alive. close() is idempotent, so a chain finish() already closed finds
+  // nothing to do; an exception here would escape a destructor, so it is
+  // logged instead of thrown.
+  try {
+    if (operatorChain_) {
+      operatorChain_->close();
+    }
+  } catch (const std::exception& e) {
+    LOG(ERROR) << "Error while closing the operator chain in ~StatefulTask: "
+               << e.what();
+  } catch (...) {
+    LOG(ERROR)
+        << "Unknown error while closing the operator chain in ~StatefulTask";
+  }
+}
 
 void StatefulTask::init() {
   initOperators();
@@ -155,9 +173,11 @@ StreamElementPtr StatefulTask::next(ContinueFuture* future, int32_t& retCode) {
       if (pendings_.empty()) {
         if (operatorChain_->isFinished()) {
           operatorChain_->finish();
-          finish();
-          // finish may trigger window flush and generate output.
+          // finish may trigger a window flush and generate output; drain it
+          // before tearing the task down, and only finish once nothing is
+          // pending.
           if (pendings_.empty()) {
+            finish();
             retCode = 1;
             return nullptr;
           }
@@ -221,10 +241,20 @@ void StatefulTask::checkWatermarkStatus(int64_t now) {
 void StatefulTask::initializeState(
     const std::shared_ptr<const KeyedStateBackendParameters> parameters,
     const std::vector<std::string>& checkpointRecords) {
+  // The lifecycle the backends check: operators create their keyed
+  // backends and register their states, every backend enters the
+  // restoring phase, the walk restores the framed streams (when the job
+  // has a checkpoint), every backend leaves the restoring phase, and only
+  // then do the operators initialize. A job without a checkpoint runs the
+  // same sequence, so no backend is left unsealed. Production restore is
+  // this initialization step only, as in Flink; nothing restores a
+  // backend that has processed input.
   initStateBackend(parameters);
+  operatorChain_->beginRestore();
   if (!checkpointRecords.empty()) {
     operatorChain_->restoreState(checkpointRecords);
   }
+  operatorChain_->completeRestore();
   operatorChain_->initializeState();
 }
 
