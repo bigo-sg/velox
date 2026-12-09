@@ -15,6 +15,9 @@
  */
 
 #include "velox/connectors/kafka/KafkaConfig.h"
+#include <algorithm>
+#include <cctype>
+#include "velox/common/base/Exceptions.h"
 
 namespace facebook::velox::connector::kafka {
 namespace {
@@ -28,6 +31,20 @@ void setOptionalCppKafkaConfig(
   } catch (const cppkafka::ConfigException&) {
     // Older librdkafka versions don't support client.software.* metadata.
   }
+}
+
+// Keep json.ignore-parse-errors parsing aligned with Pulsar.
+bool parseBooleanConfig(const std::string& key, const std::string& value) {
+  std::string lowerValue;
+  lowerValue.resize(value.size());
+  std::transform(value.begin(), value.end(), lowerValue.begin(), ::tolower);
+  if (lowerValue == "true" || lowerValue == "1") {
+    return true;
+  }
+  if (lowerValue == "false" || lowerValue == "0") {
+    return false;
+  }
+  VELOX_FAIL("Invalid Kafka {} config: {}", key, value);
 }
 
 } // namespace
@@ -70,6 +87,12 @@ const std::string ConnectionConfig::getClientId() const {
 
 const std::string ConnectionConfig::getFormat() const {
   return checkAndGetConfigValue<std::string, true>(kFormat, "");
+}
+
+const bool ConnectionConfig::getIgnoreParseErrors() const {
+  const auto value =
+      checkAndGetConfigValue<std::string, false>(kIgnoreParseErrors, "false");
+  return parseBooleanConfig(kIgnoreParseErrors, value);
 }
 
 const std::string ConnectionConfig::getAutoOffsetReset() const {

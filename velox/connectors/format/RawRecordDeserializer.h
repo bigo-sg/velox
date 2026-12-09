@@ -15,17 +15,17 @@
  */
 #pragma once
 
-#include "velox/connectors/kafka/format/KafkaRecordDeserializer.h"
+#include "velox/connectors/format/RecordDeserializer.h"
 #include "velox/type/Type.h"
 
-namespace facebook::velox::connector::kafka {
-/// Class for kafka record deserialization of raw format.
-class KafkaRawRecordDeserializer : public KafkaRecordDeserializer {
+namespace facebook::velox::connector::format {
+/// Class for connector record deserialization of raw format.
+class RawRecordDeserializer : public RecordDeserializer {
  public:
-  KafkaRawRecordDeserializer(
+  RawRecordDeserializer(
       const RowTypePtr& outputType,
       memory::MemoryPool* memoryPool)
-      : KafkaRecordDeserializer(outputType, memoryPool) {
+      : RecordDeserializer(outputType, memoryPool) {
     VELOX_CHECK_EQ(
         outputType_->size(),
         1,
@@ -37,7 +37,7 @@ class KafkaRawRecordDeserializer : public KafkaRecordDeserializer {
         "Output type must be Row(String).");
   }
 
-  const void deserialize(
+  bool deserialize(
       const std::string& message,
       const size_t index,
       VectorPtr& vec) override {
@@ -51,7 +51,16 @@ class KafkaRawRecordDeserializer : public KafkaRecordDeserializer {
     auto flat =
         std::dynamic_pointer_cast<FlatVector<velox::StringView>>(childVector);
     flat->set(index, StringView(message.data(), message.size()));
+    return true;
+  }
+
+  void deserialize(
+      const std::string& message,
+      const size_t index,
+      VectorPtr& vec,
+      std::vector<vector_size_t>&) override {
+    deserialize(message, index, vec);
   }
 };
 
-} // namespace facebook::velox::connector::kafka
+} // namespace facebook::velox::connector::format

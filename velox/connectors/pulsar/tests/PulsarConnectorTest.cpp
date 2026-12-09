@@ -62,6 +62,7 @@ TEST(PulsarConnectorTest, connectionConfigRequiredValues) {
   EXPECT_EQ(config.getReceiveTimeoutMills(), 100);
   EXPECT_TRUE(config.getAcknowledgeMessages());
   EXPECT_FALSE(config.getCheckpointEnabled());
+  EXPECT_FALSE(config.getIgnoreParseErrors());
 }
 
 TEST(PulsarConnectorTest, connectionConfigOverrides) {
@@ -82,6 +83,7 @@ TEST(PulsarConnectorTest, connectionConfigOverrides) {
       {ConnectionConfig::kAckMode, "cumulative"},
       {ConnectionConfig::kAuthToken, "token"},
       {ConnectionConfig::kAuthTokenFile, "/tmp/token"},
+      {ConnectionConfig::kIgnoreParseErrors, "true"},
   }));
 
   EXPECT_EQ(config.getAdminUrl(), "http://localhost:18080");
@@ -96,6 +98,7 @@ TEST(PulsarConnectorTest, connectionConfigOverrides) {
   EXPECT_EQ(config.getAckMode(), "cumulative");
   EXPECT_EQ(config.getAuthToken(), "token");
   EXPECT_EQ(config.getAuthTokenFile(), "/tmp/token");
+  EXPECT_TRUE(config.getIgnoreParseErrors());
 }
 
 TEST(PulsarConnectorTest, missingRequiredConfigFails) {

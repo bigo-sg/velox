@@ -22,6 +22,7 @@
 #include "velox/common/base/RuntimeMetrics.h"
 #include "velox/common/future/VeloxPromise.h"
 #include "velox/connectors/Connector.h"
+#include "velox/connectors/format/RecordDeserializer.h"
 #include "velox/connectors/kafka/KafkaConfig.h"
 #include "velox/connectors/kafka/KafkaConsumer.h"
 #include "velox/type/Filter.h"
@@ -32,8 +33,6 @@ namespace facebook::velox::connector::kafka {
 using TableHandlePtr = std::shared_ptr<connector::ConnectorTableHandle>;
 using ConnectorSplitPtr = std::shared_ptr<ConnectorSplit>;
 
-class KafkaRecordDeserializer;
-using KafkaRecordDeserializerPtr = std::shared_ptr<KafkaRecordDeserializer>;
 struct KafkaConnectorSplit;
 
 class KafkaDataSource : public DataSource {
@@ -81,7 +80,7 @@ class KafkaDataSource : public DataSource {
   }
 
   /// For test.
-  const KafkaRecordDeserializerPtr& getDeserializer() const {
+  const format::RecordDeserializerPtr& getDeserializer() const {
     return deserializer_;
   }
 
@@ -101,7 +100,7 @@ class KafkaDataSource : public DataSource {
   /// The kafka consumer.
   KafkaConsumerPtr consumer_;
   /// The kafka record deserializer.
-  KafkaRecordDeserializerPtr deserializer_;
+  format::RecordDeserializerPtr deserializer_;
   folly::FunctionScheduler scheduler_;
   std::optional<ContinuePromise> blockingPromise_;
   uint64_t blockingSequence_{0};

@@ -42,7 +42,7 @@ if(${VELOX_ENABLE_PULSAR_INTEGRATION_TESTS})
   target_link_libraries(
     velox_pulsar_connector_integration_test
     velox_pulsar_connector
-    velox_kafka_connector_format
+    velox_connector_format
     velox_connector
     velox_vector
     velox_exception

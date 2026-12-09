@@ -15,18 +15,18 @@
  */
 #pragma once
 
-#include "velox/connectors/kafka/format/KafkaRecordDeserializer.h"
+#include "velox/connectors/format/RecordDeserializer.h"
 
-namespace facebook::velox::connector::kafka {
-/// Class for kafka record deserialization of csv format.
-class KafkaCSVRecordDeserializer : public KafkaRecordDeserializer {
+namespace facebook::velox::connector::format {
+/// Class for connector record deserialization of csv format.
+class CSVRecordDeserializer : public RecordDeserializer {
  public:
-  KafkaCSVRecordDeserializer(
+  CSVRecordDeserializer(
       const RowTypePtr& outputType,
       memory::MemoryPool* memoryPool)
-      : KafkaRecordDeserializer(outputType, memoryPool) {}
+      : RecordDeserializer(outputType, memoryPool) {}
 
-  const void deserialize(
+  bool deserialize(
       const std::string& message,
       const size_t index,
       VectorPtr& vec) override {
@@ -34,4 +34,4 @@ class KafkaCSVRecordDeserializer : public KafkaRecordDeserializer {
   }
 };
 
-} // namespace facebook::velox::connector::kafka
+} // namespace facebook::velox::connector::format

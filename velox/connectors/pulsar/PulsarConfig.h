@@ -65,6 +65,11 @@ class ConnectionConfig : public PulsarConfig {
   static constexpr const char* kSubscriptionName = "subscription.name";
   static constexpr const char* kConsumerName = "consumer.name";
   static constexpr const char* kFormat = "format";
+  /// When true, malformed JSON records are skipped instead of failing the
+  /// source. Skipped records are still acknowledged (or recorded in
+  /// topicPartitionOffsets_ when checkpointing), so consumption progress
+  /// advances and those messages cannot be re-read.
+  static constexpr const char* kIgnoreParseErrors = "json.ignore-parse-errors";
   static constexpr const char* kSubscriptionType = "subscription.type";
   static constexpr const char* kInitialPosition = "initial.position";
   static constexpr const char* kReceiverQueueSize = "receiver.queue.size";
@@ -92,6 +97,7 @@ class ConnectionConfig : public PulsarConfig {
   std::string getSubscriptionName() const;
   std::string getConsumerName() const;
   std::string getFormat() const;
+  bool getIgnoreParseErrors() const;
   std::string getSubscriptionType() const;
   std::string getInitialPosition() const;
   std::string getAckMode() const;

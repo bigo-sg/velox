@@ -22,7 +22,7 @@ add_test(
 target_link_libraries(
   velox_kafka_connector_test
   velox_kafka_connector
-  velox_kafka_connector_format
+  velox_connector_format
   velox_vector_test_lib
   velox_exec_test_lib
   velox_exec

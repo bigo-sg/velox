@@ -76,6 +76,10 @@ class ConnectionConfig : public KafkaConfig {
   static constexpr const char* kClientId = "client.id";
   /// The config key fo format
   static constexpr const char* kFormat = "format";
+  /// When true, malformed JSON records are skipped instead of failing the
+  /// source. Skipped records still advance nextOffsets_, so consumption
+  /// progress moves forward and those messages cannot be re-read.
+  static constexpr const char* kIgnoreParseErrors = "json.ignore-parse-errors";
   /// The config key of auto offset reset
   static constexpr const char* kAutoResetOffset = "auto.offset.reset";
   /// The config key of minimum number of messages of the queue buffer
@@ -120,6 +124,7 @@ class ConnectionConfig : public KafkaConfig {
   const std::string getGroupId() const;
   const std::string getClientId() const;
   const std::string getFormat() const;
+  const bool getIgnoreParseErrors() const;
   const std::string getAutoOffsetReset() const;
   const uint32_t getQueuedMinMessages() const;
   const bool getEnableAutoCommit() const;
