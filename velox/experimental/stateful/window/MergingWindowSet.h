@@ -19,6 +19,7 @@
 #include <folly/container/EvictingCacheMap.h>
 #include <map>
 #include <set>
+#include "velox/experimental/stateful/state/LogicalKey.h"
 #include "velox/experimental/stateful/window/GroupWindowAssigner.h"
 #include "velox/experimental/stateful/window/Window.h"
 #include "velox/experimental/stateful/window/WindowProcessFunction.h"
@@ -28,33 +29,60 @@ namespace facebook::velox::stateful {
 class MergingFunction;
 class DefaultAccMergingConsumer;
 
+/// Hash over LogicalKey::hash(), the value identity the key carries.
+struct LogicalKeyHasher {
+  size_t operator()(const LogicalKey& key) const {
+    return key.hash();
+  }
+};
+
 // This class is relevant to Flink MergingWindowSet.
 class MergingWindowSet {
  public:
   MergingWindowSet(
       std::shared_ptr<MergingWindowAssigner> windowAssigner,
-      std::shared_ptr<MapState<uint32_t, int, TimeWindow, TimeWindow>> mapping);
+      std::shared_ptr<SessionWindowMappingState> mapping);
 
-  void initializeCache(uint32_t key);
+  void initializeCache(const LogicalKey& key);
 
   TimeWindow addWindow(
-      uint32_t key,
+      const LogicalKey& key,
       TimeWindow newWindow,
       std::shared_ptr<MergingFunction> mergeFunction);
 
-  void retireWindow(uint32_t key, TimeWindow window);
+  void retireWindow(const LogicalKey& key, TimeWindow window);
 
-  TimeWindow getStateWindow(uint32_t key, TimeWindow window);
+  TimeWindow getStateWindow(const LogicalKey& key, TimeWindow window);
+
+  /// The in-flight window that intersects 'window'. A merge drops the merged
+  /// window names from the mapping, so a window recorded before a merge is
+  /// resolved through the in-flight window that covers it. The in-flight
+  /// windows are pairwise disjoint, so at most one intersects; it is located
+  /// by a lookup in the sorted in-flight set, not by materializing the
+  /// mapping. Fails loud when none intersects.
+  TimeWindow getInFlightWindowIntersecting(
+      const LogicalKey& key,
+      TimeWindow window);
+
+  /// Drops the in-flight window cache. Called at the batch boundary: cached
+  /// keys are row views whose rows may be reclaimed once the key's last
+  /// state entry is gone, so views must not survive the batch that produced
+  /// them (the mapping state reloads on the next initializeCache).
+  void clearCache();
 
   void close();
 
  private:
   static const int MAPPING_CACHE_SIZE = 10000;
   std::shared_ptr<MergingWindowAssigner> windowAssigner_;
-  std::shared_ptr<MapState<uint32_t, int, TimeWindow, TimeWindow>> mapping_;
+  std::shared_ptr<SessionWindowMappingState> mapping_;
 
-  folly::EvictingCacheMap<uint32_t, std::set<TimeWindow>> cachedSortedWindows_;
-  std::set<TimeWindow> sortedWindows_;
+  folly::EvictingCacheMap<
+      LogicalKey,
+      std::shared_ptr<std::set<TimeWindow>>,
+      /*Hash=*/LogicalKeyHasher>
+      cachedSortedWindows_;
+  std::shared_ptr<std::set<TimeWindow>> sortedWindows_;
 };
 
 // This class is relevant to Flink MergingFunctionImpl in

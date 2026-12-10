@@ -15,44 +15,65 @@
  */
 #pragma once
 #include <cstdint>
+#include <optional>
+#include <vector>
 
 #include "velox/experimental/stateful/InternalTimerService.h"
 #include "velox/experimental/stateful/KeySelector.h"
+#include "velox/experimental/stateful/RowKind.h"
 #include "velox/experimental/stateful/StatefulOperator.h"
-#include "velox/experimental/stateful/TimerHeapInternalTimer.h"
+#include "velox/experimental/stateful/StatefulPlanNode.h"
+#include "velox/experimental/stateful/StreamElement.h"
 #include "velox/experimental/stateful/Triggerable.h"
-#include "velox/experimental/stateful/window/SliceAssigner.h"
+#include "velox/experimental/stateful/state/KeyedStateBackend.h"
+#include "velox/experimental/stateful/state/LogicalKey.h"
+#include "velox/experimental/stateful/state/StateBackend.h"
+#include "velox/experimental/stateful/state/TypedState.h"
+#include "velox/experimental/stateful/window/GroupWindowAggsHandler.h"
+#include "velox/experimental/stateful/window/GroupWindowAssigner.h"
+#include "velox/experimental/stateful/window/Window.h"
 #include "velox/experimental/stateful/window/WindowProcessFunction.h"
 #include "velox/experimental/stateful/window/WindowTrigger.h"
 
 namespace facebook::velox::stateful {
 
-class WindowContext;
+template <>
+struct HeapTimerHasher<LogicalKey, TimeWindow> {
+  size_t operator()(
+      const TimerHeapInternalTimer<LogicalKey, TimeWindow>& a) const {
+    return bits::hashMix(a.timestamp(), a.key().hash());
+  }
+};
 
-/// This class is related to AggregateWindowOperator in Flink.
-/// It's for group window aggregator. Rename it to GroupWindowAggregator.
+/// Group-window aggregation with Flink session-window semantics (relevant
+/// to Flink AggregateWindowOperator on the MergingWindowProcessFunction
+/// path): per (key, state-window) one accumulator row in the typed
+/// AggregatingState under the TimeWindow namespace, the session in-flight
+/// set in a typed MapState (actual window -> state window, VoidNamespace),
+/// and watermark-driven firing - elements accumulate immediately, each
+/// element's window registers its end-of-window fire / cleanup timer, and
+/// the watermark advancement pops the due timers and emits one INSERT row
+/// per non-empty window. Late elements (window end at or before the last
+/// watermark) are dropped with a counter; a window without an accumulator
+/// emits nothing; merging windows never let the merge result slip past the
+/// watermark (a VELOX_CHECK guard).
 class GroupWindowAggregator : public StatefulOperator,
-                              public Triggerable<int64_t, TimeWindow> {
+                              public Triggerable<LogicalKey, TimeWindow> {
  public:
   GroupWindowAggregator(
-      std::unique_ptr<GroupWindowAggsHandler> windowAggerator,
-      // TODO: maybe need to make GroupWindowAssigner a template parameter.
-      std::shared_ptr<GroupWindowAssigner<TimeWindow>> windowAssigner,
-      std::vector<std::unique_ptr<StatefulOperator>> targets,
-      std::unique_ptr<KeySelector> keySelector,
-      std::unique_ptr<SliceAssigner> sliceAssigner,
-      int64_t allowedLateness,
-      bool produceUpdates,
-      int rowtimeIndex,
-      bool isEventTime,
-      int shiftTimeZone = 0);
+      std::unique_ptr<GroupWindowAggsHandler> windowAggsHandler,
+      std::vector<StatefulOperatorPtr> targets,
+      const std::shared_ptr<const GroupWindowAggregationNode>& node);
 
   void initialize() override;
 
-  void initializeState() override;
+  void initializeStateBackend(StateBackend* stateBackend) override;
 
   void addInput(StreamElementPtr input) override;
-  void advance() override;
+
+  /// Advances the operator-held watermark, pops the due timers, then
+  /// cascades the watermark downstream.
+  void processWatermark(int64_t timestamp) override;
 
   void close() override;
 
@@ -60,24 +81,43 @@ class GroupWindowAggregator : public StatefulOperator,
     return "GroupWindowAggregator";
   }
 
-  void onEventTime(std::shared_ptr<TimerHeapInternalTimer<int64_t, TimeWindow>>
-                       timer) override;
+  void onEventTime(
+      std::shared_ptr<TimerHeapInternalTimer<LogicalKey, TimeWindow>> timer)
+      override;
+
+  /// Test / observability hooks over the in-memory timer queue.
+  bool timersEmpty() const {
+    return windowTimerService_ == nullptr ||
+        windowTimerService_->eventTimeTimerService().empty();
+  }
+
+  size_t timersSize() const {
+    return windowTimerService_ == nullptr
+        ? 0
+        : windowTimerService_->eventTimeTimerService().size();
+  }
+
+  /// Test / observability hook: the late-element counter (equivalent of
+  /// Flink's lateRecordsDroppedRate, carried on the operator).
+  uint64_t numLateRecordsDropped() const {
+    return numLateRecordsDropped_;
+  }
 
  private:
-  // This class is related to TriggerContext in Flink WindowOperator.
-  // TODO: may need to make it implement an interface like Flink.
+  /// The operator accepts append-only input; every other row kind is
+  /// rejected.
+  void checkInputRowKinds(const StreamRecord& record) const;
+
+  /// The TriggerContext of the AfterEndOfWindow trigger.
   class WindowTriggerContext : public TriggerContext {
    public:
-    WindowTriggerContext(
-        std::shared_ptr<WindowTrigger> trigger,
-        std::shared_ptr<InternalTimerService<int64_t, TimeWindow>>
-            internalTimerService,
-        int shiftTimeZone);
+    explicit WindowTriggerContext(GroupWindowAggregator* owner)
+        : owner_(owner) {}
 
     void open() override;
 
     bool onElement(
-        uint32_t key,
+        const LogicalKey& key,
         RowVectorPtr row,
         int64_t timestamp,
         TimeWindow window) override;
@@ -86,126 +126,121 @@ class GroupWindowAggregator : public StatefulOperator,
 
     bool onEventTime(TimeWindow window, int64_t time) override;
 
-    void onMerge(uint32_t key, TimeWindow window) override;
+    void onMerge(const LogicalKey& key, TimeWindow window) override;
 
     int64_t getCurrentProcessingTime() override;
 
+    /// The operator-held last watermark, not the timer service's
+    /// earliest-pending-timer view.
     int64_t getCurrentWatermark() override;
 
-    // TODO: support it
-    // MetricGroup getMetricGroup()；
-
     void registerProcessingTimeTimer(
-        uint32_t key,
+        const LogicalKey& key,
         TimeWindow window,
         int64_t time) override;
 
-    void registerEventTimeTimer(uint32_t key, TimeWindow window, int64_t time)
-        override;
+    void registerEventTimeTimer(
+        const LogicalKey& key,
+        TimeWindow window,
+        int64_t time) override;
 
     void deleteProcessingTimeTimer(
-        uint32_t key,
+        const LogicalKey& key,
         TimeWindow window,
         int64_t time) override;
 
-    void deleteEventTimeTimer(uint32_t key, TimeWindow window, int64_t time)
-        override;
+    void deleteEventTimeTimer(
+        const LogicalKey& key,
+        TimeWindow window,
+        int64_t time) override;
 
-    int getShiftTimeZone();
+    int getShiftTimeZone() override;
 
-    void clear(uint32_t key, TimeWindow window) override;
+    void clear(const LogicalKey& key, TimeWindow window) override;
 
     StatePtr getPartitionedState(StateDescriptor& stateDescriptor) override;
 
     void mergePartitionedState(StateDescriptor& stateDescriptor) override;
 
    private:
-    std::shared_ptr<WindowTrigger> trigger_;
-    std::shared_ptr<InternalTimerService<int64_t, TimeWindow>>
-        internalTimerService_;
-    int shiftTimeZone_;
-    TimeWindow window;
-    std::vector<TimeWindow> mergedWindows;
+    GroupWindowAggregator* owner_;
   };
 
-  void registerCleanupTimer(uint32_t key, TimeWindow window);
-  void emitWindowResult(uint32_t key, TimeWindow window);
+  /// The FunctionContext of the window process function: routes the
+  /// context's state access to the operator's typed handles.
+  class WindowContext : public FunctionContext<TimeWindow> {
+   public:
+    explicit WindowContext(GroupWindowAggregator* owner) : owner_(owner) {}
 
+    const LogicalKey& currentKey() override;
+
+    int64_t currentProcessingTime() override;
+
+    int64_t currentWatermark() override;
+
+    int getShiftTimeZone() override;
+
+    char* getWindowAccumulators(TimeWindow window) override;
+
+    char* getOrCreateWindowAccumulators(TimeWindow window) override;
+
+    void clearWindowState(TimeWindow window) override;
+
+    void clearPreviousState(TimeWindow window) override;
+
+    void clearTrigger(TimeWindow window) override;
+
+    void onMerge(TimeWindow newWindow, std::vector<TimeWindow>& mergedWindows)
+        override;
+
+    void deleteCleanupTimer(TimeWindow window) override;
+
+   private:
+    GroupWindowAggregator* owner_;
+  };
+
+  void registerCleanupTimer(const LogicalKey& key, TimeWindow window);
+
+  /// Emits the window's result row; suppressed when the window has no
+  /// state entry.
+  void emitWindowResult(const LogicalKey& key, TimeWindow window);
+
+  const std::shared_ptr<const GroupWindowAggregationNode> node_;
+  GroupWindowAggsHandler* windowAggsHandler_;
+
+  // Session window facilities, built in initialize() / wired in
+  // initializeStateBackend().
   std::shared_ptr<GroupWindowAssigner<TimeWindow>> windowAssigner_;
   std::unique_ptr<WindowProcessFunction<TimeWindow>> windowFunction_;
-  std::unique_ptr<KeySelector> keySelector_;
-  std::unique_ptr<SliceAssigner> sliceAssigner_;
-  const int64_t allowedLateness_;
-  const bool produceUpdates_;
-  const int rowtimeIndex_ = 0;
-  const bool isEventTime_;
-  const int shiftTimeZone_ = 0; // TODO: support time zone shift
-  GroupWindowAggsHandler* windowAggregator_;
-
-  RowVectorPtr input_;
-  std::shared_ptr<ValueState<uint32_t, TimeWindow, RowVectorPtr>> windowState_;
-  std::shared_ptr<InternalTimerService<int64_t, TimeWindow>>
-      windowTimerService_;
-  std::shared_ptr<TriggerContext> triggerContext_;
-  std::shared_ptr<WindowContext> windowContext_;
   std::shared_ptr<WindowTrigger> trigger_;
+  std::shared_ptr<WindowTriggerContext> triggerContext_;
+  std::shared_ptr<WindowContext> windowContext_;
+  std::shared_ptr<InternalTimerService<LogicalKey, TimeWindow>>
+      windowTimerService_;
+
+  // Typed keyed state, built in initializeStateBackend().
+  std::unique_ptr<KeyedStateBackend> keyedBackend_;
+  std::unique_ptr<KeySelector> keySelector_;
+  std::shared_ptr<TypedAggregatingState<TimeWindow>> state_;
+  std::shared_ptr<SessionWindowMappingState> mappingState_;
+
+  // The last watermark this operator has processed; the lateness and
+  // trigger decisions read it, never the timer service's view. INT64_MIN
+  // (Flink's initial watermark): no window is late before the first
+  // watermark arrives.
+  int64_t lastWatermark_ = INT64_MIN;
+  // True inside onEventTime, which runs under the timer service's queue
+  // lock: a re-entrant queue mutation would deadlock, so it fails loud
+  // except for deleting the fired registration itself.
+  bool inTimerCallback_ = false;
+  // The registration whose onEventTime callback is running.
+  std::shared_ptr<TimerHeapInternalTimer<LogicalKey, TimeWindow>> firedTimer_;
+  // The key whose row / windows the process function operates on (engaged
+  // before the first assignStateNamespace / onEventTime of every row and
+  // timer).
+  std::optional<LogicalKey> currentKey_;
+  // The late-element counter (Flink lateRecordsDroppedRate equivalent).
+  uint64_t numLateRecordsDropped_ = 0;
 };
 
-class WindowContext : public FunctionContext<TimeWindow> {
- public:
-  WindowContext(
-      GroupWindowAggsHandler* windowAggregator,
-      std::shared_ptr<ValueState<uint32_t, TimeWindow, RowVectorPtr>>
-          windowState,
-      std::shared_ptr<InternalTimerService<int64_t, TimeWindow>> timerService,
-      std::shared_ptr<TriggerContext> triggerContext,
-      std::shared_ptr<StreamOperatorStateHandler> stateHandler,
-      int shiftTimeZone,
-      bool isEventTime,
-      int64_t allowedLateness);
-
-  StatePtr getPartitionedState(StateDescriptor& stateDescriptor) override;
-
-  uint32_t currentKey() override {
-    return currentKey_;
-  }
-
-  int64_t currentProcessingTime() override;
-
-  int64_t currentWatermark() override;
-
-  int getShiftTimeZone() override;
-
-  RowVectorPtr getWindowAccumulators(TimeWindow window) override;
-
-  void setWindowAccumulators(TimeWindow window, RowVectorPtr acc) override;
-
-  void clearWindowState(TimeWindow window) override;
-
-  void clearPreviousState(TimeWindow window) override;
-
-  void clearTrigger(TimeWindow window) override;
-
-  void onMerge(TimeWindow newWindow, std::vector<TimeWindow>& mergedWindows)
-      override;
-
-  void deleteCleanupTimer(TimeWindow window) override;
-
-  void setCurrentKey(uint32_t key) {
-    currentKey_ = key;
-  }
-
- private:
-  GroupWindowAggsHandler* windowAggregator_;
-  std::shared_ptr<ValueState<uint32_t, TimeWindow, RowVectorPtr>> windowState_;
-  std::shared_ptr<ValueState<uint32_t, TimeWindow, RowVectorPtr>>
-      previousWindowState_;
-  std::shared_ptr<InternalTimerService<int64_t, TimeWindow>> timerService_;
-  std::shared_ptr<TriggerContext> triggerContext_;
-  std::shared_ptr<StreamOperatorStateHandler> stateHandler_;
-  int shiftTimeZone_;
-  bool isEventTime_;
-  int64_t allowedLateness_;
-  uint32_t currentKey_;
-};
 } // namespace facebook::velox::stateful

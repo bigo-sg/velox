@@ -15,30 +15,30 @@
  */
 #include "velox/experimental/stateful/window/WindowProcessFunction.h"
 #include <cstdint>
+#include "velox/experimental/stateful/window/GroupWindowAggsHandler.h"
 #include "velox/experimental/stateful/window/MergingWindowSet.h"
 
 namespace facebook::velox::stateful {
 
 MergingWindowProcessFunction::MergingWindowProcessFunction(
     std::shared_ptr<MergingWindowAssigner> windowAssigner,
-    exec::Operator* windowAggregator,
-    int64_t allowedLateness)
+    GroupWindowAggsHandler* windowAggregator,
+    int64_t allowedLateness,
+    std::shared_ptr<SessionWindowMappingState> mapping)
     : WindowProcessFunction<TimeWindow>(
           windowAssigner,
           windowAggregator,
-          allowedLateness) {}
+          allowedLateness),
+      mapping_(std::move(mapping)) {}
 
 void MergingWindowProcessFunction::open(
     std::shared_ptr<FunctionContext<TimeWindow>> ctx) {
   WindowProcessFunction<TimeWindow>::open(ctx);
-  StateDescriptor mappingStateDescriptor("session-window-mapping");
-  std::shared_ptr<MapState<uint32_t, int, TimeWindow, TimeWindow>>
-      windowMapping = std::dynamic_pointer_cast<
-          MapState<uint32_t, int, TimeWindow, TimeWindow>>(
-          ctx->getPartitionedState(mappingStateDescriptor));
+  // The operator injects the typed mapping handle (no
+  // getPartitionedState round trip through the state handler).
   mergingWindows_ = std::make_shared<MergingWindowSet>(
       std::dynamic_pointer_cast<MergingWindowAssigner>(windowAssigner_),
-      windowMapping);
+      mapping_);
   mergingFunction_ = std::make_shared<MergingFunction>(
       std::make_shared<DefaultAccMergingConsumer>(ctx, windowAggregator_),
       ctx,
@@ -47,14 +47,14 @@ void MergingWindowProcessFunction::open(
 }
 
 std::vector<TimeWindow> MergingWindowProcessFunction::assignStateNamespace(
-    uint32_t key,
+    const LogicalKey& key,
     RowVectorPtr inputRow,
     int64_t timestamp) {
   std::vector<TimeWindow> elementWindows =
       windowAssigner_->assignWindows(inputRow, timestamp);
   mergingWindows_->initializeCache(key);
   reuseActualWindows_.clear();
-  for (TimeWindow window : elementWindows) {
+  for (const TimeWindow& window : elementWindows) {
     // adding the new window might result in a merge, in that case the
     // actualWindow is the merged window and we work with that. If we don't
     // merge then actualWindow == window
@@ -68,16 +68,21 @@ std::vector<TimeWindow> MergingWindowProcessFunction::assignStateNamespace(
       reuseActualWindows_.push_back(actualWindow);
     }
   }
-  std::vector<TimeWindow> affectedWindows(reuseActualWindows_.size());
-  for (TimeWindow actual : reuseActualWindows_) {
+  // The state windows of the kept actual windows, in the same order; the
+  // vector is reserved empty (no pre-filled default TimeWindow(-1, -1)
+  // entries - the ghost-window bug: a default-constructed window must never
+  // reach state resolution).
+  std::vector<TimeWindow> affectedWindows;
+  affectedWindows.reserve(reuseActualWindows_.size());
+  for (const TimeWindow& actual : reuseActualWindows_) {
     affectedWindows.push_back(mergingWindows_->getStateWindow(key, actual));
   }
   return affectedWindows;
 }
 
 std::vector<TimeWindow> MergingWindowProcessFunction::assignActualWindows(
-    RowVectorPtr inputRow,
-    int64_t timestamp) {
+    RowVectorPtr /*inputRow*/,
+    int64_t /*timestamp*/) {
   return reuseActualWindows_;
 }
 
@@ -97,21 +102,39 @@ void MergingWindowProcessFunction::cleanWindowIfNeeded(
   }
 }
 
-void MergingWindowProcessFunction::prepareAggregateAccumulatorForEmit(
-    uint32_t key,
+char* MergingWindowProcessFunction::prepareAggregateAccumulatorForEmit(
+    const LogicalKey& key,
     TimeWindow window) {
-  TimeWindow stateWindow =
-      mergingWindows_->getStateWindow(ctx_->currentKey(), window);
-  RowVectorPtr acc = ctx_->getWindowAccumulators(stateWindow);
-  if (!acc) {
-    acc = windowAggregator_->createAccumulators();
+  TimeWindow stateWindow = mergingWindows_->getStateWindow(key, window);
+  return ctx_->getWindowAccumulators(stateWindow);
+}
+
+char* MergingWindowProcessFunction::getOrCreateAggregateAccumulator(
+    const LogicalKey& key,
+    TimeWindow window,
+    TimeWindow& owningWindow) {
+  // 'window' is the window the row was assigned to when the row was
+  // processed. A later merge in the same batch may have re-pointed it to a
+  // wider window and dropped its name from the mapping; the in-flight window
+  // intersecting it is the one that owns the row now.
+  const TimeWindow owner =
+      mergingWindows_->getInFlightWindowIntersecting(key, window);
+  owningWindow = owner;
+  return ctx_->getOrCreateWindowAccumulators(
+      mergingWindows_->getStateWindow(key, owner));
+}
+
+void MergingWindowProcessFunction::clearCache() {
+  if (mergingWindows_) {
+    mergingWindows_->clearCache();
   }
-  windowAggregator_->setAccumulators(stateWindow, acc);
 }
 
 void MergingWindowProcessFunction::close() {
   WindowProcessFunction<TimeWindow>::close();
-  mergingWindows_->close();
+  if (mergingWindows_) {
+    mergingWindows_->close();
+  }
   mergingFunction_.reset();
   mergingWindows_.reset();
 }
@@ -119,26 +142,23 @@ void MergingWindowProcessFunction::close() {
 DefaultAccMergingConsumer::DefaultAccMergingConsumer(
     std::shared_ptr<FunctionContext<TimeWindow>> ctx,
     GroupWindowAggsHandler* windowAggregator)
-    : ctx_(ctx), windowAggregator_(windowAggregator) {}
+    : ctx_(std::move(ctx)), windowAggregator_(windowAggregator) {}
 
 void DefaultAccMergingConsumer::accept(
     TimeWindow stateWindowResult,
     std::vector<TimeWindow> stateWindowsToBeMerged) {
-  RowVectorPtr targetAcc = ctx_->getWindowAccumulators(stateWindowResult);
-  if (targetAcc == nullptr) {
-    targetAcc = windowAggregator_->createAccumulators();
-  }
-  windowAggregator_->setAccumulators(stateWindowResult, targetAcc);
-  for (TimeWindow w : stateWindowsToBeMerged) {
-    RowVectorPtr acc = ctx_->getWindowAccumulators(w);
+  // The merge result's state window hosts the merged accumulators; a miss
+  // materializes a fresh initialized row.
+  char* target = ctx_->getOrCreateWindowAccumulators(stateWindowResult);
+  for (const TimeWindow& w : stateWindowsToBeMerged) {
+    char* acc = ctx_->getWindowAccumulators(w);
     if (acc != nullptr) {
-      windowAggregator_->merge(w, acc);
+      windowAggregator_->mergeAccumulators(target, acc);
     }
     // clear merged window
     ctx_->clearWindowState(w);
     ctx_->clearPreviousState(w);
   }
-  targetAcc = windowAggregator_->getAccumulators();
-  ctx_->setWindowAccumulators(stateWindowResult, targetAcc);
 }
+
 } // namespace facebook::velox::stateful

@@ -127,9 +127,13 @@ class HeapPriorityQueue
     if (!idx.has_value()) {
       return false;
     }
-    constexpr int64_t kSentinel = kMaxQueue
-        ? std::numeric_limits<int64_t>::max()
-        : std::numeric_limits<int64_t>::min();
+    // The sentinel must order strictly before (min-heap) / after
+    // (max-heap) every real priority so that the percolate carries the
+    // removed entry to the heap top. Both values are safe under the
+    // subtraction-based compare as long as priorities are non-negative:
+    // INT64_MIN here would underflow on INT64_MIN - priority.
+    constexpr int64_t kSentinel =
+        kMaxQueue ? std::numeric_limits<int64_t>::max() : 0;
     IndexedBase::updatePriority(idx.value(), kSentinel);
     IndexedBase::pop();
     return true;

@@ -17,9 +17,15 @@
 #include <cstdint>
 
 #include <algorithm>
+#include <memory>
 #include <string>
+#include <string_view>
 #include "velox/common/base/BitUtil.h"
 #include "velox/common/base/Exceptions.h"
+#include "velox/experimental/stateful/TypeSerializer.h"
+#include "velox/experimental/stateful/state/CheckpointStream.h"
+#include "velox/experimental/stateful/state/Namespace.h"
+#include "velox/experimental/stateful/state/NamespaceSerializer.h"
 
 namespace facebook::velox::stateful {
 
@@ -44,7 +50,10 @@ class Window {
   }
 };
 
-class TimeWindow : public Window {
+/// A time window: [start, end) in epoch milliseconds. Also carries the
+/// window-namespace identity of the typed keyed state.
+///
+class TimeWindow : public Window, public Namespace {
  public:
   TimeWindow() : start_(-1), end_(-1) {}
 
@@ -92,13 +101,72 @@ class TimeWindow : public Window {
     return start_ >= 0 && end_ >= start_;
   }
 
-  uint64_t hashCode() {
+  uint64_t hashCode() const {
     return bits::hashMix(end_, start_);
+  }
+
+  /// Namespace identity of the typed keyed state: forwards to the existing
+  /// value equality / hash over (start, end).
+  bool equals(const Namespace& other) const override {
+    auto* otherWindow = dynamic_cast<const TimeWindow*>(&other);
+    return otherWindow != nullptr && start_ == otherWindow->start_ &&
+        end_ == otherWindow->end_;
+  }
+
+  uint64_t hash() const override {
+    return hashCode();
+  }
+
+  /// Kind of TimeWindow as a state namespace (VoidNamespace is 1).
+  static constexpr uint32_t kKind = 2;
+
+  uint32_t kind() const override {
+    return kKind;
+  }
+
+  std::shared_ptr<const Namespace> clone() const override {
+    return std::make_shared<TimeWindow>(*this);
   }
 
  private:
   int64_t start_;
   int64_t end_;
+};
+
+class TimeWindowSerializer : public TypeSerializer<TimeWindow> {
+ public:
+  std::string schemaId() const override {
+    return "time-window";
+  }
+
+  std::string serialize(const TimeWindow& window) override {
+    return littleEndianBytes(window.start()) + littleEndianBytes(window.end());
+  }
+
+  TimeWindow deserialize(std::string_view str) override {
+    VELOX_CHECK_EQ(
+        str.size(),
+        sizeof(int64_t) + sizeof(int64_t),
+        "Corrupt checkpoint: truncated time-window namespace (expected 16 bytes of start/end)");
+    return TimeWindow(
+        littleEndianValue<int64_t>(str.substr(0, sizeof(int64_t))),
+        littleEndianValue<int64_t>(str.substr(sizeof(int64_t))));
+  }
+};
+
+/// Primary template declaration (defined in state/NamespaceSerializer.h):
+/// a namespace type without a specialization fails to compile where a
+/// state handle constructs its serializer. Declared here so the
+/// TimeWindow specialization below is well-formed in this header.
+template <typename N>
+struct NamespaceSerializerTraits;
+
+template <>
+struct NamespaceSerializerTraits<TimeWindow> {
+  static std::shared_ptr<NamespaceSerializer> create() {
+    return std::make_shared<TypedNamespaceSerializer<TimeWindow>>(
+        std::make_shared<TimeWindowSerializer>());
+  }
 };
 
 } // namespace facebook::velox::stateful
