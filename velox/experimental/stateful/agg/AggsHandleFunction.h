@@ -15,14 +15,14 @@
  */
 #pragma once
 
-#include "velox/experimental/stateful/state/StreamOperatorStateHandler.h"
+#include "velox/experimental/stateful/state/KeyedStateBackend.h"
 
 namespace facebook::velox::stateful {
 
 /// This class is relevant to Flink AggsHandleFunction.
 class AggsHandleFunction {
  public:
-  void open(StreamOperatorStateHandler* store) {}
+  void open(KeyedStateBackend* store) {}
 
   void accumulate(RowVectorPtr input) {}
 

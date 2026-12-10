@@ -57,14 +57,17 @@ void WindowAggregator::initialize() {
 }
 
 void WindowAggregator::initializeState() {
-  // TODO: migrate this operator to operator-owned keyed state (cf.
-  // GroupAggregator::initializeStateBackend) and remove this guard.
+  // TODO: migrate this operator to operator-owned keyed state, following
+  // StatefulOperator::initializeStateBackend and the keyed example
+  // KeyedSpyOperator in StatefulOperatorCheckpointTest.cpp, and remove this
+  // guard. No production keyed operator is migrated yet: the NYI below is
+  // the intended transition boundary.
   VELOX_NYI(
       "WindowAggregator is not yet migrated to operator-owned keyed state; "
       "there is no state handler to initialize");
   StateDescriptor stateDesc("window-aggs", "", memoryPool());
-  windowState_ = stateHandler()->getValueState(stateDesc);
-  windowTimerService_ = stateHandler()->createTimerService(this);
+  windowState_ = ownedKeyedStateBackend()->getOrCreateValueState(stateDesc);
+  windowTimerService_ = ownedKeyedStateBackend()->createTimerService(this);
 }
 
 void WindowAggregator::addInput(StreamElementPtr input) {

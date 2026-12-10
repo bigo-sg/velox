@@ -51,7 +51,7 @@ class GroupAggregator : public exec::Operator, public KeyedProcessFunction {
     return false;
   }
 
-  void open(StreamOperatorStateHandler* stateHandler) override;
+  void open(KeyedStateBackend* keyedStateBackend) override;
 
   RowVectorPtr processElements(int64_t key, RowVectorPtr input) override;
 

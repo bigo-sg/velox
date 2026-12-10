@@ -39,15 +39,18 @@ void StreamJoin::initialize() {
 }
 
 void StreamJoin::initializeState() {
-  // TODO: migrate this operator to operator-owned keyed state (cf.
-  // GroupAggregator::initializeStateBackend) and remove this guard.
+  // TODO: migrate this operator to operator-owned keyed state, following
+  // StatefulOperator::initializeStateBackend and the keyed example
+  // KeyedSpyOperator in StatefulOperatorCheckpointTest.cpp, and remove this
+  // guard. No production keyed operator is migrated yet: the NYI below is
+  // the intended transition boundary.
   VELOX_NYI(
       "StreamJoin is not yet migrated to operator-owned keyed state; there "
       "is no state handler to initialize");
   leftRecordStateView_ =
-      JoinRecordStateViews::create(stateHandler().get(), "left-records", 0);
-  rightRecordStateView_ =
-      JoinRecordStateViews::create(stateHandler().get(), "right-records", 0);
+      JoinRecordStateViews::create(ownedKeyedStateBackend(), "left-records", 0);
+  rightRecordStateView_ = JoinRecordStateViews::create(
+      ownedKeyedStateBackend(), "right-records", 0);
 }
 
 bool StreamJoin::isFinished() {
