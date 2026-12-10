@@ -130,8 +130,10 @@ class HeapKeyedStateBackend : public KeyedStateBackend {
     keySpace_->advance();
   }
 
-  // The pre-generic interface of the base; the stateful operators migrate
-  // to the typed API below.
+  // The pre-generic, fixed-type interface of the base: a compile-time
+  // door for the operators not yet migrated to the typed API below, not a
+  // feature - every call fails loud here. New code uses the typed
+  // getOrCreate*<N, ...> templates.
   std::shared_ptr<MapState<uint32_t, int, RowVectorPtr, int>>
   getOrCreateMapState(StateDescriptor& /*stateDescriptor*/) override {
     VELOX_NYI("getOrCreateMapState is not available on the heap backend");

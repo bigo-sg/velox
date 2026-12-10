@@ -45,8 +45,11 @@ void WindowJoin::initialize() {
 }
 
 void WindowJoin::initializeState() {
-  // TODO: migrate this operator to operator-owned keyed state (cf.
-  // GroupAggregator::initializeStateBackend) and remove this guard.
+  // TODO: migrate this operator to operator-owned keyed state, following
+  // StatefulOperator::initializeStateBackend and the keyed example
+  // KeyedSpyOperator in StatefulOperatorCheckpointTest.cpp, and remove this
+  // guard. No production keyed operator is migrated yet: the NYI below is
+  // the intended transition boundary.
   VELOX_NYI(
       "WindowJoin is not yet migrated to operator-owned keyed state; there "
       "is no state handler to initialize");

@@ -89,21 +89,32 @@ class StatefulOperator {
 
   virtual void initializeState();
 
-  /// hands the task-level StateBackend to the operator tree. The default
+  /// Hands the task-level StateBackend to the operator tree. The default
   /// implementation recursively forwards the call to downstream targets;
   /// operators with keyed state override this to create their own keyed
   /// state backend through StateBackend::createKeyedStateBackend and store
   /// it in keyedBackend_.
   ///
-  /// This is also where every state that goes into a checkpoint must be
-  /// registered: the task runs the checkpoint walk's restoreState() right
-  /// after this call and before initializeState(), and restore needs the
-  /// checkpointed states to exist - one name is one state, and a stream
-  /// carrying an unregistered state fails before any entry is written.
-  /// This is the reverse of Flink's order (restore before state creation
-  /// there) and is what lets each state handle own its table. A state
-  /// first asked for later starts empty; runtime lazy registration is not
-  /// part of the checkpoint contract.
+  /// Migration checklist for an operator that owns keyed state:
+  /// 1. Create the operator-owned keyed backend here, from the StateBackend
+  ///    the task hands in.
+  /// 2. Register every state that goes into a checkpoint here as well. The
+  ///    task runs the checkpoint walk's restoreState() right after this
+  ///    call and before initializeState(), and restore needs the
+  ///    checkpointed states to exist: one name is one state, and a stream
+  ///    carrying an unregistered state fails before any entry is written.
+  ///    This is the reverse of Flink's order (restore before state creation
+  ///    there) and is what lets each state handle own its table.
+  /// 3. The order a keyed operator goes through is
+  ///    initializeStateBackend -> beginRestore -> restoreState ->
+  ///    completeRestore -> initializeState.
+  /// 4. Never register a checkpointed state from initializeState() or
+  ///    open(): a state first asked for there starts empty, and runtime
+  ///    lazy registration is not part of the checkpoint contract.
+  /// 5. The reference is KeyedSpyOperator in
+  ///    StatefulOperatorCheckpointTest.cpp; StateBackendTest.
+  ///    restoreRejectsUnknownState shows a stream naming an unregistered
+  ///    state fail before any entry is written.
   virtual void initializeStateBackend(StateBackend* stateBackend);
 
   /// Enters the restoring phase on the owned keyed backend, after

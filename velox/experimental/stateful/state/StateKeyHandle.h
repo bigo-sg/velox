@@ -35,17 +35,26 @@ class StateKeyOps;
 /// with. It carries no heap allocation and promises no physical layout:
 /// the backend's physical key - a heap key space row, a run of encoded bytes -
 /// stays behind 'handle', and the 'ops' object owned by the backend's key
-/// index knows how to compare, serialize and read columns of
-/// that representation. 'hash' and 'keyGroup' are computed once, by the
-/// index that produced the key, and cached here.
+/// space knows how to compare, serialize and read columns of that
+/// representation. 'hash' and 'keyGroup' are computed once, by the key
+/// space that produced the key, and cached here.
 ///
-/// Lifetime: 'ops' lives as long as the key space / backend. 'handle' is
-/// valid only as long as the producing index promised it - the heap's key
-/// table pins its rows by entry reference count, a byte-keyed index
-/// guarantees its encoded buffer for the current probe only. A handle owns
-/// nothing and nothing stores it beyond that scope: key data that has to
-/// outlive the scope is serialized through the ops or read back as
-/// columns. A key never outlives its backend.
+/// Lifetime: 'ops' lives as long as the key space / backend. A handle is
+/// valid only inside the scope its producing key space promised it - the
+/// heap's key space pins its rows by entry reference count, a byte-keyed
+/// key space guarantees its encoded buffer for the current probe only - and
+/// that scope never reaches past the current batch: an operator must not
+/// keep a probed handle into the next batch, nor use it across the
+/// backend's reclaim(), snapshot, restore or close. A snapshot is a
+/// boundary too: it commits and reclaims before it writes anything.
+///
+/// A handle owns nothing. Data that has to leave the batch is saved
+/// through StateKeyOps::serialize or read back as columns with
+/// extractKeyColumn - never as a handle. The one exception lives inside the
+/// framework: a heap StateMap entry pins its key row through the entry
+/// reference count, and that exception is not open to operator code. The
+/// scratch and views a byte-keyed space hands out may be reused by the
+/// client's next probe. A key never outlives its backend.
 ///
 /// Equality is only defined between keys of the same ops: two backends
 /// have two physical key spaces, and comparing across them is a bug. The
@@ -68,7 +77,7 @@ class StateKeyHandle {
     return hash_;
   }
 
-  /// hash() % maxParallelism, fixed by the producing index.
+  /// hash() % maxParallelism, fixed by the producing key space.
   uint32_t keyGroup() const {
     return keyGroup_;
   }
@@ -108,10 +117,10 @@ class StateKeyHandle {
 
 /// What a backend's key space knows about its physical key: how to compare
 /// two handles, encode one into this backend's checkpoint bytes, decode
-/// such bytes back into a key of this index, read a key column of a batch
-/// of keys. One implementation per key space - the heap's over heap key space
-/// rows, a byte-keyed backend's over encoded bytes - owned by the key
-/// index and living as long as it.
+/// such bytes back into a key of this key space, read a key column of a
+/// batch of keys. One implementation per key space - the heap's over heap
+/// key space rows, a byte-keyed backend's over encoded bytes - owned by the
+/// key space and living as long as it.
 class StateKeyOps {
  public:
   virtual ~StateKeyOps() = default;
@@ -124,9 +133,9 @@ class StateKeyOps {
   virtual std::string serialize(const void* handle) const = 0;
 
   /// Decodes this backend's key bytes into a key of this ops: the heap
-  /// interns the decoded columns as a table row, a byte-keyed index
-  /// keeps the bytes in storage it owns. Not a cross-backend reader:
-  /// bytes of another ops are not defined here.
+  /// interns the decoded columns as a key space row, a byte-keyed key
+  /// space keeps the bytes in storage it owns. Not a cross-backend
+  /// reader: bytes of another ops are not defined here.
   virtual StateKeyHandle deserialize(std::string_view bytes) const = 0;
 
   /// Copies key column 'keyColumn' of keys[rowNumbers[i]] into
@@ -149,10 +158,10 @@ inline bool StateKeyHandle::equals(const StateKeyHandle& other) const {
 }
 
 /// The key serializer of one backend's key space: encode through the
-/// key's own ops, decode through the target index's ops. Both are the
-/// same ops within one backend; this is not a cross-backend reader, and
-/// the schema id names this backend's key format so a stream of another
-/// format is rejected at restore.
+/// key's own ops, decode through the target key space's ops. Both are
+/// the same ops within one backend; this is not a cross-backend reader,
+/// and the schema id names this backend's key format so a stream of
+/// another format is rejected at restore.
 class StateKeySerializer : public TypeSerializer<StateKeyHandle> {
  public:
   StateKeySerializer(const StateKeyOps* targetOps, std::string schemaId)

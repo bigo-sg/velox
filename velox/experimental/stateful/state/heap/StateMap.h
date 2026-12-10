@@ -45,11 +45,11 @@ int32_t roundUpToPowerOfTwo(int32_t x) {
 } // namespace
 
 /// One entry of the (key, namespace) -> state map. The key is a StateKeyHandle
-/// held by value (a cheap handle: the backend's physical key behind the
-/// index's ops, pinned by the index while the entry exists); the namespace
-/// is stored as an erased immutable clone, so the entry never depends on a
-/// concrete namespace type. Both are compared and hashed through the
-/// interface contracts.
+/// held by value (a cheap handle: the backend's physical key behind the key
+/// space's ops, pinned by the key space while the entry exists); the
+/// namespace is stored as an erased immutable clone, so the entry never
+/// depends on a concrete namespace type. Both are compared and hashed
+/// through the interface contracts.
 template <typename S>
 struct StateMapEntry {
   StateKeyHandle key_;
@@ -196,8 +196,13 @@ class StateMap {
       const StateKeyHandle& key,
       std::shared_ptr<const Namespace> nsPtr,
       S state) {
-    std::shared_ptr<StateMapEntry<S>> e =
-        putEntry(key, *nsPtr, std::move(nsPtr));
+    VELOX_CHECK_NOT_NULL(nsPtr, "The owning put needs a namespace");
+    // The arguments of putEntry are evaluated in an unspecified order: the
+    // reference is bound to the namespace before the owner is moved into
+    // the call, so it can never be read from an already moved-from pointer.
+    // The object stays alive through the whole call: 'owned' holds it.
+    const Namespace& ns = *nsPtr;
+    std::shared_ptr<StateMapEntry<S>> e = putEntry(key, ns, std::move(nsPtr));
     e->state_ = state;
     e->stateVersion_ = stateMapVersion_;
   }

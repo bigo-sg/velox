@@ -76,7 +76,11 @@ class KeyedStateBackend : public CheckpointListener {
   // --- Key and typed state face ---
 
   /// The key-resolution door KeySelectors bind to and probe through; also
-  /// the source of the key serializer restore constructs keys with.
+  /// the source of the key serializer restore constructs keys with. The
+  /// handles a probe returns are batch-scoped: the backend may reclaim key
+  /// rows at the next batch boundary and commits and reclaims before every
+  /// snapshot, so no caller keeps a handle past the batch it was probed in
+  /// (the contract is on StateKeyHandle).
   virtual StateKeySpace& keySpace() = 0;
 
   /// Size of the key-group space: keyGroup = hash % maxParallelism.
@@ -150,9 +154,9 @@ class KeyedStateBackend : public CheckpointListener {
   /// storage. No-op for backends whose state is committed in place.
   virtual void commit() = 0;
 
-  /// Releases resources no state entry refers to any more (index entries,
-  /// cached rows, ...). Callers must not hold any accessor result across
-  /// it. Implementations may make it a no-op.
+  /// Releases resources no state entry refers to any more (key space
+  /// entries, cached rows, ...). Callers must not hold any accessor result
+  /// across it. Implementations may make it a no-op.
   virtual void reclaim() = 0;
 
   // --- Checkpoint and lifecycle plane ---
@@ -256,9 +260,13 @@ class KeyedStateBackend : public CheckpointListener {
     completeRestore();
   }
 
-  // The pre-generic interface of the base: the stateful operators still on
-  // it (window, rank, join) keep their fixed-type factories; a backend
-  // that does not serve them says so loudly.
+  // The pre-generic, fixed-type interface of the base. It is kept only so
+  // the operators not yet migrated to the typed templates above (window,
+  // join, rank, the keyed process function) keep compiling: new code uses
+  // the typed getOrCreate*<N, ...> API only. It is not a usable feature -
+  // the heap and byte-key backends answer every call with a loud NYI. The
+  // overloads go away as each operator migrates; deleting or renaming them
+  // here would break the unmigrated operators, so neither is done.
   virtual std::shared_ptr<MapState<uint32_t, int, RowVectorPtr, int>>
   getOrCreateMapState(StateDescriptor& stateDescriptor) = 0;
 

@@ -202,9 +202,9 @@ class ByteKeyOps : public StateKeyOps {
   mutable std::set<std::string> keys_;
 };
 
-/// The byte-keyed index: probe encodes the batch's key columns into bytes
-/// (the codec) and interns the distinct ones, deduping by bytes. No key
-/// table, no refcounts: the interned bytes live as long as the backend.
+/// The byte-keyed key space: probe encodes the batch's key columns into
+/// bytes (the codec) and interns the distinct ones, deduping by bytes. No
+/// key table, no refcounts: the interned bytes live as long as the backend.
 class ByteKeySpace : public StateKeySpace {
  public:
   ByteKeySpace(
@@ -304,7 +304,7 @@ struct ByteEntry {
 /// length-prefixed namespace bytes followed by the key bytes): the
 /// storage's StateStorage plane - per-key-group snapshot, per-entry
 /// restore - runs over this map, writing the heap entry frames (namespace,
-/// key, payload) and reading them back through the index's serializer,
+/// key, payload) and reading them back through the key space's serializer,
 /// which interns the restored key. The payload is the storage's own
 /// business; this class never looks into it.
 class ByteEntries {
@@ -384,7 +384,7 @@ class ByteEntries {
 
  private:
   // Keeps the key space alive as long as the entries hold handles into
-  // it: the interned key bytes live in the index's ops.
+  // it: the interned key bytes live in the key space's ops.
   std::shared_ptr<ByteKeySpace> index_;
   std::shared_ptr<TypeSerializer<StateKeyHandle>> keySerializer_;
   std::shared_ptr<NamespaceSerializer> nsSerializer_;
@@ -1046,6 +1046,8 @@ class ByteKeyedStateBackend : public KeyedStateBackend {
   /// The byte backend never retires interned keys.
   void reclaim() override {}
 
+  // The pre-generic, fixed-type interface of the base, kept only for the
+  // operators not migrated to the typed API; not a feature on this backend.
   std::shared_ptr<MapState<uint32_t, int, RowVectorPtr, int>>
   getOrCreateMapState(StateDescriptor& /*stateDescriptor*/) override {
     VELOX_NYI("getOrCreateMapState is not available on the byte-keyed backend");
