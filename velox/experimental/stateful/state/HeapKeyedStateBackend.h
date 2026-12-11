@@ -19,64 +19,57 @@
 #include <cstdint>
 #include <memory>
 #include <string>
-#include <unordered_map>
 #include <vector>
 
 #include "velox/common/base/Exceptions.h"
-#include "velox/experimental/stateful/KeyedStateSpec.h"
 #include "velox/experimental/stateful/TypeSerializer.h"
 #include "velox/experimental/stateful/state/CheckpointStream.h"
 #include "velox/experimental/stateful/state/HeapAggregatingState.h"
-#include "velox/experimental/stateful/state/HeapListState.h"
-#include "velox/experimental/stateful/state/HeapMapState.h"
-#include "velox/experimental/stateful/state/HeapValueState.h"
-#include "velox/experimental/stateful/state/KeyIndex.h"
+#include "velox/experimental/stateful/state/HeapStateStorage.h"
 #include "velox/experimental/stateful/state/KeyTable.h"
 #include "velox/experimental/stateful/state/KeyedStateBackend.h"
-#include "velox/experimental/stateful/state/StateBackend.h"
-#include "velox/experimental/stateful/state/StateDescriptor.h"
+#include "velox/experimental/stateful/state/StateRegistry.h"
 #include "velox/experimental/stateful/state/StateTable.h"
 
 namespace facebook::velox::stateful {
 
-/// Heap-backed keyed state storage, generic on the key type K (a StateKey
-/// subclass); the namespace type N is a template parameter of the getOrCreate
-/// methods, as in Flink AbstractKeyedStateBackend<K>. Header-only because
-/// every member of the generic API is a template (a virtual function cannot
-/// be a template, so the generic API is non-virtual; it is called through
-/// the concrete backend type held by the operator).
+/// Heap-backed keyed state storage, as in Flink AbstractKeyedStateBackend:
+/// the one non-template KeyedStateBackend over the heap's key table. The
+/// backend owns its key table (KeyTable, built at construction from the
+/// plan-declared key types) and every key it hands out is a LogicalKey
+/// over a row of that table: every state handle, every KeySelector bound
+/// through keyIndex() and every restored key probes this one table, so a
+/// key restored from a checkpoint and a key probed at runtime are the same
+/// row and the same bucket entry. The namespace is a runtime object on
+/// every plane: each family's storage is created under a namespace
+/// serializer, so no state here depends on a concrete namespace type at
+/// compile time.
 ///
-/// The backend owns its key table (KeyTable, built at construction from the
-/// plan-declared key types) and is instantiated over RowContainerStateKey,
-/// the row-view key of that table: every state handle, every KeySelector
-/// bound through keyIndex() and every restored key probes this one table,
-/// so a key restored from a checkpoint and a key probed at runtime are the
-/// same row and the same bucket entry.
+/// The backend keeps one by-name registry of state storages
+/// (StateRegistry, relevant to Flink createdKVStates): registration,
+/// snapshot and restore all go through it, while the runtime hot path goes
+/// through the typed handle. Each storage owns its state table: Flink's
+/// backend-owned table registry exists because Flink restores a checkpoint
+/// before the states are created and must hold the tables until then,
+/// whereas here the operator registers its states first and restore is
+/// dispatched to the registered storages, so the extra registry has no
+/// role.
 ///
-/// The backend keeps one by-name registry of state handles (createdStates_,
-/// relevant to Flink createdKVStates); registration, snapshot and restore
-/// all go through it, while the runtime hot path goes through the typed
-/// handle. Each handle owns its state table: Flink's backend-owned table
-/// registry exists because Flink restores a checkpoint before the states
-/// are created and must hold the tables until then, whereas here the
-/// operator registers its states first and restore is dispatched to the
-/// registered handles, so the extra registry has no role.
-///
-/// The interface of the non-template base KeyedStateBackend predates the
-/// typed state API: its state factory methods do not fit (K, N) and are
-/// overridden as not-implemented until the stateful operators migrate.
-template <typename K>
+/// The interface of the base KeyedStateBackend that predates the typed
+/// state API (its fixed-type factories and timer services) is overridden
+/// as not-implemented until the stateful operators still on it migrate.
 class HeapKeyedStateBackend : public KeyedStateBackend {
  public:
   /// 'keyTypes' are the key column types as declared by the plan; the key
   /// table (the key RowContainer, the hash table behind probe, the stable
-  /// hash chain, the key serializer) is built here, at construction, and
-  /// owned by this backend for its lifetime - keys can be restored before
-  /// the first input arrives, and everything that derives key identity
-  /// probes this one table. 'maxParallelism' defines the key-group space,
-  /// hash % maxParallelism, and stays stable across rescale;
-  /// 'startKeyGroup' and 'numKeyGroups' describe this backend's key-group
-  /// sub-range (all state tables bucket over exactly this range).
+  /// hash chain, the key ops and serializer) is built here, at
+  /// construction, and owned by this backend for its lifetime - keys can
+  /// be restored before the first input arrives, and everything that
+  /// derives key identity probes this one table. 'maxParallelism' defines
+  /// the key-group space, hash % maxParallelism, and stays stable across
+  /// rescale; 'startKeyGroup' and 'numKeyGroups' describe this backend's
+  /// key-group sub-range (all state tables bucket over exactly this
+  /// range).
   HeapKeyedStateBackend(
       std::vector<TypePtr> keyTypes,
       uint32_t maxParallelism,
@@ -102,20 +95,27 @@ class HeapKeyedStateBackend : public KeyedStateBackend {
 
   /// The backend-owned key table; KeySelectors bind to it and probe
   /// through their own scratch, restore goes through its private door.
-  KeyIndex& keyIndex() {
+  KeyIndex& keyIndex() override {
     return *keyTable_;
   }
 
-  uint32_t maxParallelism() const {
+  uint32_t maxParallelism() const override {
     return maxParallelism_;
   }
 
-  uint32_t startKeyGroup() const {
+  uint32_t startKeyGroup() const override {
     return startKeyGroup_;
   }
 
-  uint32_t numKeyGroups() const {
+  uint32_t numKeyGroups() const override {
     return numKeyGroups_;
+  }
+
+  /// Streams restore() skipped because their key-group range does not
+  /// overlap this backend's (the rescale case, see restore()). An
+  /// observation point for tests and operators, not part of the contract.
+  uint64_t skippedNonOverlappingStreams() const {
+    return skippedNonOverlappingStreams_;
   }
 
   /// Heap state entries are written in place as the accessors mutate them;
@@ -124,8 +124,8 @@ class HeapKeyedStateBackend : public KeyedStateBackend {
 
   /// Erases key rows no state entry references any more (see
   /// KeyTable::advance). Operators call this at the end of each input
-  /// batch; snapshot(CheckpointSink&) runs it first, so dead key rows never
-  /// sit across a checkpoint barrier.
+  /// batch; the snapshot runs it first, so dead key rows never sit across
+  /// a checkpoint barrier.
   void reclaim() override {
     keyTable_->advance();
   }
@@ -175,106 +175,124 @@ class HeapKeyedStateBackend : public KeyedStateBackend {
         "createGroupWindowAggTimerService is not available on the heap backend");
   }
 
-  // The pre-generic snapshot plane stays a no-op until the stateful
-  // operators migrate; the typed plane is snapshot() / restore() below.
-  void snapshot(
-      int64_t /*checkpointId*/,
-      int64_t /*timestamp*/,
-      CheckpointOptions /*checkpointOptions*/) override {}
-
   void notifyCheckpointComplete(int64_t /*checkpointId*/) override {}
 
   void notifyCheckpointAborted(int64_t /*checkpointId*/) override {}
 
-  // --- Typed state API ---
+  // The typed-face templates (getOrCreateValueState<N, V> and siblings)
+  // over the storages below; brought into scope because the pre-generic
+  // virtuals of the same names above would otherwise hide them.
+  using KeyedStateBackend::getOrCreateListState;
+  using KeyedStateBackend::getOrCreateMapState;
+  using KeyedStateBackend::getOrCreateValueState;
 
-  /// Returns the AggregatingState handle for the descriptor, creating the state
-  /// table and the handle on the first call; a second call with the same
-  /// name returns the same handle.
-  template <typename N>
-  std::shared_ptr<AggregatingState<K, N>> getOrCreateAggregatingState(
-      const AggregatingStateDescriptor& descriptor) {
-    if (auto state = findState<AggregatingState<K, N>>(descriptor.name())) {
-      return state;
-    }
-    auto state = std::make_shared<HeapAggregatingState<K, N>>(
-        std::make_shared<StateTable<K, N, char*>>(
-            startKeyGroup_, numKeyGroups_, keyTable_->keyLifecycle()),
-        descriptor,
-        keySerializer_);
-    createdStates_.emplace(descriptor.name(), state);
-    return state;
+  // --- Typed state API: the engine half ---
+
+  /// Returns the aggregating state of 'descriptor' under the namespace
+  /// type carried by 'nsSerializer', registering it by name: a second call
+  /// with the same name returns the same storage under the registry's
+  /// compatibility check.
+  std::shared_ptr<AggregatingState> getOrCreateAggregatingStateStorage(
+      const AggregatingStateDescriptor& descriptor,
+      std::shared_ptr<NamespaceSerializer> nsSerializer) override {
+    return registry_.getOrCreate<AggregatingState>(
+        StateMeta::aggregating(
+            descriptor,
+            *nsSerializer,
+            HeapAggregatingState::valueSchemaIdOf(descriptor)),
+        [&](const StateMeta&) {
+          return std::make_shared<HeapAggregatingState>(
+              std::make_shared<StateTable<char*>>(
+                  startKeyGroup_, numKeyGroups_, keyTable_->keyLifecycle()),
+              descriptor,
+              keySerializer_,
+              nsSerializer);
+        });
   }
 
-  template <typename N, typename V>
-  std::shared_ptr<ValueState<K, N, V>> getOrCreateValueState(
-      const ValueStateDescriptor<V>& descriptor) {
-    if (auto state = findState<ValueState<K, N, V>>(descriptor.name())) {
-      return state;
-    }
-    auto state = std::make_shared<HeapValueState<K, N, V>>(
-        std::make_shared<StateTable<K, N, V>>(
-            startKeyGroup_, numKeyGroups_, keyTable_->keyLifecycle()),
-        descriptor,
-        keySerializer_);
-    createdStates_.emplace(descriptor.name(), state);
-    return state;
+  // The value / list / map families, engine half (the typed templates on
+  // the base wrap these): one erased storage per name in the registry, its
+  // StateTable reporting entry existence to the key table's lifecycle like
+  // the aggregating state's. A second call with the same name returns the
+  // storage after the registry's check (kind, namespace and value types
+  // by schema and runtime type).
+  std::shared_ptr<ValueStateStorage> getOrCreateValueStateStorage(
+      const StateDescriptor& descriptor,
+      TypeSerializerPtr valueSerializer,
+      std::shared_ptr<NamespaceSerializer> nsSerializer) override {
+    return registry_.getOrCreate<ValueStateStorage>(
+        StateMeta::value(descriptor, *nsSerializer, valueSerializer),
+        [&](const StateMeta& meta) {
+          return std::make_shared<HeapValueStateStorage>(
+              meta,
+              std::make_shared<StateTable<std::shared_ptr<const void>>>(
+                  startKeyGroup_, numKeyGroups_, keyTable_->keyLifecycle()),
+              valueSerializer,
+              keySerializer_,
+              nsSerializer);
+        });
   }
 
-  template <typename N, typename T>
-  std::shared_ptr<ListState<K, N, T>> getOrCreateListState(
-      const ListStateDescriptor<T>& descriptor) {
-    if (auto state = findState<ListState<K, N, T>>(descriptor.name())) {
-      return state;
-    }
-    auto state = std::make_shared<HeapListState<K, N, T>>(
-        std::make_shared<StateTable<K, N, std::shared_ptr<std::vector<T>>>>(
-            startKeyGroup_, numKeyGroups_, keyTable_->keyLifecycle()),
-        descriptor,
-        keySerializer_);
-    createdStates_.emplace(descriptor.name(), state);
-    return state;
+  std::shared_ptr<ListStateStorage> getOrCreateListStateStorage(
+      const StateDescriptor& descriptor,
+      TypeSerializerPtr elementSerializer,
+      std::shared_ptr<NamespaceSerializer> nsSerializer) override {
+    return registry_.getOrCreate<ListStateStorage>(
+        StateMeta::list(descriptor, *nsSerializer, elementSerializer),
+        [&](const StateMeta& meta) {
+          return std::make_shared<HeapListStateStorage>(
+              meta,
+              std::make_shared<StateTable<
+                  std::shared_ptr<typename HeapListStateStorage::List>>>(
+                  startKeyGroup_, numKeyGroups_, keyTable_->keyLifecycle()),
+              elementSerializer,
+              keySerializer_,
+              nsSerializer);
+        });
   }
 
-  template <typename N, typename UK, typename UV>
-  std::shared_ptr<MapState<K, N, UK, UV>> getOrCreateMapState(
-      const MapStateDescriptor<UK, UV>& descriptor) {
-    if (auto state = findState<MapState<K, N, UK, UV>>(descriptor.name())) {
-      return state;
-    }
-    auto state = std::make_shared<HeapMapState<K, N, UK, UV>>(
-        std::make_shared<StateTable<K, N, std::shared_ptr<std::map<UK, UV>>>>(
-            startKeyGroup_, numKeyGroups_, keyTable_->keyLifecycle()),
-        descriptor,
-        keySerializer_);
-    createdStates_.emplace(descriptor.name(), state);
-    return state;
+  std::shared_ptr<MapStateStorage> getOrCreateMapStateStorage(
+      const StateDescriptor& descriptor,
+      TypeSerializerPtr userKeySerializer,
+      TypeSerializerPtr userValueSerializer,
+      std::shared_ptr<NamespaceSerializer> nsSerializer) override {
+    return registry_.getOrCreate<MapStateStorage>(
+        StateMeta::map(
+            descriptor, *nsSerializer, userKeySerializer, userValueSerializer),
+        [&](const StateMeta& meta) {
+          return std::make_shared<HeapMapStateStorage>(
+              meta,
+              std::make_shared<StateTable<
+                  std::shared_ptr<typename HeapMapStateStorage::Map>>>(
+                  startKeyGroup_, numKeyGroups_, keyTable_->keyLifecycle()),
+              userKeySerializer,
+              userValueSerializer,
+              keySerializer_,
+              nsSerializer);
+        });
   }
 
   // --- Typed snapshot / restore plane ---
 
-  /// Serializes the entries of all registered states into one checkpoint
+  /// Serializes the entries of all registered storages into one checkpoint
   /// stream. Layout: the fixed header (magic, version, flags, key-group
   /// labels), the schema table (the backend's key schema id, then per state
-  /// its id with the namespace and value schema ids), the entry body — one
+  /// its id with the namespace and value schema ids), the entry body - one
   /// block per key group in ascending order, within a group one block per
   /// state in schema-table order, each headed by the state id and the entry
-  /// count — and a CRC-32 trailer over everything before it. States are
-  /// visited in id order so the stream is reproducible. The schema table
+  /// count - and a CRC-32 trailer over everything before it. Storages are
+  /// visited in name order so the stream is reproducible. The schema table
   /// plays the role of Flink's per-state metadata snapshots: restore
-  /// cross-checks it against the backend and its registered states instead
-  /// of relying on registration order.
-  void snapshot(CheckpointSink& sink) override {
+  /// cross-checks it against the registry instead of relying on
+  /// registration order. The heap state is fully resident, so the stream
+  /// is materialized into memory before it reaches the sink; the streaming
+  /// interface exists for backends whose state need not be.
+  void onSnapshot(CheckpointSink& sink) override {
     // Commit and reclaim first: the stream must reflect every state entry,
     // and dead key rows do not cross the checkpoint barrier.
     commit();
     reclaim();
-    std::vector<std::pair<std::string, StatePtr>> states(
-        createdStates_.begin(), createdStates_.end());
-    std::sort(states.begin(), states.end());
-    // The heap state is fully resident, so the stream is materialized into
-    // memory before it reaches the sink; the streaming interface exists for
-    // backends whose state need not be.
+    const auto states = registry_.statesByName();
     std::string bytes;
     CheckpointWriter writer(bytes);
     CheckpointHeader header;
@@ -285,17 +303,17 @@ class HeapKeyedStateBackend : public KeyedStateBackend {
     writeCheckpointHeader(writer, header);
     writer.writeBytes(keySerializer_->schemaId());
     writer.writeUInt32(static_cast<uint32_t>(states.size()));
-    for (const auto& [name, state] : states) {
-      writer.writeBytes(name);
-      writer.writeBytes(state->namespaceSchemaId());
-      writer.writeBytes(state->valueSchemaId());
+    for (const auto& state : states) {
+      writer.writeBytes(state->metadata().name);
+      writer.writeBytes(state->metadata().namespaceType.schemaId);
+      writer.writeBytes(state->metadata().valueSchemaId);
     }
     for (uint32_t keyGroup = startKeyGroup_;
          keyGroup < startKeyGroup_ + numKeyGroups_;
          ++keyGroup) {
       writer.writeUInt32(keyGroup);
-      for (const auto& [name, state] : states) {
-        writer.writeBytes(name);
+      for (const auto& state : states) {
+        writer.writeBytes(state->metadata().name);
         state->snapshotKeyGroup(static_cast<int32_t>(keyGroup), writer);
       }
     }
@@ -303,28 +321,26 @@ class HeapKeyedStateBackend : public KeyedStateBackend {
     sink.append(bytes);
   }
 
-  /// Restores the stream written by snapshot(CheckpointSink&) into the
-  /// states this backend has registered. The header must carry this
-  /// backend's maxParallelism —
-  /// it defines the key-group space and is stable across rescale, so
-  /// equality is required — and the schema table must match the registered
-  /// states one-for-one, same ids and same schema ids. The stream's
-  /// key-group range must overlap this backend's; key groups of the stream
-  /// outside the range are skipped, so a checkpoint written under a
-  /// different parallelism restores into this backend — one covering
-  /// stream at once, the disjoint-range pieces of a scale-down in
-  /// sequence — and only a stream with no overlap at all is rejected. This
-  /// is the reverse of Flink's order (restore before state creation) and
-  /// is what makes handle-owned state tables possible; the byte layout of
-  /// the entries is the same. When the flags announce a CRC-32 trailer it
-  /// is verified over the whole stream before any state is touched.
-  void restore(CheckpointSource& source) override {
+  /// Reads a checkpoint stream back into the registered storages: the
+  /// header must carry this backend's maxParallelism and the schema table
+  /// must match the registered storages one-for-one (same ids, same
+  /// namespace and value schema ids) before any entry is written. Key
+  /// groups of the stream outside this backend's range are skipped, so a
+  /// checkpoint written under a different parallelism restores into this
+  /// backend - one covering stream at a time, the pieces of a scale-down
+  /// in sequence - and a stream that covers none of this backend's key
+  /// groups is skipped as a whole (counted, see
+  /// skippedNonOverlappingStreams()): the records are opaque to the
+  /// embedding layer, which hands every subtask every old subtask's
+  /// records on rescale, so a disjoint stream is the normal case. This is
+  /// the reverse of Flink's order (restore before state creation) and is
+  /// what makes handle-owned state tables possible; the byte layout of the
+  /// entries is the same. When the flags announce a CRC-32 trailer it is
+  /// verified over the whole stream before any state is touched.
+  void onRestore(CheckpointSource& source) override {
     // The contract's first step (a no-op here: the heap state commits in
-    // place), kept explicit so both backends read the same.
+    // place), kept explicit so every backend reads the same.
     commit();
-    // The heap state is fully resident, so the stream is drained into
-    // memory before it is parsed; the streaming interface exists for
-    // backends whose state need not be.
     std::string bytes;
     for (;;) {
       auto chunk = source.next(kRestoreChunkBytes);
@@ -336,13 +352,25 @@ class HeapKeyedStateBackend : public KeyedStateBackend {
     restoreStream(bytes);
   }
 
+  /// Releases the registry and the key table. Idempotent through close();
+  /// never throws, since the operator's destructor reaches it too.
+  void onClose() override {
+    registry_.clear();
+    keyTable_.reset();
+    keySerializer_.reset();
+  }
+
+  /// The registry, for tests reading the registered storages' metas.
+  const StateRegistry& registry() const {
+    return registry_;
+  }
+
  private:
   /// Chunk size restore() drains the source with.
   static constexpr size_t kRestoreChunkBytes = 4096;
 
-  /// Parses the checkpoint stream drained by restore(CheckpointSource&);
-  /// the heap materializes the stream first, so parsing works on one
-  /// buffer.
+  /// Parses the checkpoint stream drained by onRestore(); the heap
+  /// materializes the stream first, so parsing works on one buffer.
   void restoreStream(const std::string& bytes) {
     CheckpointReader headerReader(bytes.data(), bytes.size());
     const auto header = readCheckpointHeader(headerReader);
@@ -378,6 +406,27 @@ class HeapKeyedStateBackend : public KeyedStateBackend {
         header.startKeyGroup,
         header.startKeyGroup + header.numKeyGroups,
         header.maxParallelism);
+    // A stream that covers none of this backend's key groups is skipped,
+    // not rejected: on rescale the embedding layer hands every subtask the
+    // records of all old subtasks, and each backend picks its own key
+    // groups out of the overlapping ones, so a disjoint stream is the
+    // normal case. Decided after the header and CRC checks and before the
+    // schema table, so a corrupt header still fails and no state of this
+    // backend is touched; counted for tests and operators.
+    const uint64_t streamEndKeyGroup =
+        static_cast<uint64_t>(header.startKeyGroup) + header.numKeyGroups;
+    const uint64_t myStartKeyGroup = static_cast<uint64_t>(startKeyGroup_);
+    const uint64_t myEndKeyGroup =
+        static_cast<uint64_t>(startKeyGroup_) + numKeyGroups_;
+    if (header.startKeyGroup >= myEndKeyGroup ||
+        streamEndKeyGroup <= myStartKeyGroup) {
+      ++skippedNonOverlappingStreams_;
+      LOG(INFO) << "Skipped a keyed checkpoint stream whose key-group range ["
+                << header.startKeyGroup << "," << streamEndKeyGroup
+                << ") does not overlap this backend's [" << myStartKeyGroup
+                << "," << myEndKeyGroup << ")";
+      return;
+    }
     const auto keySchemaId = reader.readBytes();
     VELOX_CHECK_EQ(
         keySchemaId,
@@ -385,7 +434,7 @@ class HeapKeyedStateBackend : public KeyedStateBackend {
         "Checkpoint key schema does not match this backend's key serializer");
     const auto stateCount = reader.readUInt32();
     std::vector<std::string> stateIds;
-    std::vector<StatePtr> statesById;
+    std::vector<std::shared_ptr<StateStorage>> statesById;
     stateIds.reserve(stateCount);
     statesById.reserve(stateCount);
     for (uint32_t id = 0; id < stateCount; ++id) {
@@ -394,40 +443,26 @@ class HeapKeyedStateBackend : public KeyedStateBackend {
       const std::string stateId(reader.readBytes());
       const auto nsSchemaId = reader.readBytes();
       const auto valueSchemaId = reader.readBytes();
-      auto it = createdStates_.find(stateId);
+      auto state = registry_.find(stateId);
       VELOX_CHECK(
-          it != createdStates_.end(),
+          state != nullptr,
           "Checkpoint contains state '{}' which is not registered; states must be registered before restore",
           stateId);
       VELOX_CHECK_EQ(
-          it->second->namespaceSchemaId(),
+          state->metadata().namespaceType.schemaId,
           nsSchemaId,
           "Namespace schema of state '{}' changed since the checkpoint",
           stateId);
       VELOX_CHECK_EQ(
-          it->second->valueSchemaId(),
+          state->metadata().valueSchemaId,
           valueSchemaId,
           "Value schema of state '{}' changed since the checkpoint",
           stateId);
       stateIds.push_back(stateId);
-      statesById.push_back(it->second);
+      statesById.push_back(std::move(state));
     }
-    // The stream must overlap this backend's range: this backend picks its
-    // own key groups out of the stream and skips the rest (rescale
-    // restore); no overlap at all is a mis-delivery.
-    const uint64_t streamEndKeyGroup =
-        static_cast<uint64_t>(header.startKeyGroup) + header.numKeyGroups;
-    const uint64_t myStartKeyGroup = static_cast<uint64_t>(startKeyGroup_);
-    const uint64_t myEndKeyGroup =
-        static_cast<uint64_t>(startKeyGroup_) + numKeyGroups_;
-    VELOX_CHECK(
-        header.startKeyGroup < myEndKeyGroup &&
-            streamEndKeyGroup > myStartKeyGroup,
-        "Checkpoint key-group range [{},{}) does not overlap this backend's [{},{})",
-        header.startKeyGroup,
-        streamEndKeyGroup,
-        myStartKeyGroup,
-        myEndKeyGroup);
+    // The stream overlaps this backend's range: this backend picks its own
+    // key groups out of it and skips the rest (rescale restore).
     for (uint64_t keyGroup = header.startKeyGroup; keyGroup < streamEndKeyGroup;
          ++keyGroup) {
       VELOX_CHECK_EQ(
@@ -456,61 +491,17 @@ class HeapKeyedStateBackend : public KeyedStateBackend {
     VELOX_CHECK(reader.atEnd(), "Corrupt checkpoint: trailing bytes");
   }
 
-  /// Returns the cached handle registered under 'name' when it is of the
-  /// requested type, nullptr when the name is unknown; a type mismatch
-  /// fails: one name is one state.
-  template <typename S>
-  std::shared_ptr<S> findState(const std::string& name) {
-    auto it = createdStates_.find(name);
-    if (it == createdStates_.end()) {
-      return nullptr;
-    }
-    auto state = std::dynamic_pointer_cast<S>(it->second);
-    VELOX_CHECK_NOT_NULL(
-        state, "State '{}' is already registered with a different type", name);
-    return state;
-  }
-
   // Declared before the members seeded from it: the table is the single
   // owner of the key container, the probe machinery and the serializer.
   std::unique_ptr<KeyTable> keyTable_;
-  std::shared_ptr<TypeSerializer<K>> keySerializer_;
+  std::shared_ptr<TypeSerializer<LogicalKey>> keySerializer_;
   const uint32_t maxParallelism_;
   const uint32_t startKeyGroup_;
   const uint32_t numKeyGroups_;
-  // Handle registry, by state name; each handle owns its state table.
-  std::unordered_map<std::string, StatePtr> createdStates_;
+  // The registered storages, by name; each storage owns its state table.
+  StateRegistry registry_;
+  // Streams skipped by restore() for not overlapping this backend's range.
+  uint64_t skippedNonOverlappingStreams_{0};
 };
-
-/// Creates one keyed operator's backend, dispatched on the task backend's
-/// declared type. The plan contributes the key schema (the KeyedStateSpec),
-/// the task backend's parameters the key-group configuration - the one
-/// place those numbers exist at runtime. K is the operator's key type (a
-/// StateKey subclass) - only the operator can name it, so this entry is a
-/// free template and never a virtual member of StateBackend: a virtual
-/// function cannot be a template, so no factory on the base can hand out
-/// the typed backend. A declared type with no engine behind it fails
-/// here, at operator initialization, instead of silently producing a
-/// heap backend. The pre-generic factory on StateBackend stays for the
-/// not-yet-migrated operators; this entry is the door for the typed ones.
-template <typename K>
-std::unique_ptr<HeapKeyedStateBackend<K>> createKeyedStateBackend(
-    const StateBackend& stateBackend,
-    const KeyedStateSpec& spec,
-    memory::MemoryPool* pool) {
-  const auto& parameters = stateBackend.parameters();
-  switch (parameters->getBackendType()) {
-    case StateBackendType::HEAP:
-      return std::make_unique<HeapKeyedStateBackend<K>>(
-          spec.keyTypes(),
-          parameters->getMaxParallelism(),
-          parameters->getStartKeyGroup(),
-          parameters->getNumKeyGroups(),
-          pool);
-    case StateBackendType::ROCKSDB:
-      VELOX_UNSUPPORTED("The RocksDB keyed state backend is not implemented");
-  }
-  VELOX_UNREACHABLE();
-}
 
 } // namespace facebook::velox::stateful

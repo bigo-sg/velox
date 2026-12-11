@@ -16,12 +16,16 @@
 #pragma once
 
 #include <folly/Range.h>
+
+#include <cstdint>
 #include <memory>
 #include <sstream>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include "velox/common/base/BitUtil.h"
+#include "velox/common/base/Exceptions.h"
 #include "velox/common/memory/ByteStream.h"
 #include "velox/exec/Aggregate.h"
 #include "velox/exec/RowContainer.h"
@@ -37,35 +41,47 @@
 
 namespace facebook::velox::stateful {
 
-/// AggregatingState on the heap storage: the value is a char* row of a value
-/// RowContainer in accumulator layout, built from the descriptor's
-/// accumulator array so that aggregate functions read and write their slots
-/// in place (the same layout HashAggregation rows use). At construction the
-/// state wires the descriptor's aggregate functions to that layout -
-/// allocator and row offsets - so the functions are ready for the first
-/// rows() call; this is the only thing the state does with the functions. On
-/// a miss the state materializes a fresh row, inserts it into the state
-/// table, and constructs the accumulators through the descriptor's init
-/// callback — one batched call per rows() batch of misses (the operator
-/// wraps Aggregate::initializeNewGroups over its own aggregates). The state
-/// never orchestrates accumulation. Relevant to Flink HeapAggregatingState.
-/// @param <K> type of key, a StateKey subclass
-/// @param <N> type of namespace, a Namespace subclass
-template <typename K, typename N>
-class HeapAggregatingState : public AggregatingState<K, N> {
+/// AggregatingState on the heap storage: the value is a char* row of a
+/// value RowContainer in accumulator layout, built from the descriptor's
+/// accumulator array, followed by the operator-owned plain columns the
+/// descriptor declares (a record counter, for instance), so that aggregate
+/// functions read and write their slots in place (the same layout
+/// HashAggregation rows use). At construction the state wires the
+/// descriptor's aggregate functions to that layout - allocator and row
+/// offsets - so the functions are ready for the first rows() call; this is
+/// the only thing the state does with the functions. On a miss the state
+/// materializes a fresh row, writes the operator columns' declared initial
+/// values, inserts the row into the state table, and constructs the
+/// accumulators through the descriptor's init callback - one batched call
+/// per rows() batch of misses (the operator wraps
+/// Aggregate::initializeNewGroups over its own aggregates). The state never
+/// orchestrates accumulation. Relevant to Flink HeapAggregatingState.
+/// The namespace dimension rides the runtime Namespace contract: methods
+/// take the namespace base type, the backend hands the state its namespace
+/// serializer at creation, and the state admits only namespaces of its
+/// serializer's kind (see StateStorage::checkNamespace).
+///
+/// Checkpoint layout of one entry's payload: per accumulator one
+/// length-prefixed Presto frame (extractForSpill), then, per operator
+/// column, one raw 8-byte little-endian int64; restore reads the
+/// accumulators back through init + merge and backfills the operator
+/// columns afterwards, and fails loud on trailing bytes.
+class HeapAggregatingState : public AggregatingState {
  public:
   HeapAggregatingState(
-      std::shared_ptr<StateTable<K, N, char*>> stateTable,
+      std::shared_ptr<StateTable<char*>> stateTable,
       const AggregatingStateDescriptor& descriptor,
-      std::shared_ptr<TypeSerializer<K>> keySerializer)
-      : stateTable_(std::move(stateTable)),
+      std::shared_ptr<TypeSerializer<LogicalKey>> keySerializer,
+      std::shared_ptr<NamespaceSerializer> nsSerializer)
+      : AggregatingState(std::move(nsSerializer)),
+        stateTable_(std::move(stateTable)),
         valueRows_(std::make_unique<exec::RowContainer>(
-            // No key or dependent columns: keys live in the backend's key
-            // table and the value rows host nothing but accumulators.
+            // No key columns: keys live in the backend's key table and the
+            // value rows host the accumulators and the operator columns.
             std::vector<TypePtr>{},
             true,
             descriptor.accumulators(),
-            std::vector<TypePtr>{},
+            descriptor.operatorColumnTypes(),
             false,
             false,
             false,
@@ -75,9 +91,8 @@ class HeapAggregatingState : public AggregatingState<K, N> {
         mergeRow_(descriptor.mergeRow()),
         pool_(descriptor.memoryPool()),
         keySerializer_(std::move(keySerializer)),
-        nsSerializer_(NamespaceSerializerTraits<N>::create()),
-        valueSchemaId_(
-            "presto-agg:" + spillTypesSchema(descriptor.spillTypes())) {
+        valueSchemaId_(valueSchemaIdOf(descriptor)),
+        operatorColumnInitialValues_(descriptor.operatorColumnInitialValues()) {
     // Wire each aggregate function to its accumulator column: the string
     // allocator and the row offsets are this container's, so addRawInput on
     // a row handle works from the first rows() call. The wiring lives on
@@ -95,13 +110,38 @@ class HeapAggregatingState : public AggregatingState<K, N> {
           column.initializedMask(),
           valueRows_->rowSizeOffset());
     }
+    // The operator columns follow the accumulators in the row: one offset
+    // and null flag each, resolved once here.
+    for (size_t i = 0; i < operatorColumnInitialValues_.size(); ++i) {
+      const auto column =
+          valueRows_->columnAt(static_cast<int32_t>(aggregates.size() + i));
+      operatorColumnOffsets_.push_back(column.offset());
+      operatorColumnNullBytes_.push_back(column.nullByte());
+      operatorColumnNullMasks_.push_back(column.nullMask());
+    }
+    setMeta(StateMeta::aggregating(descriptor, *nsSerializer_, valueSchemaId_));
+  }
+
+  /// The value schema id of an aggregating state: the accumulator spill
+  /// types, then the operator columns' layout, so a stream written with
+  /// another accumulator layout or without the operator columns is
+  /// rejected at restore rather than read into the wrong row layout.
+  /// Public: the backend registers the state's meta with the same id the
+  /// state computes.
+  static std::string valueSchemaIdOf(
+      const AggregatingStateDescriptor& descriptor) {
+    return "presto-agg:" + spillTypesSchema(descriptor.spillTypes()) +
+        descriptor.operatorColumnsSchemaId();
   }
 
   void rows(
-      folly::Range<const K*> keys,
-      const N& ns,
+      folly::Range<const LogicalKey*> keys,
+      const Namespace& ns,
       char** outRows,
       bool* created) override {
+    checkNamespace(ns);
+    // One clone for the whole batch: every key of the call shares it.
+    const auto nsPtr = nsCache_.shared(ns);
     std::vector<char*> newRows;
     for (size_t i = 0; i < keys.size(); ++i) {
       if (char* value = stateTable_->get(keys[i], ns)) {
@@ -111,8 +151,8 @@ class HeapAggregatingState : public AggregatingState<K, N> {
         }
         continue;
       }
-      char* row = valueRows_->newRow();
-      stateTable_->put(keys[i], ns, row);
+      char* row = newOperatorRow();
+      stateTable_->put(keys[i], nsPtr, row);
       outRows[i] = row;
       if (created) {
         created[i] = true;
@@ -124,14 +164,34 @@ class HeapAggregatingState : public AggregatingState<K, N> {
     }
   }
 
-  char* row(const K& key, const N& ns) override {
+  char* row(const LogicalKey& key, const Namespace& ns) override {
+    checkNamespace(ns);
     if (char* value = stateTable_->get(key, ns)) {
       return value;
     }
-    char* newRow = valueRows_->newRow();
+    char* newRow = newOperatorRow();
     initializeRows_(&newRow, 1);
-    stateTable_->put(key, ns, newRow);
+    stateTable_->put(key, nsCache_.shared(ns), newRow);
     return newRow;
+  }
+
+  /// AggregatingState::forEachEntry - walks the state table of every key
+  /// group under a per-table snapshot, so an entry visited is a live
+  /// (key, namespace) pair; the snapshot releases itself on scope exit.
+  void forEachEntry(
+      const std::function<void(const LogicalKey&, const Namespace&)>& fn)
+      override {
+    const auto numKeyGroups = stateTable_->numKeyGroups();
+    for (uint32_t i = 0; i < numKeyGroups; ++i) {
+      auto& map =
+          stateTable_->stateMapForKeyGroup(stateTable_->startKeyGroup() + i);
+      auto snapshot = map.createSnapshot();
+      for (const auto& head : snapshot.heads) {
+        for (auto entry = head; entry != nullptr; entry = entry->next_) {
+          fn(entry->key_, *entry->namespace_);
+        }
+      }
+    }
   }
 
   /// The value RowContainer holding the accumulator rows. Not part of the
@@ -142,7 +202,8 @@ class HeapAggregatingState : public AggregatingState<K, N> {
     return valueRows_.get();
   }
 
-  void remove(const K& key, const N& ns) override {
+  void remove(const LogicalKey& key, const Namespace& ns) override {
+    checkNamespace(ns);
     // The accumulator row lives in the value container, not in the state
     // table: return it before dropping the entry (a miss removes nothing).
     if (char* valueRow = stateTable_->get(key, ns)) {
@@ -156,6 +217,26 @@ class HeapAggregatingState : public AggregatingState<K, N> {
     // bookkeeping; the container clear then frees all accumulator rows.
     stateTable_->clear();
     valueRows_->clear();
+    nsCache_.reset();
+  }
+
+  int32_t numOperatorColumns() const override {
+    return static_cast<int32_t>(operatorColumnOffsets_.size());
+  }
+
+  int64_t readOperatorColumn(const char* row, int32_t column) const override {
+    checkOperatorColumn(column);
+    return *reinterpret_cast<const int64_t*>(
+        row + operatorColumnOffsets_[column]);
+  }
+
+  void writeOperatorColumn(char* row, int32_t column, int64_t value) override {
+    checkOperatorColumn(column);
+    *reinterpret_cast<int64_t*>(row + operatorColumnOffsets_[column]) = value;
+    // An operator column is never null: the write makes it non-null.
+    bits::clearBit(
+        row + operatorColumnNullBytes_[column],
+        operatorColumnNullMasks_[column]);
   }
 
   // Synchronous snapshots only: entries are serialized inline while the
@@ -163,7 +244,8 @@ class HeapAggregatingState : public AggregatingState<K, N> {
   // in StateMap does not copy values (see the deep-copy TODO in
   // StateMap::get), so an asynchronous snapshot could observe partially
   // updated values; enabling one requires implementing the value copy
-  // first.
+  // first. The snapshot object releases its version on destruction, so a
+  // serializer that throws mid-loop leaves no open version behind.
   void snapshotKeyGroup(int32_t keyGroupId, CheckpointWriter& writer) override {
     auto& map =
         stateTable_->stateMapForKeyGroup(static_cast<uint32_t>(keyGroupId));
@@ -174,14 +256,13 @@ class HeapAggregatingState : public AggregatingState<K, N> {
       for (auto entry = head; entry != nullptr; entry = entry->next_) {
         writeEntryFrames(
             writer,
-            nsSerializer_->serialize(entry->namespace_),
+            nsSerializer_->serialize(*entry->namespace_),
             keySerializer_->serialize(entry->key_),
             serializeRow(entry->state_));
         ++entryCount;
       }
     }
     writer.patchInt32(countPosition, entryCount);
-    map.releaseSnapshot(snapshot.version);
   }
 
   void restoreEntry(int32_t keyGroupId, CheckpointReader& reader) override {
@@ -191,10 +272,12 @@ class HeapAggregatingState : public AggregatingState<K, N> {
     checkEntryKeyGroup(key, keyGroupId);
     // Decode the payload into one-row intermediate columns, then rebuild the
     // row exactly like a spilled-input merge: construct fresh accumulators,
-    // then merge the intermediates in (there is no byte-level inverse —
-    // accumulator slots hold live objects).
+    // then merge the intermediates in (there is no byte-level inverse -
+    // accumulator slots hold live objects). The operator columns follow
+    // the accumulator frames and are backfilled last.
+    const size_t numAccumulators = valueRows_->accumulators().size();
     std::vector<VectorPtr> columns;
-    columns.reserve(valueRows_->accumulators().size());
+    columns.reserve(numAccumulators);
     size_t offset = 0;
     for (const auto& accumulator : valueRows_->accumulators()) {
       VELOX_CHECK_LE(
@@ -220,30 +303,71 @@ class HeapAggregatingState : public AggregatingState<K, N> {
           &stream, pool_, accumulator.spillType(), &column, nullptr);
       columns.push_back(std::move(column));
     }
-    char* row = valueRows_->newRow();
+    std::vector<int64_t> operatorColumns(operatorColumnOffsets_.size());
+    for (auto& value : operatorColumns) {
+      VELOX_CHECK_LE(
+          offset + sizeof(int64_t),
+          frames.payload.size(),
+          "Corrupt checkpoint: truncated operator column frame");
+      value = littleEndianValue<int64_t>(
+          frames.payload.substr(offset, sizeof(int64_t)));
+      offset += sizeof(int64_t);
+    }
+    // Everything the payload holds has been consumed: a longer payload is
+    // a layout this build does not know, not something to skip.
+    VELOX_CHECK_EQ(
+        offset,
+        frames.payload.size(),
+        "Corrupt checkpoint: trailing bytes in an accumulator payload");
+
+    char* row = newOperatorRow();
     initializeRows_(&row, 1);
     mergeRow_(row, columns);
+    for (size_t i = 0; i < operatorColumns.size(); ++i) {
+      writeOperatorColumn(row, static_cast<int32_t>(i), operatorColumns[i]);
+    }
     // Last write wins on a duplicate restore, as in Flink; the row the put
     // replaces goes back to the value container instead of leaking.
-    if (char* valueRow = stateTable_->get(key, ns)) {
+    if (char* valueRow = stateTable_->get(key, *ns)) {
       valueRows_->eraseRows(folly::Range<char**>(&valueRow, 1));
     }
+    // The deserialized namespace is already the owned clone the entry
+    // stores; passing it by reference would clone it a second time.
     stateTable_->put(key, ns, row);
   }
 
-  std::string namespaceSchemaId() const override {
-    return nsSerializer_->schemaId();
-  }
-
-  std::string valueSchemaId() const override {
+  std::string valueSchemaId() const {
     return valueSchemaId_;
   }
 
  private:
+  void checkOperatorColumn(int32_t column) const {
+    VELOX_CHECK(
+        column >= 0 &&
+            column < static_cast<int32_t>(operatorColumnOffsets_.size()),
+        "Operator column {} does not exist; the descriptor declared {}",
+        column,
+        operatorColumnOffsets_.size());
+  }
+
+  /// A fresh value row with the operator columns at their declared initial
+  /// values - RowContainer does not zero plain columns, so the state writes
+  /// them explicitly, before the operator's init callback runs (the
+  /// callback initializes accumulators and never touches these columns).
+  char* newOperatorRow() {
+    char* row = valueRows_->newRow();
+    for (size_t i = 0; i < operatorColumnInitialValues_.size(); ++i) {
+      writeOperatorColumn(
+          row, static_cast<int32_t>(i), operatorColumnInitialValues_[i]);
+    }
+    return row;
+  }
+
   /// Serializes one value row: each accumulator column is extracted into a
-  /// one-row intermediate vector (Accumulator::extractForSpill — the same
+  /// one-row intermediate vector (Accumulator::extractForSpill - the same
   /// extraction spilling uses) and framed as [4-byte little-endian length +
-  /// presto-serde bytes], concatenated in accumulator order.
+  /// presto-serde bytes], concatenated in accumulator order; then each
+  /// operator column as one raw 8-byte little-endian int64.
   std::string serializeRow(const char* row) {
     char* rowPtr = const_cast<char*>(row);
     const folly::Range<char**> rows(&rowPtr, 1);
@@ -260,6 +384,10 @@ class HeapAggregatingState : public AggregatingState<K, N> {
       payload += littleEndianBytes(static_cast<uint32_t>(bytes.size()));
       payload += bytes;
     }
+    for (size_t i = 0; i < operatorColumnOffsets_.size(); ++i) {
+      payload +=
+          littleEndianBytes(readOperatorColumn(row, static_cast<int32_t>(i)));
+    }
     return payload;
   }
 
@@ -274,14 +402,21 @@ class HeapAggregatingState : public AggregatingState<K, N> {
     return "(" + schema + ")";
   }
 
-  std::shared_ptr<StateTable<K, N, char*>> stateTable_;
+  std::shared_ptr<StateTable<char*>> stateTable_;
+  NamespaceCloneCache nsCache_;
   std::unique_ptr<exec::RowContainer> valueRows_;
   AggregatingStateDescriptor::InitRowsCallback initializeRows_;
   AggregatingStateDescriptor::MergeRowCallback mergeRow_;
   serializer::presto::PrestoVectorSerde serde_;
   memory::MemoryPool* pool_;
-  std::shared_ptr<TypeSerializer<K>> keySerializer_;
-  std::shared_ptr<TypeSerializer<N>> nsSerializer_;
+  std::shared_ptr<TypeSerializer<LogicalKey>> keySerializer_;
   const std::string valueSchemaId_;
+  // The operator columns: their declared initial values and, per column,
+  // the byte offset and null flag inside a value row.
+  const std::vector<int64_t> operatorColumnInitialValues_;
+  std::vector<int32_t> operatorColumnOffsets_;
+  std::vector<int32_t> operatorColumnNullBytes_;
+  std::vector<uint8_t> operatorColumnNullMasks_;
 };
+
 } // namespace facebook::velox::stateful

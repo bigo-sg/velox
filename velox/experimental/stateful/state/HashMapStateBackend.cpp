@@ -15,19 +15,24 @@
  */
 #include "velox/experimental/stateful/state/HashMapStateBackend.h"
 
+#include "velox/experimental/stateful/state/HeapKeyedStateBackend.h"
+
 namespace facebook::velox::stateful {
 
 HashMapStateBackend::HashMapStateBackend(
     const std::shared_ptr<const KeyedStateBackendParameters> parameters)
     : StateBackend(parameters) {}
 
-KeyedStateBackendPtr HashMapStateBackend::createKeyedStateBackend() {
-  // The heap backend is generic on the key type (a StateKey subclass),
-  // which this factory cannot know: operators name their key type when they
-  // construct their backend from the StateBackend handed down at
-  // initialization. Until the stateful operators are migrated, there is no
-  // factory-created heap backend; the handler tolerates a null one.
-  return nullptr;
+std::unique_ptr<KeyedStateBackend>
+HashMapStateBackend::doCreateKeyedStateBackend(
+    const StateKeySpec& spec,
+    memory::MemoryPool* pool) const {
+  return std::make_unique<HeapKeyedStateBackend>(
+      spec.keyTypes(),
+      parameters_->getMaxParallelism(),
+      parameters_->getStartKeyGroup(),
+      parameters_->getNumKeyGroups(),
+      pool);
 }
 
 } // namespace facebook::velox::stateful
