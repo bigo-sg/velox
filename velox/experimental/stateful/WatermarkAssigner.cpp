@@ -145,7 +145,7 @@ void WatermarkAssigner::ensurePeriodicTimerStarted() {
 }
 
 void WatermarkAssigner::schedulePeriodicWatermarkTimer(int64_t now) {
-  periodicTimerManager_.schedule(
+  periodicTimer_.schedule(
       now,
       watermarkInterval_,
       [this](int64_t timestamp) {
@@ -200,7 +200,7 @@ void WatermarkAssigner::scheduleIdleTimer(int64_t now) {
 }
 
 void WatermarkAssigner::shutdownScheduler() {
-  periodicTimerManager_.shutdown();
+  periodicTimer_.shutdown();
   idleTimerManager_.shutdown();
 }
 

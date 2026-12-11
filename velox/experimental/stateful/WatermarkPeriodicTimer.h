@@ -30,15 +30,15 @@ namespace facebook::velox::stateful {
 // Always arms when intervalMs > 0 (independent of idle detection). Callers must
 // re-arm after each fire (typically from the timer callback), matching Flink's
 // onProcessingTime re-registration.
-class WatermarkPeriodicTimerManager {
+class WatermarkPeriodicTimer {
  public:
   using TimerCallback = std::function<void(int64_t)>;
 
-  explicit WatermarkPeriodicTimerManager(
+  explicit WatermarkPeriodicTimer(
       std::unique_ptr<ProcessingTimeScheduler> scheduler = nullptr)
       : scheduler_(std::move(scheduler)) {}
 
-  ~WatermarkPeriodicTimerManager() {
+  ~WatermarkPeriodicTimer() {
     shutdown();
   }
 

@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-#include "velox/experimental/stateful/WatermarkPeriodicTimerManager.h"
+#include "velox/experimental/stateful/WatermarkPeriodicTimer.h"
 
 #include <gtest/gtest.h>
 
@@ -44,13 +44,13 @@ class FakeProcessingTimeScheduler : public ProcessingTimeScheduler {
   std::vector<ProcessingTimerTask> tasks_;
 };
 
-TEST(WatermarkPeriodicTimerManagerTest, schedulesAtNowPlusInterval) {
+TEST(WatermarkPeriodicTimerTest, schedulesAtNowPlusInterval) {
   auto scheduler = std::make_unique<FakeProcessingTimeScheduler>();
   auto* schedulerPtr = scheduler.get();
-  WatermarkPeriodicTimerManager manager(std::move(scheduler));
+  WatermarkPeriodicTimer timer(std::move(scheduler));
 
   std::vector<int64_t> fired;
-  manager.schedule(1'000, 200, [&](int64_t timestamp) {
+  timer.schedule(1'000, 200, [&](int64_t timestamp) {
     fired.push_back(timestamp);
   });
 
@@ -59,23 +59,23 @@ TEST(WatermarkPeriodicTimerManagerTest, schedulesAtNowPlusInterval) {
   EXPECT_EQ((std::vector<int64_t>{1'200}), fired);
 }
 
-TEST(WatermarkPeriodicTimerManagerTest, zeroIntervalDoesNotArm) {
+TEST(WatermarkPeriodicTimerTest, zeroIntervalDoesNotArm) {
   auto scheduler = std::make_unique<FakeProcessingTimeScheduler>();
   auto* schedulerPtr = scheduler.get();
-  WatermarkPeriodicTimerManager manager(std::move(scheduler));
+  WatermarkPeriodicTimer timer(std::move(scheduler));
 
-  manager.schedule(1'000, 0, [](int64_t) {});
+  timer.schedule(1'000, 0, [](int64_t) {});
   EXPECT_TRUE(schedulerPtr->timestamps().empty());
 }
 
-TEST(WatermarkPeriodicTimerManagerTest, canRearmAfterFire) {
+TEST(WatermarkPeriodicTimerTest, canRearmAfterFire) {
   auto scheduler = std::make_unique<FakeProcessingTimeScheduler>();
   auto* schedulerPtr = scheduler.get();
-  WatermarkPeriodicTimerManager manager(std::move(scheduler));
+  WatermarkPeriodicTimer timer(std::move(scheduler));
 
-  manager.schedule(1'000, 200, [](int64_t) {});
+  timer.schedule(1'000, 200, [](int64_t) {});
   schedulerPtr->fireLast();
-  manager.schedule(1'200, 200, [](int64_t) {});
+  timer.schedule(1'200, 200, [](int64_t) {});
 
   EXPECT_EQ((std::vector<int64_t>{1'200, 1'400}), schedulerPtr->timestamps());
 }
