@@ -19,7 +19,7 @@
 #include <memory>
 
 #include "velox/experimental/stateful/IdleTimerManager.h"
-#include "velox/experimental/stateful/PeriodicTimerManager.h"
+#include "velox/experimental/stateful/WatermarkPeriodicTimerManager.h"
 #include "velox/experimental/stateful/StatefulOperator.h"
 #include "velox/experimental/stateful/WatermarkGenerator.h"
 
@@ -77,7 +77,7 @@ class WatermarkSource : public StatefulOperator {
 
   std::unique_ptr<WatermarkGenerator> watermarkGenerator_;
   IdleTimerManager idleTimerManager_;
-  PeriodicTimerManager periodicTimerManager_;
+  WatermarkPeriodicTimerManager periodicTimerManager_;
   std::atomic<bool> periodicAdvancePending_{false};
   bool periodicTimerStarted_{false};
   bool maxWatermarkEmitted_{false};

@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-#include "velox/experimental/stateful/PeriodicTimerManager.h"
+#include "velox/experimental/stateful/WatermarkPeriodicTimerManager.h"
 
 #include <gtest/gtest.h>
 
@@ -44,10 +44,10 @@ class FakeProcessingTimeScheduler : public ProcessingTimeScheduler {
   std::vector<ProcessingTimerTask> tasks_;
 };
 
-TEST(PeriodicTimerManagerTest, schedulesAtNowPlusInterval) {
+TEST(WatermarkPeriodicTimerManagerTest, schedulesAtNowPlusInterval) {
   auto scheduler = std::make_unique<FakeProcessingTimeScheduler>();
   auto* schedulerPtr = scheduler.get();
-  PeriodicTimerManager manager(std::move(scheduler));
+  WatermarkPeriodicTimerManager manager(std::move(scheduler));
 
   std::vector<int64_t> fired;
   manager.schedule(1'000, 200, [&](int64_t timestamp) {
@@ -59,19 +59,19 @@ TEST(PeriodicTimerManagerTest, schedulesAtNowPlusInterval) {
   EXPECT_EQ((std::vector<int64_t>{1'200}), fired);
 }
 
-TEST(PeriodicTimerManagerTest, zeroIntervalDoesNotArm) {
+TEST(WatermarkPeriodicTimerManagerTest, zeroIntervalDoesNotArm) {
   auto scheduler = std::make_unique<FakeProcessingTimeScheduler>();
   auto* schedulerPtr = scheduler.get();
-  PeriodicTimerManager manager(std::move(scheduler));
+  WatermarkPeriodicTimerManager manager(std::move(scheduler));
 
   manager.schedule(1'000, 0, [](int64_t) {});
   EXPECT_TRUE(schedulerPtr->timestamps().empty());
 }
 
-TEST(PeriodicTimerManagerTest, canRearmAfterFire) {
+TEST(WatermarkPeriodicTimerManagerTest, canRearmAfterFire) {
   auto scheduler = std::make_unique<FakeProcessingTimeScheduler>();
   auto* schedulerPtr = scheduler.get();
-  PeriodicTimerManager manager(std::move(scheduler));
+  WatermarkPeriodicTimerManager manager(std::move(scheduler));
 
   manager.schedule(1'000, 200, [](int64_t) {});
   schedulerPtr->fireLast();
