@@ -116,9 +116,25 @@ std::optional<int64_t> WatermarkGenerator::generate(const RowVectorPtr& input) {
   op_->addInput(input);
   RowVectorPtr timestampVector =
       watermark::getTimestampVector(op_.get(), input);
-  const int64_t* timestamps =
-      timestampVector->childAt(0)->asFlatVector<int64_t>()->rawValues();
+  VELOX_CHECK_GT(
+      timestampVector->childrenSize(), 0, "Watermark projection returned no columns");
+  const auto& timestampColumn = timestampVector->childAt(0);
+  VELOX_CHECK_NOT_NULL(timestampColumn, "Watermark timestamp column is null");
   const vector_size_t timestampSize = timestampVector->size();
+  for (vector_size_t i = 0; i < timestampSize; ++i) {
+    VELOX_CHECK(!timestampColumn->isNullAt(i), "Watermark timestamp is null");
+  }
+
+  // Contract: planner must project BIGINT epoch millis (wrap TIMESTAMP with
+  // unix_millis). Dual-type handling here would hide plan bugs.
+  VELOX_CHECK_EQ(
+      timestampColumn->typeKind(),
+      TypeKind::BIGINT,
+      "Watermark timestamp column must be BIGINT (epoch millis), got {}",
+      timestampColumn->type()->toString());
+  auto* flatTimestamps = timestampColumn->asFlatVector<int64_t>();
+  VELOX_CHECK_NOT_NULL(flatTimestamps, "Watermark BIGINT column must be flat");
+  const int64_t* timestamps = flatTimestamps->rawValues();
   std::optional<int64_t> emittedWatermark;
 
   currentWatermark_ = watermark::extractWatermark(
