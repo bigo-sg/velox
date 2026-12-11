@@ -21,6 +21,14 @@ namespace facebook::velox::stateful {
 
 namespace watermark {
 
+RowVectorPtr getTimestampVector(exec::Operator* op, const RowVectorPtr& input) {
+  RowVectorPtr timestampVector = op->getOutput();
+  VELOX_CHECK(
+      timestampVector->size() == input->size(),
+      "Timestamps are not equal to input.");
+  return timestampVector;
+}
+
 void validateRowtimeNoNulls(const RowVectorPtr& input, int rowtimeFieldIndex) {
   if (rowtimeFieldIndex < 0) {
     return;
@@ -40,12 +48,16 @@ void validateRowtimeNoNulls(const RowVectorPtr& input, int rowtimeFieldIndex) {
   }
 }
 
-RowVectorPtr getTimestampVector(exec::Operator* op, const RowVectorPtr& input) {
-  RowVectorPtr timestampVector = op->getOutput();
+const uint64_t* rowtimeNullsOrNull(
+    const RowVectorPtr& input,
+    int rowtimeFieldIndex) {
+  if (rowtimeFieldIndex < 0) {
+    return nullptr;
+  }
   VELOX_CHECK(
-      timestampVector->size() == input->size(),
-      "Timestamps are not equal to input.");
-  return timestampVector;
+      rowtimeFieldIndex < input->childrenSize(),
+      "Rowtime field index out of bounds");
+  return input->childAt(rowtimeFieldIndex)->rawNulls();
 }
 
 template <bool HasEmitFn>
@@ -55,19 +67,40 @@ int64_t extractWatermarkImpl(
     int64_t currentWatermark,
     int64_t lastWatermark,
     int64_t watermarkInterval,
+    const uint64_t* timestampNulls,
+    const uint64_t* rowtimeNulls,
     const std::function<void(int64_t watermark, vector_size_t index)>& emitFn) {
-  int64_t nextWatermarkThreshold = lastWatermark + watermarkInterval;
+  // Match Flink: emit eagerly when current - last > interval.
+  int64_t lastEmitted = lastWatermark;
+  uint64_t nullRowtimeSkipped = 0;
 
   for (vector_size_t i = 0; i < timestampSize; ++i) {
+    // Flink: null rowtime -> warn and skip watermark update for that row.
+    if (rowtimeNulls != nullptr && bits::isBitNull(rowtimeNulls, i)) {
+      ++nullRowtimeSkipped;
+      continue;
+    }
+    // Flink: watermark expression returning null -> skip update.
+    if (timestampNulls != nullptr && bits::isBitNull(timestampNulls, i)) {
+      continue;
+    }
     if (timestamps[i] > currentWatermark) {
       currentWatermark = timestamps[i];
-      if (currentWatermark > nextWatermarkThreshold) {
+      if (currentWatermark - lastEmitted > watermarkInterval) {
         if constexpr (HasEmitFn) {
           emitFn(currentWatermark, i);
         }
-        nextWatermarkThreshold = currentWatermark + watermarkInterval;
+        lastEmitted = currentWatermark;
       }
     }
+  }
+
+  if (nullRowtimeSkipped > 0) {
+    LOG(WARNING)
+        << "RowTime field should not be null, please convert it to a "
+           "non-null long value. Skipped "
+        << nullRowtimeSkipped
+        << " null row(s) for watermark update in this batch.";
   }
   return currentWatermark;
 }
@@ -78,6 +111,8 @@ int64_t extractWatermark(
     int64_t currentWatermark,
     int64_t lastWatermark,
     int64_t watermarkInterval,
+    const uint64_t* timestampNulls,
+    const uint64_t* rowtimeNulls,
     const std::function<void(int64_t watermark, vector_size_t index)>& emitFn) {
   if (emitFn) {
     return extractWatermarkImpl<true>(
@@ -86,6 +121,8 @@ int64_t extractWatermark(
         currentWatermark,
         lastWatermark,
         watermarkInterval,
+        timestampNulls,
+        rowtimeNulls,
         emitFn);
   } else {
     return extractWatermarkImpl<false>(
@@ -94,6 +131,8 @@ int64_t extractWatermark(
         currentWatermark,
         lastWatermark,
         watermarkInterval,
+        timestampNulls,
+        rowtimeNulls,
         emitFn);
   }
 }
@@ -112,18 +151,16 @@ WatermarkGenerator::WatermarkGenerator(
       idleTracker_(idleTimeout) {}
 
 std::optional<int64_t> WatermarkGenerator::generate(const RowVectorPtr& input) {
-  watermark::validateRowtimeNoNulls(input, rowtimeFieldIndex_);
   op_->addInput(input);
   RowVectorPtr timestampVector =
       watermark::getTimestampVector(op_.get(), input);
   VELOX_CHECK_GT(
-      timestampVector->childrenSize(), 0, "Watermark projection returned no columns");
+      timestampVector->childrenSize(),
+      0,
+      "Watermark projection returned no columns");
   const auto& timestampColumn = timestampVector->childAt(0);
   VELOX_CHECK_NOT_NULL(timestampColumn, "Watermark timestamp column is null");
   const vector_size_t timestampSize = timestampVector->size();
-  for (vector_size_t i = 0; i < timestampSize; ++i) {
-    VELOX_CHECK(!timestampColumn->isNullAt(i), "Watermark timestamp is null");
-  }
 
   // Contract: planner must project BIGINT epoch millis (wrap TIMESTAMP with
   // unix_millis). Dual-type handling here would hide plan bugs.
@@ -135,6 +172,9 @@ std::optional<int64_t> WatermarkGenerator::generate(const RowVectorPtr& input) {
   auto* flatTimestamps = timestampColumn->asFlatVector<int64_t>();
   VELOX_CHECK_NOT_NULL(flatTimestamps, "Watermark BIGINT column must be flat");
   const int64_t* timestamps = flatTimestamps->rawValues();
+  const uint64_t* timestampNulls = flatTimestamps->rawNulls();
+  const uint64_t* rowtimeNulls =
+      watermark::rowtimeNullsOrNull(input, rowtimeFieldIndex_);
   std::optional<int64_t> emittedWatermark;
 
   currentWatermark_ = watermark::extractWatermark(
@@ -143,11 +183,21 @@ std::optional<int64_t> WatermarkGenerator::generate(const RowVectorPtr& input) {
       currentWatermark_,
       lastWatermark_,
       watermarkInterval_,
+      timestampNulls,
+      rowtimeNulls,
       [&](int64_t watermark, vector_size_t) {
         lastWatermark_ = watermark;
         emittedWatermark = watermark;
       });
   return emittedWatermark;
+}
+
+std::optional<int64_t> WatermarkGenerator::advancePending() {
+  if (currentWatermark_ > lastWatermark_) {
+    lastWatermark_ = currentWatermark_;
+    return lastWatermark_;
+  }
+  return std::nullopt;
 }
 
 void WatermarkGenerator::close() {

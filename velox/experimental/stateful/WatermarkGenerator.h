@@ -17,6 +17,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -31,15 +32,28 @@ namespace facebook::velox::stateful {
 /// WatermarkAssigner).
 namespace watermark {
 
-void validateRowtimeNoNulls(const RowVectorPtr& input, int rowtimeFieldIndex);
+/// Flink Watermark.MAX_WATERMARK / Long.MAX_VALUE — end-of-event-time signal.
+constexpr int64_t kMaxWatermark = std::numeric_limits<int64_t>::max();
 
 RowVectorPtr getTimestampVector(exec::Operator* op, const RowVectorPtr& input);
 
-/// Iterates over timestamps to compute the current watermark.
-/// When the watermark crosses the next threshold (lastWatermark +
-/// watermarkInterval), the optional emitFn is invoked with
-/// (watermark, index) so the caller can handle emission logic
-/// (e.g., slicing rows, pushing output, advancing lastWatermark).
+/// Fail-fast null check for operators that cannot stamp a StreamRecord without
+/// a concrete rowtime (e.g. StreamRecordTimestampInserter). Watermark emission
+/// paths should not use this; they skip nulls like Flink's WatermarkAssigner.
+void validateRowtimeNoNulls(const RowVectorPtr& input, int rowtimeFieldIndex);
+
+/// Returns the raw null bitmap for childAt(rowtimeFieldIndex), or nullptr when
+/// the index is negative / the column has no nulls.
+const uint64_t* rowtimeNullsOrNull(
+    const RowVectorPtr& input,
+    int rowtimeFieldIndex);
+
+/// Eager data-path watermark update, matching Flink's processElement:
+/// current = max(current, ts); emit when current - last > watermarkInterval.
+/// Rows with null rowtime or null projected watermark are skipped for
+/// watermark update (data is still forwarded by the caller), matching Flink's
+/// warn-and-skip behavior. emitFn is invoked with (watermark, index) so the
+/// caller can slice/output and advance lastWatermark.
 /// Returns the updated currentWatermark.
 int64_t extractWatermark(
     const int64_t* timestamps,
@@ -47,6 +61,8 @@ int64_t extractWatermark(
     int64_t currentWatermark,
     int64_t lastWatermark,
     int64_t watermarkInterval,
+    const uint64_t* timestampNulls = nullptr,
+    const uint64_t* rowtimeNulls = nullptr,
     const std::function<void(int64_t watermark, vector_size_t index)>& emitFn =
         nullptr);
 
@@ -62,7 +78,13 @@ class WatermarkGenerator {
 
   /// Feeds one batch through the wrapped operator and updates watermark state.
   /// Do not call addInput on the same operator before this; generate() does it.
+  /// Returns a watermark only when the eager interval threshold is crossed.
   std::optional<int64_t> generate(const RowVectorPtr& input);
+
+  /// Periodic path (Flink onProcessingTime): emit current if it advanced past
+  /// lastWatermark, even when the interval threshold was not crossed on the
+  /// data path.
+  std::optional<int64_t> advancePending();
 
   std::string name() const {
     return "WatermarkGenerator";
@@ -76,6 +98,10 @@ class WatermarkGenerator {
 
   int64_t lastWatermark() const {
     return lastWatermark_;
+  }
+
+  int64_t watermarkInterval() const {
+    return watermarkInterval_;
   }
 
   /// Notifies the tracker that input data has arrived. Returns true if the
