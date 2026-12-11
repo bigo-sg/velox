@@ -172,7 +172,6 @@ StreamElementPtr StatefulTask::next(ContinueFuture* future, int32_t& retCode) {
       checkWatermarkStatus(TimeWindowUtil::getCurrentProcessingTime());
       if (pendings_.empty()) {
         if (operatorChain_->isFinished()) {
-          operatorChain_->finish();
           finish();
           // finish may trigger window flush and generate output.
           if (pendings_.empty()) {
@@ -283,6 +282,7 @@ void StatefulTask::finish() {
       pendings_.size(),
       operatorChain_ ? operatorChain_->detail() : "<null operator chain>");
   if (operatorChain_) {
+    operatorChain_->finish();
     operatorChain_->close();
     // TODO: update operator stats
     // remove operators to release memory.

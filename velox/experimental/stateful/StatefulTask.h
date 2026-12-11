@@ -88,7 +88,7 @@ class StatefulTask : public exec::Task {
 
   void init();
 
-  // The task is finished, close all operators and reset driver
+  // Finish and close the operator chain, then reset the driver.
   void finish();
 
   // get stats for stateful task.

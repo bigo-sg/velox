@@ -41,6 +41,8 @@ void WatermarkAssigner::addInput(StreamElementPtr input) {
   input_ = record->record();
   op()->addInput(input_);
 
+  ensurePeriodicTimerStarted();
+
   if (idleTracker_.isEnabled()) {
     int64_t now = TimeWindowUtil::getCurrentProcessingTime();
     if (idleTracker_.onRecord(now)) {
@@ -57,15 +59,13 @@ void WatermarkAssigner::advance() {
   watermark::validateRowtimeNoNulls(input_, rowtimeFieldIndex_);
   RowVectorPtr timestampVector =
       watermark::getTimestampVector(op().get(), input_);
-
-  const int64_t* timestamps =
-      timestampVector->childAt(0)->asFlatVector<int64_t>()->rawValues();
-  const vector_size_t timestampSize = timestampVector->size();
+  const auto projection =
+      watermark::decodeBigintWatermarkProjection(timestampVector);
+  const vector_size_t timestampSize = projection.size();
   vector_size_t lastIndex = 0;
 
   currentWatermark = watermark::extractWatermark(
-      timestamps,
-      timestampSize,
+      projection,
       currentWatermark,
       lastWatermark,
       watermarkInterval_,
@@ -76,10 +76,9 @@ void WatermarkAssigner::advance() {
         pushOutput(
             std::make_shared<StreamRecord>(getPlanNodeId(), std::move(output)));
         lastWatermark = watermark;
-        emitWatermark(watermark);
+        emitDownstreamWatermark(watermark);
       });
 
-  // Handle remaining data
   if (lastIndex == 0) {
     pushOutput(
         std::make_shared<StreamRecord>(getPlanNodeId(), std::move(input_)));
@@ -92,17 +91,94 @@ void WatermarkAssigner::advance() {
   input_.reset();
 }
 
-void WatermarkAssigner::checkWatermarkStatus(int64_t now) {
-  if (!idleTracker_.isEnabled()) {
-    StatefulOperator::checkWatermarkStatus(now);
+void WatermarkAssigner::advancePendingWatermark() {
+  // Flink onProcessingTime / advanceWatermark: emit whenever current > last.
+  if (currentWatermark > lastWatermark) {
+    lastWatermark = currentWatermark;
+    emitDownstreamWatermark(currentWatermark);
+  }
+}
+
+void WatermarkAssigner::emitDownstreamWatermark(int64_t watermark) {
+  if (watermark == watermark::kMaxWatermark) {
+    emitMaxWatermarkIfNeeded();
     return;
   }
+  emitWatermark(watermark);
+}
 
-  if (idleTracker_.checkIdle(now)) {
-    emitWatermarkStatus(true);
+void WatermarkAssigner::emitMaxWatermarkIfNeeded() {
+  if (maxWatermarkEmitted_) {
+    return;
+  }
+  if (idleTracker_.isEnabled() && idleTracker_.isIdle()) {
+    idleTracker_.setIdle(false);
+    emitWatermarkStatus(false);
+  }
+  maxWatermarkEmitted_ = true;
+  currentWatermark = watermark::kMaxWatermark;
+  lastWatermark = watermark::kMaxWatermark;
+  emitWatermark(watermark::kMaxWatermark);
+}
+
+void WatermarkAssigner::processWatermark(int64_t timestamp) {
+  // Match Flink WatermarkAssignerOperator: ignore upstream watermarks except
+  // Long.MAX_VALUE, which signals end of event time.
+  if (timestamp == watermark::kMaxWatermark) {
+    emitMaxWatermarkIfNeeded();
+  }
+}
+
+void WatermarkAssigner::processWatermark(int64_t timestamp, int32_t index) {
+  VELOX_CHECK_EQ(index, 0, "WatermarkAssigner has one input");
+  processWatermark(timestamp);
+}
+
+void WatermarkAssigner::ensurePeriodicTimerStarted() {
+  if (periodicTimerStarted_ || watermarkInterval_ <= 0) {
+    return;
+  }
+  // Only arm the wall-clock timer when a callback bridge can wake the driver
+  // thread. Advancing watermarks must not happen on the timer thread.
+  if (!nativeCallbackBridge()) {
+    return;
+  }
+  periodicTimerStarted_ = true;
+  schedulePeriodicWatermarkTimer(TimeWindowUtil::getCurrentProcessingTime());
+}
+
+void WatermarkAssigner::schedulePeriodicWatermarkTimer(int64_t now) {
+  periodicTimer_.schedule(now, watermarkInterval_, [this](int64_t timestamp) {
+    periodicAdvancePending_ = true;
+    auto bridge = nativeCallbackBridge();
+    if (bridge) {
+      // Wake the Java mailbox; drain calls checkWatermarkStatus on the
+      // driver thread which performs the pending advance.
+      bridge->onProcessingTime(timestamp);
+    }
+    // Re-arm like Flink's onProcessingTime timer registration.
+    schedulePeriodicWatermarkTimer(TimeWindowUtil::getCurrentProcessingTime());
+  });
+}
+
+void WatermarkAssigner::notifyProcessingTime(int64_t now) {
+  periodicAdvancePending_ = true;
+  checkWatermarkStatus(now);
+}
+
+void WatermarkAssigner::checkWatermarkStatus(int64_t now) {
+  ensurePeriodicTimerStarted();
+
+  if (periodicAdvancePending_.exchange(false)) {
+    advancePendingWatermark();
   }
 
-  scheduleIdleTimer(now);
+  if (idleTracker_.isEnabled()) {
+    if (idleTracker_.checkIdle(now)) {
+      emitWatermarkStatus(true);
+    }
+    scheduleIdleTimer(now);
+  }
 
   // Forward to downstream targets.
   StatefulOperator::checkWatermarkStatus(now);
@@ -123,7 +199,15 @@ void WatermarkAssigner::scheduleIdleTimer(int64_t now) {
 }
 
 void WatermarkAssigner::shutdownScheduler() {
+  periodicTimer_.shutdown();
   idleTimerManager_.shutdown();
+}
+
+void WatermarkAssigner::finish() {
+  advance();
+  shutdownScheduler();
+  processWatermark(watermark::kMaxWatermark);
+  StatefulOperator::finish();
 }
 
 void WatermarkAssigner::close() {

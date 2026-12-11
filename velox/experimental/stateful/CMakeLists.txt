@@ -40,6 +40,8 @@ velox_add_library(
   WatermarkGenerator.cpp
   WatermarkSource.cpp
   WatermarkAssigner.cpp
+  IdleTimerManager.cpp
+  WatermarkPeriodicTimer.cpp
   StreamRecordTimestampInserter.cpp
   WatermarkIdleTracker.cpp
   StreamElement.cpp)
