@@ -321,6 +321,20 @@ TEST_F(WatermarkGeneratorTest, doesNotRepeatPreviousWatermark) {
   EXPECT_EQ(2'501, generator.generate(batch({2'501})));
 }
 
+// Verifies Flink's periodic path: small progress that does not cross the
+// interval is emitted by advancePending().
+TEST_F(WatermarkGeneratorTest, advancePendingEmitsSmallProgress) {
+  auto generator = makeGenerator(1'000);
+
+  EXPECT_EQ(std::nullopt, generator.generate(batch({500})));
+  EXPECT_EQ(500, generator.currentWatermark());
+  EXPECT_EQ(0, generator.lastWatermark());
+
+  EXPECT_EQ(500, generator.advancePending());
+  EXPECT_EQ(500, generator.lastWatermark());
+  EXPECT_EQ(std::nullopt, generator.advancePending());
+}
+
 // Verifies that when one batch crosses multiple intervals, generate() returns
 // the last watermark emitted from that batch.
 TEST_F(WatermarkGeneratorTest, returnsLastWatermarkEmittedWithinBatch) {
@@ -331,13 +345,14 @@ TEST_F(WatermarkGeneratorTest, returnsLastWatermarkEmittedWithinBatch) {
   EXPECT_EQ(4'000, generator.lastWatermark());
 }
 
-// Verifies that null rowtime values are rejected before watermark extraction.
-TEST_F(WatermarkGeneratorTest, rejectsNullRowtime) {
+// Verifies Flink semantics: null rowtime skips watermark update but does not
+// fail; non-null values still advance the watermark.
+TEST_F(WatermarkGeneratorTest, skipsNullRowtimeForWatermarkUpdate) {
   auto generator = makeGenerator(1'000);
 
-  VELOX_ASSERT_THROW(
-      generator.generate(nullableBatch({100, std::nullopt, 2'000})),
-      "RowTime field should not have nulls");
+  EXPECT_EQ(2'000, generator.generate(nullableBatch({100, std::nullopt, 2'000})));
+  EXPECT_EQ(2'000, generator.currentWatermark());
+  EXPECT_EQ(2'000, generator.lastWatermark());
 }
 
 // Verifies planner fail-fast behavior for TableScanNodeWithWatermark without
@@ -458,8 +473,172 @@ TEST_F(WatermarkGeneratorTest, watermarkAssignerDoesNotRepeatWatermark) {
   EXPECT_EQ((std::vector<int64_t>{1001}), spyPtr->watermarks());
 }
 
-TEST_F(WatermarkGeneratorTest, watermarkAssignerRejectsNullRowtime) {
+// Verifies Flink close() semantics: a final Long.MAX_VALUE watermark is emitted
+// so downstream event-time operators are not blocked after input ends.
+TEST_F(WatermarkGeneratorTest, watermarkAssignerEmitsMaxWatermarkOnClose) {
+  auto captured = std::make_shared<std::vector<int64_t>>();
+  class CapturingSpy : public SpyStatefulOperator {
+   public:
+    CapturingSpy(
+        exec::DriverCtx* driverCtx,
+        std::shared_ptr<std::vector<int64_t>> out)
+        : SpyStatefulOperator(driverCtx), out_(std::move(out)) {}
+
+    void processWatermark(int64_t timestamp) override {
+      SpyStatefulOperator::processWatermark(timestamp);
+      out_->push_back(timestamp);
+    }
+
+   private:
+    std::shared_ptr<std::vector<int64_t>> out_;
+  };
+
+  std::vector<StatefulOperatorPtr> targets;
+  targets.push_back(
+      std::make_unique<CapturingSpy>(driverCtx_.get(), captured));
+
+  WatermarkAssigner watermarkAssigner(
+      std::make_unique<TimestampProjectionOperator>(driverCtx_.get()),
+      std::move(targets),
+      0,
+      0,
+      1000);
+
+  watermarkAssigner.addInput(
+      std::make_shared<StreamRecord>("input", batch({100, 200})));
+  watermarkAssigner.advance();
+  EXPECT_TRUE(captured->empty());
+
+  watermarkAssigner.close();
+  EXPECT_EQ((std::vector<int64_t>{watermark::kMaxWatermark}), *captured);
+}
+
+// Verifies Flink processWatermark(MAX): upstream end-of-event-time is forwarded
+// once, while ordinary upstream watermarks are ignored.
+TEST_F(WatermarkGeneratorTest, watermarkAssignerForwardsOnlyMaxUpstreamWatermark) {
   auto spy = std::make_unique<SpyStatefulOperator>(driverCtx_.get());
+  auto* spyPtr = spy.get();
+  std::vector<StatefulOperatorPtr> targets;
+  targets.push_back(std::move(spy));
+
+  WatermarkAssigner watermarkAssigner(
+      std::make_unique<TimestampProjectionOperator>(driverCtx_.get()),
+      std::move(targets),
+      0,
+      0,
+      1000);
+
+  watermarkAssigner.processWatermark(1'000);
+  EXPECT_TRUE(spyPtr->watermarks().empty());
+
+  watermarkAssigner.processWatermark(watermark::kMaxWatermark);
+  EXPECT_EQ(
+      (std::vector<int64_t>{watermark::kMaxWatermark}), spyPtr->watermarks());
+
+  watermarkAssigner.processWatermark(watermark::kMaxWatermark);
+  EXPECT_EQ(
+      (std::vector<int64_t>{watermark::kMaxWatermark}), spyPtr->watermarks());
+}
+
+TEST_F(WatermarkGeneratorTest, watermarkSourceEmitsMaxWatermarkOnClose) {
+  auto captured = std::make_shared<std::vector<int64_t>>();
+  class CapturingSpy : public SpyStatefulOperator {
+   public:
+    CapturingSpy(
+        exec::DriverCtx* driverCtx,
+        std::shared_ptr<std::vector<int64_t>> out)
+        : SpyStatefulOperator(driverCtx), out_(std::move(out)) {}
+
+    void processWatermark(int64_t timestamp) override {
+      SpyStatefulOperator::processWatermark(timestamp);
+      out_->push_back(timestamp);
+    }
+
+   private:
+    std::shared_ptr<std::vector<int64_t>> out_;
+  };
+
+  std::vector<StatefulOperatorPtr> targets;
+  targets.push_back(
+      std::make_unique<CapturingSpy>(driverCtx_.get(), captured));
+
+  WatermarkSource watermarkSource(
+      std::make_unique<QueuedOutputOperator>(
+          driverCtx_.get(), std::vector<RowVectorPtr>{batch({100})}),
+      std::move(targets),
+      std::make_unique<WatermarkGenerator>(
+          std::make_unique<TimestampProjectionOperator>(driverCtx_.get()),
+          0,
+          0,
+          1000));
+
+  watermarkSource.advance();
+  EXPECT_TRUE(captured->empty());
+
+  watermarkSource.close();
+  EXPECT_EQ((std::vector<int64_t>{watermark::kMaxWatermark}), *captured);
+}
+
+// Verifies Flink onProcessingTime path: pending progress below the interval
+// is emitted when notifyProcessingTime runs.
+TEST_F(
+    WatermarkGeneratorTest,
+    watermarkAssignerEmitsPendingOnProcessingTime) {
+  auto spy = std::make_unique<SpyStatefulOperator>(driverCtx_.get());
+  auto* spyPtr = spy.get();
+  std::vector<StatefulOperatorPtr> targets;
+  targets.push_back(std::move(spy));
+
+  WatermarkAssigner watermarkAssigner(
+      std::make_unique<TimestampProjectionOperator>(driverCtx_.get()),
+      std::move(targets),
+      0,
+      0,
+      1000);
+
+  watermarkAssigner.addInput(
+      std::make_shared<StreamRecord>("input", batch({100, 200})));
+  watermarkAssigner.advance();
+  EXPECT_TRUE(spyPtr->watermarks().empty());
+
+  watermarkAssigner.notifyProcessingTime(1'000);
+  EXPECT_EQ((std::vector<int64_t>{200}), spyPtr->watermarks());
+
+  // No further progress: periodic tick must not re-emit.
+  watermarkAssigner.notifyProcessingTime(2'000);
+  EXPECT_EQ((std::vector<int64_t>{200}), spyPtr->watermarks());
+}
+
+TEST_F(
+    WatermarkGeneratorTest,
+    watermarkSourceEmitsPendingOnProcessingTime) {
+  auto spy = std::make_unique<SpyStatefulOperator>(driverCtx_.get());
+  auto* spyPtr = spy.get();
+  std::vector<StatefulOperatorPtr> targets;
+  targets.push_back(std::move(spy));
+
+  WatermarkSource watermarkSource(
+      std::make_unique<QueuedOutputOperator>(
+          driverCtx_.get(), std::vector<RowVectorPtr>{batch({100, 200})}),
+      std::move(targets),
+      std::make_unique<WatermarkGenerator>(
+          std::make_unique<TimestampProjectionOperator>(driverCtx_.get()),
+          0,
+          0,
+          1000));
+
+  watermarkSource.advance();
+  EXPECT_TRUE(spyPtr->watermarks().empty());
+
+  watermarkSource.notifyProcessingTime(1'000);
+  EXPECT_EQ((std::vector<int64_t>{200}), spyPtr->watermarks());
+}
+
+// Verifies Flink semantics: null rowtime is skipped for watermark update, but
+// the batch (including the null row) is still forwarded downstream.
+TEST_F(WatermarkGeneratorTest, watermarkAssignerSkipsNullRowtime) {
+  auto spy = std::make_unique<SpyStatefulOperator>(driverCtx_.get());
+  auto* spyPtr = spy.get();
   std::vector<StatefulOperatorPtr> targets;
   targets.push_back(std::move(spy));
 
@@ -472,8 +651,11 @@ TEST_F(WatermarkGeneratorTest, watermarkAssignerRejectsNullRowtime) {
 
   watermarkAssigner.addInput(std::make_shared<StreamRecord>(
       "input", nullableBatch({100, std::nullopt, 2000})));
-  VELOX_ASSERT_THROW(
-      watermarkAssigner.advance(), "RowTime field should not have nulls");
+  watermarkAssigner.advance();
+
+  EXPECT_EQ(1, spyPtr->numRecords());
+  EXPECT_EQ((std::vector<vector_size_t>{3}), spyPtr->recordSizes());
+  EXPECT_EQ((std::vector<int64_t>{2000}), spyPtr->watermarks());
 }
 
 TEST_F(WatermarkGeneratorTest, watermarkSourceRejectsNullGenerator) {

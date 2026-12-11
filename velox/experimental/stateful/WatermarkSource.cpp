@@ -35,6 +35,7 @@ WatermarkSource::~WatermarkSource() {
 void WatermarkSource::initialize() {
   StatefulOperator::initialize();
   watermarkGenerator_->initialize();
+  ensurePeriodicTimerStarted();
 }
 
 void WatermarkSource::advance() {
@@ -51,6 +52,8 @@ void WatermarkSource::advance() {
     return;
   }
 
+  ensurePeriodicTimerStarted();
+
   auto watermark = watermarkGenerator_->generate(intermediateResult);
   if (watermark.has_value()) {
     emitWatermark(watermark.value());
@@ -64,7 +67,47 @@ void WatermarkSource::advance() {
   }
 }
 
+void WatermarkSource::ensurePeriodicTimerStarted() {
+  if (periodicTimerStarted_ || watermarkGenerator_->watermarkInterval() <= 0) {
+    return;
+  }
+  if (!nativeCallbackBridge()) {
+    return;
+  }
+  periodicTimerStarted_ = true;
+  schedulePeriodicWatermarkTimer(TimeWindowUtil::getCurrentProcessingTime());
+}
+
+void WatermarkSource::schedulePeriodicWatermarkTimer(int64_t now) {
+  periodicTimer_.schedule(
+      now,
+      watermarkGenerator_->watermarkInterval(),
+      [this](int64_t timestamp) {
+        periodicAdvancePending_ = true;
+        auto bridge = nativeCallbackBridge();
+        if (bridge) {
+          bridge->onProcessingTime(timestamp);
+        }
+        schedulePeriodicWatermarkTimer(
+            TimeWindowUtil::getCurrentProcessingTime());
+      });
+}
+
+void WatermarkSource::notifyProcessingTime(int64_t now) {
+  periodicAdvancePending_ = true;
+  checkWatermarkStatus(now);
+}
+
 void WatermarkSource::checkWatermarkStatus(int64_t now) {
+  ensurePeriodicTimerStarted();
+
+  if (periodicAdvancePending_.exchange(false)) {
+    auto watermark = watermarkGenerator_->advancePending();
+    if (watermark.has_value()) {
+      emitWatermark(watermark.value());
+    }
+  }
+
   if (!watermarkGenerator_->isIdlenessEnabled()) {
     StatefulOperator::checkWatermarkStatus(now);
     return;
@@ -94,15 +137,23 @@ void WatermarkSource::scheduleIdleTimer(int64_t now) {
 }
 
 void WatermarkSource::shutdownScheduler() {
+  periodicTimer_.shutdown();
   idleTimerManager_.shutdown();
+}
+
+void WatermarkSource::emitMaxWatermarkIfNeeded() {
+  if (maxWatermarkEmitted_) {
+    return;
+  }
+  maxWatermarkEmitted_ = true;
+  emitWatermark(watermark::kMaxWatermark);
 }
 
 void WatermarkSource::close() {
   shutdownScheduler();
-  if (watermarkGenerator_) {
-    watermarkGenerator_->close();
-    watermarkGenerator_.reset();
-  }
+  // Match Flink end-of-input: emit final MAX_WATERMARK before tearing down.
+  emitMaxWatermarkIfNeeded();
+  watermarkGenerator_->close();
   StatefulOperator::close();
 }
 
