@@ -59,7 +59,9 @@ class StateKeyOps;
 /// Equality is only defined between keys of the same ops: two backends
 /// have two physical key spaces, and comparing across them is a bug. The
 /// check costs one pointer comparison on the hot path and fails loud
-/// instead of comparing unrelated memory.
+/// instead of comparing unrelated memory. Two empty keys carry no ops to
+/// compare through, so they are equal to each other; an empty key against
+/// a real one fails the check.
 class StateKeyHandle {
  public:
   /// An empty key (no ops, no handle): a placeholder for container
@@ -154,6 +156,11 @@ inline bool StateKeyHandle::equals(const StateKeyHandle& other) const {
   VELOX_CHECK(
       ops_ == other.ops_,
       "StateKeyHandle equality across different backend ops is not supported");
+  // Both keys are empty here (the check above saw the same ops on both
+  // sides): neither has an ops to compare through, so they are equal.
+  if (ops_ == nullptr) {
+    return true;
+  }
   return ops_->equalHandles(handle_, other.handle_);
 }
 

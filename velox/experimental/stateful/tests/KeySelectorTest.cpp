@@ -21,6 +21,7 @@
 #include <vector>
 
 #include "velox/common/base/Exceptions.h"
+#include "velox/common/base/tests/GTestUtils.h"
 #include "velox/common/memory/MemoryPool.h"
 #include "velox/exec/RowContainer.h"
 #include "velox/experimental/stateful/KeySelector.h"
@@ -256,6 +257,47 @@ TEST_F(KeySelectorTest, emptyInput) {
 
   selector.probe(makeInput({kCollisionKeyA}));
   EXPECT_EQ(1, selector.keys().size());
+}
+
+// An empty key is a public placeholder, so it has to compare: two of them
+// are equal, and against a probed key the comparison fails loud in both
+// directions (an empty key has no ops, a probed key always has one). A
+// probed key keeps comparing by value.
+TEST_F(KeySelectorTest, emptyKeyEqualsItselfAndRefusesAProbedKey) {
+  const StateKeyHandle empty;
+  ASSERT_TRUE(empty.empty());
+  EXPECT_TRUE(empty == StateKeyHandle());
+  EXPECT_FALSE(empty != StateKeyHandle());
+
+  HeapStateKeySpace keySpace({BIGINT()}, 128, pool());
+  KeySelector selector(keySpace, {0});
+  selector.probe(makeInput({kCollisionKeyA, kCollisionKeyB}));
+  auto keys = selector.keys();
+  ASSERT_EQ(2, keys.size());
+  ASSERT_FALSE(keys[0].empty());
+
+  VELOX_ASSERT_THROW(
+      empty.equals(keys[0]),
+      "StateKeyHandle equality across different backend ops is not supported");
+  VELOX_ASSERT_THROW(
+      keys[0].equals(empty),
+      "StateKeyHandle equality across different backend ops is not supported");
+  VELOX_ASSERT_THROW(
+      empty == keys[0],
+      "StateKeyHandle equality across different backend ops is not supported");
+  VELOX_ASSERT_THROW(
+      keys[0] != empty,
+      "StateKeyHandle equality across different backend ops is not supported");
+
+  // A probed key still compares by value: the same value probed again is
+  // the same key, the collision partner is not.
+  KeySelector selectorB(keySpace, {0});
+  selectorB.probe(makeInput({kCollisionKeyB, kCollisionKeyA}));
+  auto keysB = selectorB.keys();
+  EXPECT_TRUE(keys[0] == keysB[1]);
+  EXPECT_FALSE(keys[0] != keysB[1]);
+  EXPECT_TRUE(keys[0] != keysB[0]);
+  EXPECT_FALSE(keys[0] == keysB[0]);
 }
 
 // The stable hash chain of probe() must match the chain the serializer
