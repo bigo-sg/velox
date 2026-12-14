@@ -164,6 +164,64 @@ TEST_F(AverageAggregationTest, avgIntegralNullsAndEmpty) {
            makeNullableFlatVector<int64_t>({5, std::optional<int64_t>()})}));
 }
 
+TEST_F(AverageAggregationTest, filterRejectsAllRows) {
+  const auto globalInput = makeRowVector(
+      {makeFlatVector<int64_t>({10, 20, 30}),
+       makeFlatVector<bool>({false, false, false})});
+  const auto globalExpected =
+      makeRowVector({makeNullableFlatVector<int64_t>({std::nullopt})});
+
+  auto plan = PlanBuilder()
+                  .values({globalInput})
+                  .singleAggregation({}, {"avg(c0)"}, {"c1"})
+                  .planNode();
+  AssertQueryBuilder(plan).assertResults(globalExpected);
+
+  plan = PlanBuilder()
+             .values({globalInput})
+             .partialAggregation({}, {"avg(c0)"}, {"c1"})
+             .finalAggregation()
+             .planNode();
+  AssertQueryBuilder(plan).assertResults(globalExpected);
+
+  // Group 0 survives even though none of its rows pass the aggregate filter.
+  const auto groupedInput = makeRowVector(
+      {makeFlatVector<int64_t>({0, 0, 1, 1}),
+       makeFlatVector<int64_t>({10, 20, 30, 40}),
+       makeFlatVector<bool>({false, false, true, false})});
+  const auto groupedExpected = makeRowVector(
+      {makeFlatVector<int64_t>({0, 1}),
+       makeNullableFlatVector<int64_t>({std::nullopt, 30})});
+
+  plan = PlanBuilder()
+             .values({groupedInput})
+             .singleAggregation({"c0"}, {"avg(c1)"}, {"c2"})
+             .planNode();
+  AssertQueryBuilder(plan).assertResults(groupedExpected);
+
+  plan = PlanBuilder()
+             .values({groupedInput})
+             .partialAggregation({"c0"}, {"avg(c1)"}, {"c2"})
+             .finalAggregation()
+             .planNode();
+  AssertQueryBuilder(plan).assertResults(groupedExpected);
+}
+
+TEST_F(AverageAggregationTest, emptyInputWithGroupByProducesNoGroups) {
+  const auto input = makeRowVector(
+      {makeFlatVector<int64_t>(std::vector<int64_t>{}),
+       makeFlatVector<int64_t>(std::vector<int64_t>{})});
+  const auto expected = makeRowVector(
+      {makeFlatVector<int64_t>(std::vector<int64_t>{}),
+       makeNullableFlatVector<int64_t>(std::vector<std::optional<int64_t>>{})});
+
+  auto plan = PlanBuilder()
+                  .values({input})
+                  .singleAggregation({"c0"}, {"avg(c1)"})
+                  .planNode();
+  AssertQueryBuilder(plan).assertResults(expected);
+}
+
 // Grouped aggregation with per-group accumulators: group 0's sum wraps,
 // group 1's does not (31 / 2 truncates to 15).
 TEST_F(AverageAggregationTest, avgGroupedBigInt) {
@@ -377,22 +435,86 @@ TEST_F(AverageAggregationTest, avgStreamingAccumulatorRoundTrip) {
       makeFlatVector(std::vector<int128_t>{2003333}, DECIMAL(38, 6)), result);
 }
 
-// Partial-to-final aggregation is not implemented yet and the factory must
-// fail loudly when asked for a non-raw-input step instead of silently mixing
-// incompatible accumulator semantics. HashAggregation plans never request
-// such steps (it maps every node to kPartial/kSingle at AggregateInfo.cpp and
-// feeds final nodes through the accumulator merge path), so the guard is
-// verified at the factory level the way direct callers (e.g. the companion
-// extract adapter) would hit it.
-TEST_F(AverageAggregationTest, avgNonRawInputStepsUnsupported) {
+TEST_F(AverageAggregationTest, avgNonRawFactoryAndCompanions) {
+  const auto integral = makeRowVector({makeRowVector(
+      {makeFlatVector<int64_t>(std::vector<int64_t>{10}),
+       makeFlatVector<int64_t>(std::vector<int64_t>{2})})});
+  const auto expected = makeRowVector({makeNullableFlatVector<int64_t>({5})});
+
+  auto plan = PlanBuilder()
+                  .values({integral})
+                  .singleAggregation({}, {"avg_merge_extract_bigint(c0)"})
+                  .planNode();
+  AssertQueryBuilder(plan).assertResults(expected);
+
+  plan = PlanBuilder()
+             .values({integral})
+             .singleAggregation({}, {"avg_merge(c0)"})
+             .project({"avg_extract_bigint(a0)"})
+             .planNode();
+  AssertQueryBuilder(plan).assertResults(expected);
+
+  const auto negative = makeRowVector({makeRowVector(
+      {makeFlatVector<int64_t>(std::vector<int64_t>{-3}),
+       makeFlatVector<int64_t>(std::vector<int64_t>{-1})})});
+  plan = PlanBuilder()
+             .values({negative})
+             .singleAggregation({}, {"avg_merge_extract_bigint(c0)"})
+             .planNode();
+  AssertQueryBuilder(plan).assertResults(
+      makeRowVector({makeNullableFlatVector<int64_t>({3})}));
+
+  const auto real = makeRowVector({makeRowVector(
+      {makeFlatVector<double>(std::vector<double>{5.0}),
+       makeFlatVector<int64_t>(std::vector<int64_t>{2})})});
+  plan = PlanBuilder()
+             .values({real})
+             .singleAggregation({}, {"avg_merge_extract_real(c0)"})
+             .planNode();
+  AssertQueryBuilder(plan).assertResults(
+      makeRowVector({makeNullableFlatVector<float>({2.5})}));
+}
+
+TEST_F(AverageAggregationTest, avgDecimalNonRawFactoryAndCompanions) {
+  const auto intermediateType =
+      ROW({VARBINARY(), DECIMAL(10, 2), DECIMAL(38, 6)});
   const core::QueryConfig config({});
-  for (auto step :
-       {core::AggregationNode::Step::kFinal,
-        core::AggregationNode::Step::kIntermediate}) {
-    VELOX_ASSERT_THROW(
-        exec::Aggregate::create("avg", step, {BIGINT()}, BIGINT(), config),
-        "avg does not support partial-to-final aggregation steps yet");
-  }
+  ASSERT_NE(
+      nullptr,
+      exec::Aggregate::create(
+          "avg",
+          core::AggregationNode::Step::kIntermediate,
+          {intermediateType},
+          intermediateType,
+          config));
+  ASSERT_NE(
+      nullptr,
+      exec::Aggregate::create(
+          "avg",
+          core::AggregationNode::Step::kFinal,
+          {intermediateType},
+          DECIMAL(38, 6),
+          config));
+
+  const auto input = makeRowVector(
+      {makeNullableFlatVector<int64_t>({100, 200, 301}, DECIMAL(10, 2))});
+  const auto expected = makeRowVector(
+      {makeFlatVector(std::vector<int128_t>{2003333}, DECIMAL(38, 6))});
+
+  auto plan = PlanBuilder()
+                  .values({input})
+                  .partialAggregation({}, {"avg(c0)"})
+                  .singleAggregation({}, {"avg_merge_extract_DECIMAL(a0)"})
+                  .planNode();
+  AssertQueryBuilder(plan).assertResults(expected);
+
+  plan = PlanBuilder()
+             .values({input})
+             .partialAggregation({}, {"avg(c0)"})
+             .singleAggregation({}, {"avg_merge(a0)"})
+             .project({"avg_extract_DECIMAL(a0)"})
+             .planNode();
+  AssertQueryBuilder(plan).assertResults(expected);
 }
 
 } // namespace
