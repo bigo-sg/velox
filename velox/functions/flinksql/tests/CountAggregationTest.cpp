@@ -76,6 +76,66 @@ TEST_F(CountAggregationTest, emptyAndAllNullReturnZero) {
            makeFlatVector<int64_t>(std::vector<int64_t>{0})}));
 }
 
+TEST_F(CountAggregationTest, filterRejectsAllRows) {
+  const auto globalInput = makeRowVector(
+      {makeFlatVector<int64_t>({10, 20, 30}),
+       makeFlatVector<bool>({false, false, false})});
+  const auto globalExpected = makeRowVector(
+      {makeFlatVector<int64_t>(std::vector<int64_t>{0}),
+       makeFlatVector<int64_t>(std::vector<int64_t>{0})});
+
+  auto plan = PlanBuilder()
+                  .values({globalInput})
+                  .singleAggregation({}, {"count()", "count(c0)"}, {"c1", "c1"})
+                  .planNode();
+  AssertQueryBuilder(plan).assertResults(globalExpected);
+
+  plan = PlanBuilder()
+             .values({globalInput})
+             .partialAggregation({}, {"count()", "count(c0)"}, {"c1", "c1"})
+             .finalAggregation()
+             .planNode();
+  AssertQueryBuilder(plan).assertResults(globalExpected);
+
+  const auto groupedInput = makeRowVector(
+      {makeFlatVector<int64_t>({0, 0, 1, 1}),
+       makeFlatVector<int64_t>({10, 20, 30, 40}),
+       makeFlatVector<bool>({false, false, true, false})});
+  const auto groupedExpected = makeRowVector(
+      {makeFlatVector<int64_t>({0, 1}),
+       makeFlatVector<int64_t>({0, 1}),
+       makeFlatVector<int64_t>({0, 1})});
+
+  plan = PlanBuilder()
+             .values({groupedInput})
+             .singleAggregation({"c0"}, {"count()", "count(c1)"}, {"c2", "c2"})
+             .planNode();
+  AssertQueryBuilder(plan).assertResults(groupedExpected);
+
+  plan = PlanBuilder()
+             .values({groupedInput})
+             .partialAggregation({"c0"}, {"count()", "count(c1)"}, {"c2", "c2"})
+             .finalAggregation()
+             .planNode();
+  AssertQueryBuilder(plan).assertResults(groupedExpected);
+}
+
+TEST_F(CountAggregationTest, emptyInputWithGroupByProducesNoGroups) {
+  const auto input = makeRowVector(
+      {makeFlatVector<int64_t>(std::vector<int64_t>{}),
+       makeFlatVector<int64_t>(std::vector<int64_t>{})});
+  const auto expected = makeRowVector(
+      {makeFlatVector<int64_t>(std::vector<int64_t>{}),
+       makeFlatVector<int64_t>(std::vector<int64_t>{}),
+       makeFlatVector<int64_t>(std::vector<int64_t>{})});
+
+  auto plan = PlanBuilder()
+                  .values({input})
+                  .singleAggregation({"c0"}, {"count()", "count(c1)"})
+                  .planNode();
+  AssertQueryBuilder(plan).assertResults(expected);
+}
+
 TEST_F(CountAggregationTest, groupedCount) {
   assertSingleAggregation(
       makeRowVector(
