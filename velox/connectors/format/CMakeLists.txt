@@ -11,8 +11,27 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+
+if(NOT DEFINED VELOX_FOLLY_LIBUNWIND)
+  set(VELOX_FOLLY_LIBUNWIND
+      ""
+      CACHE
+        STRING
+        "Optional libunwind library path when linking Folly with system glog (e.g. /lib/x86_64-linux-gnu/libunwind.so.8)."
+  )
+endif()
+
 velox_add_library(velox_connector_format OBJECT
                   JSONRecordDeserializer.cpp StreamJSONRecordDeserializer.cpp)
 
-velox_link_libraries(velox_connector_format velox_common_io
-                     velox_connector simdjson::simdjson)
+velox_link_libraries(
+  velox_connector_format
+  velox_common_io
+  velox_connector
+  velox_type
+  simdjson::simdjson
+  double-conversion::double-conversion)
+
+if(${VELOX_BUILD_TESTING})
+  add_subdirectory(tests)
+endif()

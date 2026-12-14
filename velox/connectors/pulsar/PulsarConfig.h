@@ -65,10 +65,12 @@ class ConnectionConfig : public PulsarConfig {
   static constexpr const char* kSubscriptionName = "subscription.name";
   static constexpr const char* kConsumerName = "consumer.name";
   static constexpr const char* kFormat = "format";
-  /// When true, malformed JSON records are skipped instead of failing the
-  /// source. Skipped records are still acknowledged (or recorded in
-  /// topicPartitionOffsets_ when checkpointing), so consumption progress
-  /// advances and those messages cannot be re-read.
+  /// When true (json format only), the source tolerates bad JSON instead of
+  /// failing the task. Syntax errors and other non-recoverable parse failures
+  /// skip the whole record, increment deserializeFailed in runtime stats, and
+  /// still acknowledge or checkpoint offsets so poison messages are not
+  /// redelivered. Some type conversion mismatches null the affected column (or
+  /// map) while keeping the row; those do not increment deserializeFailed.
   static constexpr const char* kIgnoreParseErrors = "json.ignore-parse-errors";
   static constexpr const char* kSubscriptionType = "subscription.type";
   static constexpr const char* kInitialPosition = "initial.position";

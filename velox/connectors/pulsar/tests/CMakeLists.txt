@@ -47,9 +47,15 @@ if(${VELOX_ENABLE_PULSAR_INTEGRATION_TESTS})
     velox_vector
     velox_exception
     Folly::folly
+    glog::glog
     PulsarClient::pulsar
     GTest::gtest
     GTest::gtest_main)
+
+  if(VELOX_FOLLY_LIBUNWIND)
+    target_link_libraries(velox_pulsar_connector_integration_test
+                          ${VELOX_FOLLY_LIBUNWIND})
+  endif()
 
   add_test(
     NAME velox_pulsar_connector_integration_test

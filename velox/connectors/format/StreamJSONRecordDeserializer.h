@@ -28,7 +28,7 @@
 #include <typeinfo>
 #include <fmt/format.h>
 #include "simdjson.h"
-#include "velox/expression/CastExpr.h"
+#include "velox/functions/flinksql/expression/Cast.h"
 #include "velox/type/StringView.h"
 #include "velox/type/Timestamp.h"
 #include "velox/type/TimestampConversion.h"
@@ -45,9 +45,17 @@ struct StreamJSONDeserializer;
 
 /// Lightweight parse error for the ondemand success path: store error_code
 /// only; materialize messages at the outer boundary after document destroy.
+/// When ignoreConversionErrors is set (via StreamJSONRecordDeserializer's
+/// ignoreParseErrors ctor flag), conversion failures can null a field instead
+/// of failing the record; syntax errors still fail the whole record.
 struct ParseError {
+  explicit ParseError(bool ignoreConversionErrors = false)
+      : ignoreConversionErrors(ignoreConversionErrors) {}
+
+  const bool ignoreConversionErrors{false};
   simdjson::error_code ec{simdjson::SUCCESS};
   bool failed{false};
+  bool conversionFailure{false};
   // Filled only on non-simdjson failures; success path never touches it.
   std::string message;
 
@@ -58,6 +66,7 @@ struct ParseError {
   FOLLY_ALWAYS_INLINE void clear() {
     ec = simdjson::SUCCESS;
     failed = false;
+    conversionFailure = false;
     message.clear();
   }
 
@@ -77,10 +86,20 @@ struct ParseError {
     return false;
   }
 
+  bool failConversion(simdjson::error_code code) {
+    if (!failed) {
+      conversionFailure = true;
+    }
+    return fail(code);
+  }
+
   template <typename... A>
-  FOLLY_ALWAYS_INLINE bool failFmt(fmt::format_string<A...> f, A&&... a) {
+  FOLLY_ALWAYS_INLINE bool failConversionFmt(
+      fmt::format_string<A...> f,
+      A&&... a) {
     if (FOLLY_LIKELY(!failed)) {
       failed = true;
+      conversionFailure = true;
       message = fmt::format(f, std::forward<A>(a)...);
     }
     return false;
@@ -122,6 +141,147 @@ FOLLY_ALWAYS_INLINE bool take(
     (out) = std::move(_sj_result).value_unsafe();                 \
   } while (0)
 
+inline bool readJsonNumber(
+    JSONValue& value,
+    std::string_view& text,
+    ParseError& error) {
+  // Check the JSON grammar without narrowing to an integer or double.
+  text = value.raw_json_token();
+  const auto last = text.find_last_not_of(" \t\r\n");
+  if (last == std::string_view::npos) {
+    return error.fail(simdjson::NUMBER_ERROR);
+  }
+  text = text.substr(0, last + 1);
+  auto remaining = text;
+  const auto peek = [&]() {
+    return remaining.empty() ? '\0' : remaining.front();
+  };
+  const auto consumeDigits = [&]() {
+    const auto size = remaining.size();
+    while (peek() >= '0' && peek() <= '9') {
+      remaining.remove_prefix(1);
+    }
+    return remaining.size() != size;
+  };
+
+  if (peek() == '-') {
+    remaining.remove_prefix(1);
+  }
+  if (peek() == '0') {
+    remaining.remove_prefix(1);
+  } else if (!consumeDigits()) {
+    return error.fail(simdjson::NUMBER_ERROR);
+  }
+  if (peek() == '.') {
+    remaining.remove_prefix(1);
+    if (!consumeDigits()) {
+      return error.fail(simdjson::NUMBER_ERROR);
+    }
+  }
+  if (peek() == 'e' || peek() == 'E') {
+    remaining.remove_prefix(1);
+    if (peek() == '+' || peek() == '-') {
+      remaining.remove_prefix(1);
+    }
+    if (!consumeDigits()) {
+      return error.fail(simdjson::NUMBER_ERROR);
+    }
+  }
+  return remaining.empty() || error.fail(simdjson::NUMBER_ERROR);
+}
+
+inline bool validateSkippedValue(JSONValue& value, ParseError& error) {
+  // Bound our recursion even when On-Demand skips its depth checks.
+  if (value.current_depth() >=
+      static_cast<int32_t>(simdjson::DEFAULT_MAX_DEPTH)) {
+    return error.fail(simdjson::DEPTH_ERROR);
+  }
+
+  using JsonType = simdjson::ondemand::json_type;
+  JsonType type;
+  VELOX_SJ_ASSIGN(type, value.type(), error);
+  switch (type) {
+    case JsonType::object: {
+      JSONRow object;
+      VELOX_SJ_ASSIGN(object, value.get_object(), error);
+      for (auto field : object) {
+        if (const auto code = field.unescaped_key(true).error(); code) {
+          return error.fail(code);
+        }
+        JSONValue child;
+        VELOX_SJ_ASSIGN(child, field.value(), error);
+        if (!validateSkippedValue(child, error)) {
+          return false;
+        }
+      }
+      return true;
+    }
+    case JsonType::array: {
+      JSONArray array;
+      VELOX_SJ_ASSIGN(array, value.get_array(), error);
+      for (auto element : array) {
+        JSONValue child;
+        VELOX_SJ_ASSIGN(child, std::move(element), error);
+        if (!validateSkippedValue(child, error)) {
+          return false;
+        }
+      }
+      return true;
+    }
+    case JsonType::string: {
+      std::string_view text;
+      return take(value.get_string(true), text, error);
+    }
+    case JsonType::number: {
+      std::string_view text;
+      return readJsonNumber(value, text, error);
+    }
+    case JsonType::boolean: {
+      bool boolean;
+      return take(value.get_bool(), boolean, error);
+    }
+    case JsonType::null: {
+      bool isNull;
+      return take(value.is_null(), isNull, error) &&
+          (isNull || error.fail(simdjson::TAPE_ERROR));
+    }
+  }
+  return error.fail(simdjson::TAPE_ERROR);
+}
+
+inline bool failFieldRead(
+    JSONValue& value,
+    simdjson::error_code code,
+    ParseError& error) {
+  if (error.ignoreConversionErrors) {
+    // These failures leave the value unread. Validate its syntax before
+    // treating the failure as a type or range mismatch.
+    switch (code) {
+      case simdjson::INCORRECT_TYPE:
+      case simdjson::NUMBER_ERROR:
+      case simdjson::NUMBER_OUT_OF_RANGE:
+      case simdjson::BIGINT_ERROR:
+        return validateSkippedValue(value, error) && error.failConversion(code);
+      default:
+        break;
+    }
+  }
+  return error.fail(code);
+}
+
+template <typename T>
+FOLLY_ALWAYS_INLINE bool takeFieldValue(
+    simdjson::simdjson_result<T> result,
+    JSONValue& value,
+    T& out,
+    ParseError& error) {
+  if (const auto code = result.error(); FOLLY_UNLIKELY(code)) {
+    return failFieldRead(value, code, error);
+  }
+  out = std::move(result).value_unsafe();
+  return true;
+}
+
 enum class FieldDispatch : uint8_t {
   kBool,
   kTinyInt,
@@ -159,24 +319,112 @@ FOLLY_ALWAYS_INLINE FieldDispatch classifyField(const TypePtr& type) {
 }
 
 template <typename T>
-FOLLY_ALWAYS_INLINE bool writeInt(
+FOLLY_NOINLINE bool writeNumberFallback(
+    simdjson::error_code code,
+    JSONValue& value,
+    size_t index,
+    VectorPtr& vec,
+    ParseError& error) {
+  // Native number getters leave the token unread on failure.
+  simdjson::ondemand::json_type type;
+  VELOX_SJ_ASSIGN(type, value.type(), error);
+  if (type == simdjson::ondemand::json_type::null) {
+    bool isNull;
+    VELOX_SJ_ASSIGN(isNull, value.is_null(), error);
+    if (!isNull) {
+      return error.fail(simdjson::TAPE_ERROR);
+    }
+    vec->setNull(index, true);
+    return true;
+  }
+  if (type == simdjson::ondemand::json_type::string) {
+    std::string_view text;
+    VELOX_SJ_ASSIGN(text, value.get_string(), error);
+    if constexpr (std::is_same_v<T, bool>) {
+      vec->asFlatVector<T>()->set(
+          index, functions::flinksql::castStringToBoolean(text));
+    } else {
+      T out;
+      const bool valid = [&]() {
+        if constexpr (std::is_integral_v<T>) {
+          return functions::flinksql::castStringToInteger(text, out);
+        } else {
+          return functions::flinksql::castStringToFloatingPoint(text, out);
+        }
+      }();
+      if (!valid) {
+        return error.failConversionFmt(
+            "Invalid or out of range JSON number '{}'", text);
+      }
+      vec->asFlatVector<T>()->set(index, out);
+    }
+    return true;
+  }
+  if constexpr (std::is_floating_point_v<T>) {
+    if (type == simdjson::ondemand::json_type::number) {
+      std::string_view text;
+      if (!readJsonNumber(value, text, error)) {
+        return false;
+      }
+      // Java's floating point parser returns infinity for a valid literal
+      // whose magnitude exceeds the target type's finite range.
+      T out;
+      if (functions::flinksql::castStringToFloatingPoint(text, out)) {
+        vec->asFlatVector<T>()->set(index, out);
+        return true;
+      }
+      return error.failConversionFmt(
+          "Invalid or out of range JSON number '{}'", text);
+    }
+  }
+  return failFieldRead(value, code, error);
+}
+
+template <typename T>
+FOLLY_ALWAYS_INLINE bool writeNumber(
     JSONValue& e,
     size_t index,
     VectorPtr& vec,
     ParseError& error) {
-  int64_t number = 0;
-  if (!take(e.get_int64(), number, error)) {
-    return false;
+  auto native = [&]() {
+    if constexpr (std::is_same_v<T, bool>) {
+      return e.get_bool();
+    } else if constexpr (std::is_integral_v<T>) {
+      return e.get_int64();
+    } else {
+      return e.get_double();
+    }
+  }();
+  if (const auto code = native.error(); FOLLY_UNLIKELY(code)) {
+    return writeNumberFallback<T>(code, e, index, vec, error);
   }
-  if constexpr (!std::is_same_v<T, int64_t>) {
+  const auto number = std::move(native).value_unsafe();
+  if constexpr (std::is_integral_v<T> && !std::is_same_v<T, bool>) {
     if (FOLLY_UNLIKELY(
             number < std::numeric_limits<T>::min() ||
             number > std::numeric_limits<T>::max())) {
-      return error.failFmt("JSON number {} is out of range", number);
+      return error.failConversionFmt("JSON number {} is out of range", number);
     }
   }
   vec->asFlatVector<T>()->set(index, static_cast<T>(number));
   return true;
+}
+
+inline FOLLY_NOINLINE bool writeStringFallback(
+    simdjson::error_code code,
+    JSONValue& value,
+    size_t index,
+    VectorPtr& vec,
+    ParseError& error) {
+  if (code == simdjson::INCORRECT_TYPE) {
+    bool isNull;
+    VELOX_SJ_ASSIGN(isNull, value.is_null(), error);
+    if (isNull) {
+      vec->setNull(index, true);
+      return true;
+    }
+  }
+  return failFieldRead(value, code, error);
 }
 
 FOLLY_ALWAYS_INLINE bool writeScalar(
@@ -186,43 +434,26 @@ FOLLY_ALWAYS_INLINE bool writeScalar(
     VectorPtr& vec,
     ParseError& error) {
   switch (dispatch) {
-    case FieldDispatch::kBool: {
-      bool value = false;
-      if (!take(e.get_bool(), value, error)) {
-        return false;
-      }
-      vec->asFlatVector<bool>()->set(index, value);
-      return true;
-    }
+    case FieldDispatch::kBool:
+      return writeNumber<bool>(e, index, vec, error);
     case FieldDispatch::kTinyInt:
-      return writeInt<int8_t>(e, index, vec, error);
+      return writeNumber<int8_t>(e, index, vec, error);
     case FieldDispatch::kSmallInt:
-      return writeInt<int16_t>(e, index, vec, error);
+      return writeNumber<int16_t>(e, index, vec, error);
     case FieldDispatch::kInteger:
-      return writeInt<int32_t>(e, index, vec, error);
+      return writeNumber<int32_t>(e, index, vec, error);
     case FieldDispatch::kBigInt:
-      return writeInt<int64_t>(e, index, vec, error);
-    case FieldDispatch::kReal: {
-      double value = 0;
-      if (!take(e.get_double(), value, error)) {
-        return false;
-      }
-      vec->asFlatVector<float>()->set(index, static_cast<float>(value));
-      return true;
-    }
-    case FieldDispatch::kDouble: {
-      double value = 0;
-      if (!take(e.get_double(), value, error)) {
-        return false;
-      }
-      vec->asFlatVector<double>()->set(index, value);
-      return true;
-    }
+      return writeNumber<int64_t>(e, index, vec, error);
+    case FieldDispatch::kReal:
+      return writeNumber<float>(e, index, vec, error);
+    case FieldDispatch::kDouble:
+      return writeNumber<double>(e, index, vec, error);
     case FieldDispatch::kVarchar: {
-      std::string_view s;
-      if (!take(e.get_string(), s, error)) {
-        return false;
+      auto text = e.get_string();
+      if (const auto code = text.error(); FOLLY_UNLIKELY(code)) {
+        return writeStringFallback(code, e, index, vec, error);
       }
+      const auto s = std::move(text).value_unsafe();
       vec->asFlatVector<StringView>()->set(
           index, StringView(s.data(), s.size()));
       return true;
@@ -262,10 +493,28 @@ FOLLY_ALWAYS_INLINE bool writeValue(
     VectorPtr& vec,
     const std::shared_ptr<StreamJSONDeserializer>& complex,
     ParseError& error) {
+  bool written;
   if (FOLLY_LIKELY(dispatch != FieldDispatch::kComplex)) {
-    return writeScalar(dispatch, e, index, vec, error);
+    written = writeScalar(dispatch, e, index, vec, error);
+  } else {
+    bool isNull;
+    VELOX_SJ_ASSIGN(isNull, e.is_null(), error);
+    if (isNull) {
+      vec->setNull(index, true);
+      return true;
+    }
+    written = complex->deserialize(e, index, vec, error);
   }
-  return complex->deserialize(e, index, vec, error);
+  // Successful writes update the null flag in their destination vector.
+  if (FOLLY_LIKELY(written)) {
+    return true;
+  }
+  if (!error.ignoreConversionErrors || !error.conversionFailure) {
+    return false;
+  }
+  error.clear();
+  vec->setNull(index, true);
+  return true;
 }
 
 
@@ -279,7 +528,7 @@ struct StreamStringDeserializer : public StreamJSONDeserializer {
       VectorPtr& vec,
       ParseError& error) override {
     std::string_view s;
-    if (!detail::take(e.get_string(), s, error)) {
+    if (!detail::takeFieldValue(e.get_string(), e, s, error)) {
       return false;
     }
     vec->asFlatVector<StringView>()->set(index, StringView(s.data(), s.size()));
@@ -295,14 +544,14 @@ struct StreamTimestampDeserializer : public StreamJSONDeserializer {
       VectorPtr& vec,
       ParseError& error) override {
     std::string_view s;
-    if (!detail::take(e.get_string(), s, error)) {
+    if (!detail::takeFieldValue(e.get_string(), e, s, error)) {
       return false;
     }
     const auto result = util::fromTimestampString(
         s.data(), s.size(), util::TimestampParseMode::kLegacyCast);
     if (!result.hasValue()) {
-      return error.failFmt(
-              "error while parse timestamp: {}", result.error().message());
+      return error.failConversionFmt(
+          "error while parse timestamp: {}", result.error().message());
     }
     vec->asFlatVector<Timestamp>()->set(index, result.value());
     return true;
@@ -342,25 +591,23 @@ struct StreamRowDeserializer : public StreamJSONDeserializer {
     auto* rowVector = static_cast<RowVector*>(vec.get());
     std::vector<VectorPtr>& rowFields = rowVector->children();
     JSONRow row;
-    VELOX_SJ_ASSIGN(row, e.get_object(), error);
+    if (!detail::takeFieldValue(e.get_object(), e, row, error)) {
+      return false;
+    }
     std::fill(seen_.begin(), seen_.end(), 0);
     for (auto field : row) {
       std::string_view key;
       VELOX_SJ_ASSIGN(key, field.unescaped_key(true), error);
+      JSONValue v;
+      VELOX_SJ_ASSIGN(v, field.value(), error);
       size_t i = 0;
       if (!findField(key, i)) {
+        if (FOLLY_UNLIKELY(!detail::validateSkippedValue(v, error))) {
+          return false;
+        }
         continue;
       }
       seen_[i] = 1;
-      JSONValue v;
-      VELOX_SJ_ASSIGN(v, field.value(), error);
-      simdjson::ondemand::json_type jsonType;
-      VELOX_SJ_ASSIGN(jsonType, v.type(), error);
-      if (jsonType == simdjson::ondemand::json_type::null) {
-        rowFields[i]->setNull(index, true);
-        continue;
-      }
-      rowFields[i]->setNull(index, false);
       if (!detail::writeValue(
               dispatches_[i],
               v,
@@ -375,6 +622,9 @@ struct StreamRowDeserializer : public StreamJSONDeserializer {
       if (!seen_[i]) {
         rowFields[i]->setNull(index, true);
       }
+    }
+    if (rowVector->isNullAt(index)) {
+      rowVector->setNull(index, false);
     }
     return true;
   }
@@ -414,30 +664,7 @@ struct StreamNumberDeserializer : StreamJSONDeserializer {
       size_t index,
       VectorPtr& vec,
       ParseError& error) override {
-    if constexpr (std::is_same_v<T, bool>) {
-      bool value = false;
-      if (!detail::take(e.get_bool(), value, error)) {
-        return false;
-      }
-      vec->asFlatVector<T>()->set(index, value);
-    } else if constexpr (std::is_floating_point_v<T>) {
-      double value = 0;
-      if (!detail::take(e.get_double(), value, error)) {
-        return false;
-      }
-      vec->asFlatVector<T>()->set(index, static_cast<T>(value));
-    } else {
-      int64_t number = 0;
-      if (!detail::take(e.get_int64(), number, error)) {
-        return false;
-      }
-      if (number < std::numeric_limits<T>::min() ||
-          number > std::numeric_limits<T>::max()) {
-        return error.failFmt("JSON number {} is out of range", number);
-      }
-      vec->asFlatVector<T>()->set(index, static_cast<T>(number));
-    }
-    return true;
+    return detail::writeNumber<T>(e, index, vec, error);
   }
 };
 
@@ -461,21 +688,23 @@ struct StreamDecimalDeserializer : StreamJSONDeserializer {
       if (!detail::take(e.get_string(), text, error)) {
         return false;
       }
-    } else {
-      text = e.raw_json_token();
-      const auto last = text.find_last_not_of(" \t\r\n");
-      if (last != std::string_view::npos) {
-        text = text.substr(0, last + 1);
-      }
+    } else if (type != simdjson::ondemand::json_type::number) {
+      return detail::failFieldRead(e, simdjson::INCORRECT_TYPE, error);
+    } else if (!detail::readJsonNumber(e, text, error)) {
+      return false;
     }
-    T unscaled;
-    const auto status = exec::detail::toDecimalValue(
-        StringView(text.data(), text.size()), precision_, scale_, unscaled);
+    std::optional<T> unscaled;
+    const auto status = functions::flinksql::castStringToDecimal(
+        text, precision_, scale_, unscaled);
     if (!status.ok()) {
-      return error.failFmt(
-              "Invalid JSON decimal '{}': {}", text, status.message());
+      return error.failConversionFmt(
+          "Invalid JSON decimal '{}': {}", text, status.message());
     }
-    vec->asFlatVector<T>()->set(index, unscaled);
+    if (unscaled.has_value()) {
+      vec->asFlatVector<T>()->set(index, *unscaled);
+    } else {
+      vec->setNull(index, true);
+    }
     return true;
   }
 
@@ -491,7 +720,7 @@ struct StreamBinaryDeserializer : StreamJSONDeserializer {
       VectorPtr& vec,
       ParseError& error) override {
     std::string_view encoded;
-    if (!detail::take(e.get_string(), encoded, error)) {
+    if (!detail::takeFieldValue(e.get_string(), e, encoded, error)) {
       return false;
     }
     try {
@@ -499,8 +728,8 @@ struct StreamBinaryDeserializer : StreamJSONDeserializer {
       vec->asFlatVector<StringView>()->set(
           index, StringView(bytes.data(), bytes.size()));
       return true;
-    } catch (const std::exception& ex) {
-      return error.failFmt("Invalid JSON binary: {}", ex.what());
+    } catch (const folly::base64_decode_error& ex) {
+      return error.failConversionFmt("Invalid JSON binary: {}", ex.what());
     }
   }
 };
@@ -512,14 +741,13 @@ struct StreamDateDeserializer : StreamJSONDeserializer {
       VectorPtr& vec,
       ParseError& error) override {
     std::string_view text;
-    if (!detail::take(e.get_string(), text, error)) {
+    if (!detail::takeFieldValue(e.get_string(), e, text, error)) {
       return false;
     }
-    const auto result = util::fromDateString(
-        text.data(), text.size(), util::ParseMode::kPrestoCast);
+    const auto result = functions::flinksql::castStringToDate(text);
     if (!result.hasValue()) {
-      return error.failFmt(
-              "Invalid JSON date '{}': {}", text, result.error().message());
+      return error.failConversionFmt(
+          "Invalid JSON date '{}': {}", text, result.error().message());
     }
     vec->asFlatVector<int32_t>()->set(index, result.value());
     return true;
@@ -543,31 +771,23 @@ struct StreamArrayDeserializer : StreamJSONDeserializer {
     auto& elements = array->elements();
     const auto offset = elements->size();
     JSONArray jsonArray;
-    VELOX_SJ_ASSIGN(jsonArray, e.get_array(), error);
+    if (!detail::takeFieldValue(e.get_array(), e, jsonArray, error)) {
+      return false;
+    }
     size_t elementCount = 0;
     VELOX_SJ_ASSIGN(elementCount, jsonArray.count_elements(), error);
     elements->resize(offset + static_cast<vector_size_t>(elementCount));
     vector_size_t count = 0;
     for (auto result : jsonArray) {
       JSONValue element;
-      if (!detail::take(result, element, error)) {
-        elements->resize(offset);
-        return false;
-      }
-      simdjson::ondemand::json_type jsonType;
-      if (!detail::take(element.type(), jsonType, error)) {
-        elements->resize(offset);
-        return false;
-      }
-      if (jsonType == simdjson::ondemand::json_type::null) {
-        elements->setNull(offset + count, true);
-      } else if (!detail::writeValue(
-                     elementDispatch_,
-                     element,
-                     offset + count,
-                     elements,
-                     elementDeserializer_,
-                     error)) {
+      if (!detail::take(result, element, error) ||
+          !detail::writeValue(
+              elementDispatch_,
+              element,
+              offset + count,
+              elements,
+              elementDeserializer_,
+              error)) {
         elements->resize(offset);
         return false;
       }
@@ -626,25 +846,43 @@ struct StreamMapDeserializer : StreamJSONDeserializer {
     auto& values = map->mapValues();
     const auto offset = keys->size();
     JSONRow jsonObject;
-    VELOX_SJ_ASSIGN(jsonObject, e.get_object(), error);
+    if (!detail::takeFieldValue(e.get_object(), e, jsonObject, error)) {
+      return false;
+    }
     size_t fieldCount = 0;
     VELOX_SJ_ASSIGN(fieldCount, jsonObject.count_fields(), error);
     keys->resize(offset + static_cast<vector_size_t>(fieldCount));
     values->resize(offset + static_cast<vector_size_t>(fieldCount));
+    const auto rollback = [&]() {
+      keys->resize(offset);
+      values->resize(offset);
+      return false;
+    };
     vector_size_t count = 0;
+    bool invalidKey = false;
     folly::F14FastMap<uint64_t, folly::small_vector<vector_size_t, 4>> keyIndices;
     for (auto field : jsonObject) {
       std::string_view key;
-      if (!detail::take(field.unescaped_key(true), key, error)) {
-        keys->resize(offset);
-        values->resize(offset);
-        return false;
+      JSONValue value;
+      if (!detail::take(field.unescaped_key(true), key, error) ||
+          !detail::take(field.value(), value, error)) {
+        return rollback();
       }
       const auto candidate = offset + count;
-      if (!writeKey(key, candidate, keys, error)) {
-        keys->resize(offset);
-        values->resize(offset);
-        return false;
+      if (invalidKey || !writeKey(key, candidate, keys, error)) {
+        if (!invalidKey) {
+          if (!error.ignoreConversionErrors || !error.conversionFailure) {
+            return rollback();
+          }
+          // Velox also supports typed map keys. A failed key cannot be null,
+          // so null the map after checking the remaining entries for bad JSON.
+          invalidKey = true;
+          error.clear();
+        }
+        if (!detail::validateSkippedValue(value, error)) {
+          return rollback();
+        }
+        continue;
       }
       const auto hash = keys->hashValueAt(candidate);
       auto valueIndex = candidate;
@@ -659,39 +897,23 @@ struct StreamMapDeserializer : StreamJSONDeserializer {
         bucket.push_back(candidate);
         ++count;
       }
-      JSONValue value;
-      if (!detail::take(field.value(), value, error)) {
-        keys->resize(offset);
-        values->resize(offset);
-        return false;
+      if (!detail::writeValue(
+              valueDispatch_,
+              value,
+              valueIndex,
+              values,
+              valueDeserializer_,
+              error)) {
+        return rollback();
       }
-      simdjson::ondemand::json_type jsonType;
-      if (!detail::take(value.type(), jsonType, error)) {
-        keys->resize(offset);
-        values->resize(offset);
-        return false;
-      }
-      if (jsonType == simdjson::ondemand::json_type::null) {
-        values->setNull(valueIndex, true);
-      } else {
-        values->setNull(valueIndex, false);
-        if (!detail::writeValue(
-                valueDispatch_,
-                value,
-                valueIndex,
-                values,
-                valueDeserializer_,
-                error)) {
-          keys->resize(offset);
-          values->resize(offset);
-          return false;
-        }
-      }
+    }
+    if (invalidKey) {
+      count = 0;
     }
     keys->resize(offset + count);
     values->resize(offset + count);
     map->setOffsetAndSize(index, offset, count);
-    map->setNull(index, false);
+    map->setNull(index, invalidKey);
     return true;
   }
 
@@ -704,7 +926,7 @@ struct StreamMapDeserializer : StreamJSONDeserializer {
     const auto [end, ec] =
         std::from_chars(text.data(), text.data() + text.size(), value);
     if (ec != std::errc{} || end != text.data() + text.size()) {
-      return error.failFmt("Invalid JSON map key '{}'", text);
+      return error.failConversionFmt("Invalid JSON map key '{}'", text);
     }
     return true;
   }
@@ -717,14 +939,18 @@ struct StreamMapDeserializer : StreamJSONDeserializer {
       const TypePtr& type,
       ParseError& error) {
     const auto [precision, scale] = getDecimalPrecisionScale(*type);
-    T unscaled;
-    const auto status = exec::detail::toDecimalValue(
-        StringView(text.data(), text.size()), precision, scale, unscaled);
+    std::optional<T> unscaled;
+    const auto status =
+        functions::flinksql::castStringToDecimal(text, precision, scale, unscaled);
     if (!status.ok()) {
-      return error.failFmt(
-              "Invalid JSON map key '{}': {}", text, status.message());
+      return error.failConversionFmt(
+          "Invalid JSON map key '{}': {}", text, status.message());
     }
-    keys->asFlatVector<T>()->set(index, unscaled);
+    // Unlike values, map keys cannot be null after a precision overflow.
+    if (!unscaled.has_value()) {
+      return error.failConversionFmt("JSON map key '{}' is out of range", text);
+    }
+    keys->asFlatVector<T>()->set(index, *unscaled);
     return true;
   }
 
@@ -736,7 +962,7 @@ struct StreamMapDeserializer : StreamJSONDeserializer {
     switch (keyType_->kind()) {
       case TypeKind::BOOLEAN:
         if (key != "true" && key != "false") {
-          return error.failFmt("Invalid JSON map key '{}'", key);
+          return error.failConversionFmt("Invalid JSON map key '{}'", key);
         }
         keys->asFlatVector<bool>()->set(index, key == "true");
         return true;
@@ -745,10 +971,9 @@ struct StreamMapDeserializer : StreamJSONDeserializer {
       case TypeKind::INTEGER:
       case TypeKind::BIGINT: {
         if (keyType_->isDate()) {
-          const auto result = util::fromDateString(
-              key.data(), key.size(), util::ParseMode::kPrestoCast);
+          const auto result = functions::flinksql::castStringToDate(key);
           if (!result.hasValue()) {
-            return error.failFmt("Invalid JSON map key '{}'", key);
+            return error.failConversionFmt("Invalid JSON map key '{}'", key);
           }
           keys->asFlatVector<int32_t>()->set(index, result.value());
         } else if (keyType_->isShortDecimal()) {
@@ -762,21 +987,24 @@ struct StreamMapDeserializer : StreamJSONDeserializer {
             case TypeKind::TINYINT:
               if (number < std::numeric_limits<int8_t>::min() ||
                   number > std::numeric_limits<int8_t>::max()) {
-                return error.failFmt("JSON map key '{}' is out of range", key);
+                return error.failConversionFmt(
+                    "JSON map key '{}' is out of range", key);
               }
               keys->asFlatVector<int8_t>()->set(index, number);
               break;
             case TypeKind::SMALLINT:
               if (number < std::numeric_limits<int16_t>::min() ||
                   number > std::numeric_limits<int16_t>::max()) {
-                return error.failFmt("JSON map key '{}' is out of range", key);
+                return error.failConversionFmt(
+                    "JSON map key '{}' is out of range", key);
               }
               keys->asFlatVector<int16_t>()->set(index, number);
               break;
             case TypeKind::INTEGER:
               if (number < std::numeric_limits<int32_t>::min() ||
                   number > std::numeric_limits<int32_t>::max()) {
-                return error.failFmt("JSON map key '{}' is out of range", key);
+                return error.failConversionFmt(
+                    "JSON map key '{}' is out of range", key);
               }
               keys->asFlatVector<int32_t>()->set(index, number);
               break;
@@ -812,15 +1040,16 @@ struct StreamMapDeserializer : StreamJSONDeserializer {
           keys->asFlatVector<StringView>()->set(
               index, StringView(bytes.data(), bytes.size()));
           return true;
-        } catch (const std::exception& ex) {
-          return error.failFmt("Invalid JSON map key '{}': {}", key, ex.what());
+        } catch (const folly::base64_decode_error& ex) {
+          return error.failConversionFmt(
+              "Invalid JSON map key '{}': {}", key, ex.what());
         }
       }
       case TypeKind::TIMESTAMP: {
         const auto result = util::fromTimestampString(
             key.data(), key.size(), util::TimestampParseMode::kLegacyCast);
         if (!result.hasValue()) {
-          return error.failFmt("Invalid JSON map key '{}'", key);
+          return error.failConversionFmt("Invalid JSON map key '{}'", key);
         }
         keys->asFlatVector<Timestamp>()->set(index, result.value());
         return true;
@@ -839,6 +1068,8 @@ struct StreamMapDeserializer : StreamJSONDeserializer {
 
 /// JSON record deserializer using simdjson ondemand. Parse failures throw only
 /// after ondemand objects are destroyed, unless ignoreParseErrors is set.
+/// Rejects trailing JSON after the root value. Uses Flink SQL cast rules for
+/// string forms of numbers, dates, and decimals.
 class StreamJSONRecordDeserializer : public RecordDeserializer {
  public:
   StreamJSONRecordDeserializer(
@@ -848,7 +1079,8 @@ class StreamJSONRecordDeserializer : public RecordDeserializer {
       : RecordDeserializer(outputType, memoryPool, ignoreParseErrors),
         deserializer_(std::static_pointer_cast<StreamRowDeserializer>(
             StreamJSONDeserializer::create(outputType))),
-        parser_(std::make_shared<simdjson::ondemand::parser>()) {
+        parser_(std::make_shared<simdjson::ondemand::parser>()),
+        parseError_(ignoreParseErrors) {
     VELOX_CHECK_NOT_NULL(
         deserializer_,
         "Stream JSON deserializer expects ROW output type, got {}",

@@ -572,7 +572,6 @@ std::optional<RowVectorPtr> PulsarDataSource::next(
     uint64_t,
     velox::ContinueFuture& future) {
   VELOX_CHECK(consumer_, "Pulsar consumer is not created");
-  std::optional<RowVectorPtr> res;
   size_t consumedMsgBytes = 0;
   if (cancelled_) {
     return RowVectorPtr{nullptr};
@@ -593,10 +592,12 @@ std::optional<RowVectorPtr> PulsarDataSource::next(
       ? queue_.size()
       : config_->getDataBatchSize();
   outRow_->resize(processDataSize);
-  std::vector<vector_size_t> invalidRows;
+  vector_size_t writtenRows = 0;
   for (size_t pos = 0; pos < processDataSize; ++pos) {
     const auto& message = queue_[pos + consumePos_];
-    deserializer_->deserialize(message.payload, pos, outRow_, invalidRows);
+    if (deserializer_->deserialize(message.payload, writtenRows, outRow_)) {
+      ++writtenRows;
+    }
     // Always advance progress, including rows skipped by
     // json.ignore-parse-errors: ack (or checkpoint offsets) so poison
     // messages are not redelivered.
@@ -610,39 +611,16 @@ std::optional<RowVectorPtr> PulsarDataSource::next(
         consumedTopicPartitionOffset);
     completedBytes_ += message.payload.size();
   }
-  completedRows_ += processDataSize - invalidRows.size();
+  completedRows_ += writtenRows;
   consumePos_ += processDataSize;
   if (consumePos_ >= queue_.size()) {
     queue_.clear();
     consumePos_ = 0;
   }
-  if (invalidRows.empty()) {
-    res.emplace(std::dynamic_pointer_cast<RowVector>(outRow_));
-  } else {
-    // Progress already committed/acked for skipped rows. Return a (possibly
-    // empty) compacted batch instead of blocking, so all-invalid batches are
-    // not mistaken for "no data / wait for receive".
-    auto compact = RowVector::createEmpty(outputType_, queryCtx_->memoryPool());
-    const auto validCount = processDataSize - invalidRows.size();
-    compact->resize(validCount);
-    if (validCount > 0) {
-      std::vector<vector_size_t> sourceRows(validCount);
-      vector_size_t invalidIndex = 0;
-      vector_size_t validIndex = 0;
-      for (vector_size_t pos = 0; pos < processDataSize; ++pos) {
-        if (invalidIndex < invalidRows.size() &&
-            invalidRows[invalidIndex] == pos) {
-          ++invalidIndex;
-        } else {
-          sourceRows[validIndex++] = pos;
-        }
-      }
-      SelectivityVector rows(validCount);
-      compact->copy(outRow_.get(), rows, sourceRows.data());
-    }
-    res.emplace(std::move(compact));
-  }
-  return res;
+  // A consumed batch can have zero valid rows. Return its prefix without
+  // copying column data, even when the prefix is empty.
+  return std::static_pointer_cast<RowVector>(
+      writtenRows == processDataSize ? outRow_ : outRow_->slice(0, writtenRows));
 }
 
 std::vector<std::string> PulsarDataSource::snapshotState(int64_t checkpointId) {

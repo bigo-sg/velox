@@ -27,6 +27,11 @@ namespace facebook::velox::connector::format {
 /// Base class for connector record deserialization.
 class RecordDeserializer {
  public:
+  /// @param ignoreParseErrors When true, callers that use the 3-arg deserialize
+  /// path may return false instead of throwing. Stream JSON also uses this flag
+  /// to null out individual fields on Flink-style conversion mismatches while
+  /// still emitting the row; only unrecoverable JSON syntax failures increment
+  /// deserializeFailed_.
   RecordDeserializer(
       const RowTypePtr& outputType,
       memory::MemoryPool* memoryPool,

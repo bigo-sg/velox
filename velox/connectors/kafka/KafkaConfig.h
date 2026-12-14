@@ -76,9 +76,12 @@ class ConnectionConfig : public KafkaConfig {
   static constexpr const char* kClientId = "client.id";
   /// The config key fo format
   static constexpr const char* kFormat = "format";
-  /// When true, malformed JSON records are skipped instead of failing the
-  /// source. Skipped records still advance nextOffsets_, so consumption
-  /// progress moves forward and those messages cannot be re-read.
+  /// When true (json format only), the source tolerates bad JSON instead of
+  /// failing the task. Syntax errors and other non-recoverable parse failures
+  /// skip the whole record, increment deserializeFailed in runtime stats, and
+  /// still advance nextOffsets_ so poison messages are not re-read. Some type
+  /// conversion mismatches null the affected column (or map) while keeping the
+  /// row; those do not increment deserializeFailed.
   static constexpr const char* kIgnoreParseErrors = "json.ignore-parse-errors";
   /// The config key of auto offset reset
   static constexpr const char* kAutoResetOffset = "auto.offset.reset";

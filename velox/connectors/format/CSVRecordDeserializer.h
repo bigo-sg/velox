@@ -18,7 +18,7 @@
 #include "velox/connectors/format/RecordDeserializer.h"
 
 namespace facebook::velox::connector::format {
-/// Class for connector record deserialization of csv format.
+/// Placeholder for connector CSV deserialization (not implemented).
 class CSVRecordDeserializer : public RecordDeserializer {
  public:
   CSVRecordDeserializer(

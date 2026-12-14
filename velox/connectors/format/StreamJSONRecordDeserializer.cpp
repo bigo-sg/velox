@@ -95,8 +95,6 @@ bool StreamJSONRecordDeserializer::deserialize(
     const size_t index,
     VectorPtr& vec) {
   // Throw only after ondemand objects are gone.
-  // The 4-arg RecordDeserializer::deserialize delegates here, so failing with
-  // ignoreParseErrors_ == false still throws on the Kafka/Pulsar next() path.
   const bool ok = deserializeImpl(message, index, vec);
   if (!ok && !ignoreParseErrors_) {
     VELOX_USER_FAIL("Failed to deserialize JSON: {}", parseError_.toString());
@@ -128,8 +126,9 @@ bool StreamJSONRecordDeserializer::deserializeImpl(
       ec = doc.get_value().get(value);
       if (FOLLY_UNLIKELY(ec != simdjson::SUCCESS)) {
         parseError_.fail(ec);
-      } else {
-        deserializer_->deserialize(value, index, vec, parseError_);
+      } else if (deserializer_->deserialize(value, index, vec, parseError_) &&
+                 !doc.at_end()) {
+        parseError_.fail(simdjson::TRAILING_CONTENT);
       }
     }
   } // destroy ondemand document before any throw

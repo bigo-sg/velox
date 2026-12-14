@@ -136,7 +136,9 @@ struct MapDeserializer : public JSONDeserializer {
   std::shared_ptr<JSONDeserializer> valueDeserializer_;
 };
 
-/// Class for connector record deserialization of json format.
+/// JSON deserialization via simdjson DOM. Kafka and Pulsar use
+/// StreamJSONRecordDeserializer (ondemand) for json format; this class remains
+/// for legacy callers and differs in type support and error handling.
 class JSONRecordDeserializer : public RecordDeserializer {
  public:
   JSONRecordDeserializer(

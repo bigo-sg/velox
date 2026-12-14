@@ -432,7 +432,7 @@ TEST(PulsarConnectorIntegrationTest, ignoresMalformedJsonWhenConfigured) {
                           topic,
                           subscription,
                           "100",
-                          "3",
+                          "4",
                           "individual",
                           "json")
                           ->rawConfigsCopy();
@@ -456,15 +456,19 @@ TEST(PulsarConnectorIntegrationTest, ignoresMalformedJsonWhenConfigured) {
       serviceUrl,
       topic,
       messageIds,
-      {R"({"id": 11})", R"({"id": "bad"})", R"({"id": 12})"});
+      {R"({"id": 11})",
+       R"({"id": "bad"})",
+       R"({"id": 999, "extra": truX})",
+       R"({"id": 12})"});
 
   auto result = readNextResult(source.get());
   ASSERT_TRUE(result.has_value());
   ASSERT_NE(result.value(), nullptr);
-  ASSERT_EQ(result.value()->size(), 2);
+  ASSERT_EQ(result.value()->size(), 3);
   auto ids = result.value()->childAt(0)->as<FlatVector<int32_t>>();
   EXPECT_EQ(ids->valueAt(0), 11);
-  EXPECT_EQ(ids->valueAt(1), 12);
+  EXPECT_TRUE(ids->isNullAt(1));
+  EXPECT_EQ(ids->valueAt(2), 12);
   EXPECT_EQ(source->runtimeStats().at("deserializeFailed").value, 1);
 }
 

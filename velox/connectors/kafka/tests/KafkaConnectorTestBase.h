@@ -16,6 +16,9 @@
 
 #pragma once
 
+#include <climits>
+#include <cstdlib>
+#include <unistd.h>
 #include <cppkafka/cppkafka.h>
 #include <fstream>
 #include "velox/connectors/kafka/KafkaConfig.h"
@@ -78,18 +81,21 @@ class KafkaConnectorTestBase : public exec::test::OperatorTestBase {
   }
 
   void init() {
-    char* currentPath;
-    if ((currentPath = getcwd(NULL, 0)) == NULL) {
+    if (const char* instance = std::getenv("KAFKA_TEST_INSTANCE")) {
+      kafkaInstance = instance;
+    }
+    if (const char* topic = std::getenv("KAFKA_TEST_TOPIC")) {
+      kafkaTopic = topic;
+    }
+    char currentPath[PATH_MAX];
+    if (getcwd(currentPath, sizeof(currentPath)) == nullptr) {
       VELOX_FAIL("Failed to get curent path");
     }
-    std::string kafkaConfName = "kafka.conf";
-    char kafkaConfPath[strlen(currentPath) + kafkaConfName.size() + 1];
-    sprintf(kafkaConfPath, "%s%s%s", currentPath, "/", kafkaConfName.data());
+    const std::string kafkaConfPath =
+        std::string(currentPath) + "/kafka.conf";
     std::ifstream kafkaConfFile(kafkaConfPath);
     if (!kafkaConfFile.is_open()) {
-      VELOX_FAIL(
-          "Failed to open kafka config file: {}",
-          std::string(kafkaConfPath, strlen(kafkaConfPath)));
+      return;
     }
     std::string kKafkaTestInstance = "kafka.test.instance";
     std::string kKafkaTestTopic = "kafka.test.topic";
