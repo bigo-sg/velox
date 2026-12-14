@@ -153,6 +153,50 @@ class DecimalAverageAggregate : public DecimalAggregate<int128_t, TInput>,
   explicit DecimalAverageAggregate(TypePtr resultType, uint8_t resultRescale)
       : Base(std::move(resultType)), resultRescale_(resultRescale) {}
 
+  void extractAccumulators(char** groups, int32_t numGroups, VectorPtr* result)
+      override {
+    auto rowVector = (*result)->as<RowVector>();
+    VELOX_CHECK(rowVector);
+    rowVector->resize(numGroups);
+    auto& serialized = rowVector->childAt(0);
+    Base::extractAccumulators(groups, numGroups, &serialized);
+    auto inputTypeVector = rowVector->childAt(1);
+    auto resultTypeVector = rowVector->childAt(2);
+    inputTypeVector->resize(numGroups);
+    resultTypeVector->resize(numGroups);
+
+    uint64_t* rawNulls = this->getRawNulls(rowVector);
+    for (int32_t i = 0; i < numGroups; ++i) {
+      // Typed nulls retain the raw and result DECIMAL types in the
+      // intermediate type so non-raw factories and companion signatures can
+      // restore the result rescale.
+      inputTypeVector->setNull(i, true);
+      resultTypeVector->setNull(i, true);
+      if (this->isNull(groups[i])) {
+        rowVector->setNull(i, true);
+      } else {
+        this->clearNull(rawNulls, i);
+      }
+    }
+  }
+
+  void addIntermediateResults(
+      char** groups,
+      const SelectivityVector& rows,
+      const std::vector<VectorPtr>& args,
+      bool mayPushdown) override {
+    addIntermediateResultsImpl<false>(groups, rows, args, mayPushdown);
+  }
+
+  void addSingleGroupIntermediateResults(
+      char* group,
+      const SelectivityVector& rows,
+      const std::vector<VectorPtr>& args,
+      bool mayPushdown) override {
+    char* groups[]{group};
+    addIntermediateResultsImpl<true>(groups, rows, args, mayPushdown);
+  }
+
   // The base loop reads a final value for every non-null group, but a count
   // of zero is an empty aggregate and reads as null however it was reached,
   // so the zero-count check lives here; computeFinalValue cannot express
@@ -260,8 +304,37 @@ class DecimalAverageAggregate : public DecimalAggregate<int128_t, TInput>,
   }
 
  private:
+  template <bool singleGroup>
+  void addIntermediateResultsImpl(
+      char** groups,
+      const SelectivityVector& rows,
+      const std::vector<VectorPtr>& args,
+      bool /*mayPushdown*/) {
+    decodedPartial_.decode(*args[0], rows);
+    auto baseRowVector = decodedPartial_.base()->as<RowVector>();
+    VELOX_CHECK(baseRowVector);
+
+    SelectivityVector baseRowsHolder;
+    auto* baseRows = getBaseRows(decodedPartial_, rows, baseRowsHolder);
+    DecodedVector serialized{*baseRowVector->childAt(0), *baseRows};
+
+    rows.applyToSelected([&](vector_size_t i) {
+      if (decodedPartial_.isNullAt(i)) {
+        return;
+      }
+      const auto decodedIndex = decodedPartial_.index(i);
+      VELOX_USER_CHECK(
+          !serialized.isNullAt(decodedIndex),
+          "DECIMAL avg intermediate sum must not be null");
+      this->template mergeAccumulators<true>(
+          groups[singleGroup ? 0 : i],
+          serialized.valueAt<StringView>(decodedIndex));
+    });
+  }
+
   /// Extra fractional digits of the result type over the input type.
   uint8_t resultRescale_;
+  DecodedVector decodedPartial_;
 };
 
 uint8_t decimalScaleOf(const TypePtr& type) {
@@ -270,6 +343,109 @@ uint8_t decimalScaleOf(const TypePtr& type) {
     return static_cast<const ShortDecimalType&>(*type).scale();
   }
   return static_cast<const LongDecimalType&>(*type).scale();
+}
+
+uint8_t decimalResultRescale(
+    const TypePtr& inputType,
+    const TypePtr& resultType) {
+  auto decimalResultType = resultType;
+  if (!decimalResultType->isDecimal()) {
+    VELOX_CHECK(
+        decimalResultType->isRow() && decimalResultType->asRow().size() == 3);
+    decimalResultType = decimalResultType->childAt(2);
+  }
+  return decimalScaleOf(decimalResultType) - decimalScaleOf(inputType);
+}
+
+std::unique_ptr<exec::Aggregate> createNonRawAverage(
+    const std::string& name,
+    const TypePtr& inputType,
+    const TypePtr& resultType) {
+  if (inputType->isRow() && inputType->asRow().size() == 3 &&
+      inputType->childAt(0)->isVarbinary() &&
+      inputType->childAt(1)->isDecimal() &&
+      inputType->childAt(2)->isDecimal()) {
+    const auto& rawInputType = inputType->childAt(1);
+    const auto& decimalResultType = inputType->childAt(2);
+    const auto inputScale = decimalScaleOf(rawInputType);
+    VELOX_USER_CHECK_EQ(
+        decimalScaleOf(decimalResultType), std::max<uint8_t>(6, inputScale));
+    const auto resultRescale = decimalScaleOf(decimalResultType) - inputScale;
+    if (resultType->isDecimal()) {
+      VELOX_USER_CHECK(
+          resultType->equivalent(*decimalResultType),
+          "{} DECIMAL final result type must be {}, got {}",
+          name,
+          decimalResultType->toString(),
+          resultType->toString());
+    } else {
+      VELOX_USER_CHECK(
+          resultType->equivalent(*inputType),
+          "{} DECIMAL merge result type must be {}, got {}",
+          name,
+          inputType->toString(),
+          resultType->toString());
+    }
+    return std::make_unique<DecimalAverageAggregate<int64_t>>(
+        resultType, resultRescale);
+  }
+
+  VELOX_USER_CHECK(
+      inputType->isRow() && inputType->asRow().size() == 2 &&
+          inputType->childAt(1)->kind() == TypeKind::BIGINT,
+      "{} intermediate type must be row(sum,bigint) or "
+      "row(varbinary,decimal,decimal), got {}",
+      name,
+      inputType->toString());
+  const auto& sumType = inputType->childAt(0);
+
+  // Intermediate-to-intermediate merge does not extract a final value, so the
+  // exact original integral result type is not needed here.
+  if (resultType->isRow()) {
+    if (sumType->kind() == TypeKind::BIGINT) {
+      return std::make_unique<AverageAggregate<int64_t, int64_t, uint64_t>>(
+          resultType);
+    }
+    VELOX_USER_CHECK_EQ(
+        sumType->kind(),
+        TypeKind::DOUBLE,
+        "{} REAL/DOUBLE intermediate sum must be DOUBLE",
+        name);
+    return std::make_unique<AverageAggregate<double, double, double>>(
+        resultType);
+  }
+
+  switch (resultType->kind()) {
+    case TypeKind::TINYINT:
+      VELOX_USER_CHECK_EQ(sumType->kind(), TypeKind::BIGINT);
+      return std::make_unique<AverageAggregate<int64_t, int8_t, uint64_t>>(
+          resultType);
+    case TypeKind::SMALLINT:
+      VELOX_USER_CHECK_EQ(sumType->kind(), TypeKind::BIGINT);
+      return std::make_unique<AverageAggregate<int64_t, int16_t, uint64_t>>(
+          resultType);
+    case TypeKind::INTEGER:
+      VELOX_USER_CHECK_EQ(sumType->kind(), TypeKind::BIGINT);
+      return std::make_unique<AverageAggregate<int64_t, int32_t, uint64_t>>(
+          resultType);
+    case TypeKind::BIGINT:
+      VELOX_USER_CHECK_EQ(sumType->kind(), TypeKind::BIGINT);
+      return std::make_unique<AverageAggregate<int64_t, int64_t, uint64_t>>(
+          resultType);
+    case TypeKind::REAL:
+      VELOX_USER_CHECK_EQ(sumType->kind(), TypeKind::DOUBLE);
+      return std::make_unique<AverageAggregate<float, float, double>>(
+          resultType);
+    case TypeKind::DOUBLE:
+      VELOX_USER_CHECK_EQ(sumType->kind(), TypeKind::DOUBLE);
+      return std::make_unique<AverageAggregate<double, double, double>>(
+          resultType);
+    default:
+      VELOX_USER_FAIL(
+          "Unsupported {} non-raw result type {}",
+          name,
+          resultType->toString());
+  }
 }
 
 } // namespace
@@ -310,14 +486,16 @@ void registerAverageAggregate(
                              .build());
   }
 
-  signatures.push_back(exec::AggregateFunctionSignatureBuilder()
-                           .integerVariable("a_precision")
-                           .integerVariable("a_scale")
-                           .integerVariable("r_scale", "max(6, a_scale)")
-                           .argumentType("DECIMAL(a_precision, a_scale)")
-                           .intermediateType("varbinary")
-                           .returnType("DECIMAL(38, r_scale)")
-                           .build());
+  signatures.push_back(
+      exec::AggregateFunctionSignatureBuilder()
+          .integerVariable("a_precision")
+          .integerVariable("a_scale")
+          .integerVariable("r_scale", "max(6, a_scale)")
+          .argumentType("DECIMAL(a_precision, a_scale)")
+          .intermediateType("row(varbinary,DECIMAL(a_precision,a_scale),"
+                            "DECIMAL(38,r_scale))")
+          .returnType("DECIMAL(38, r_scale)")
+          .build());
 
   const auto name = prefix + "avg";
   exec::registerAggregateFunction(
@@ -329,9 +507,9 @@ void registerAverageAggregate(
           const TypePtr& resultType,
           const core::QueryConfig& /*config*/)
           -> std::unique_ptr<exec::Aggregate> {
+        VELOX_CHECK_EQ(
+            argTypes.size(), 1, "{} takes exactly one argument", name);
         if (exec::isRawInput(step)) {
-          VELOX_CHECK_EQ(
-              argTypes.size(), 1, "{} takes exactly one argument", name);
           const auto& inputType = argTypes[0];
           switch (inputType->kind()) {
             case TypeKind::TINYINT:
@@ -346,8 +524,7 @@ void registerAverageAggregate(
             case TypeKind::BIGINT: {
               if (inputType->isShortDecimal()) {
                 return std::make_unique<DecimalAverageAggregate<int64_t>>(
-                    resultType,
-                    decimalScaleOf(resultType) - decimalScaleOf(inputType));
+                    resultType, decimalResultRescale(inputType, resultType));
               }
               return std::make_unique<AverageAggregate<int64_t, int64_t>>(
                   resultType);
@@ -355,8 +532,7 @@ void registerAverageAggregate(
             case TypeKind::HUGEINT: {
               if (inputType->isLongDecimal()) {
                 return std::make_unique<DecimalAverageAggregate<int128_t>>(
-                    resultType,
-                    decimalScaleOf(resultType) - decimalScaleOf(inputType));
+                    resultType, decimalResultRescale(inputType, resultType));
               }
               VELOX_NYI();
             }
@@ -373,10 +549,7 @@ void registerAverageAggregate(
                   inputType->kindName());
           }
         } else {
-          // TODO: Support partial-to-final aggregation steps.
-          VELOX_USER_FAIL(
-              "{} does not support partial-to-final aggregation steps yet",
-              name);
+          return createNonRawAverage(name, argTypes[0], resultType);
         }
       },
       withCompanionFunctions,
