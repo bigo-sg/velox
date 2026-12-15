@@ -18,6 +18,8 @@
 
 #include "velox/common/base/BitUtil.h"
 
+#include <type_traits>
+
 namespace facebook::velox::stateful {
 
 // This class is relevant to Flink InternalTimerServiceImpl.
@@ -58,10 +60,24 @@ class TimerHeapInternalTimer {
 // Hash/Equal/Comparator/PriorityFn functors operate on TimerHeapInternalTimer
 // values directly (no shared_ptr indirection), so they can be used with a
 // HeapPriorityQueue whose element type is TimerHeapInternalTimer<K, N>.
+/// True when the key type hashes through a hash() member (the backend's
+/// LogicalKey); the legacy integer key types fall through to their value.
+template <typename K, typename = void>
+struct KeyHasHash : std::false_type {};
+template <typename K>
+struct KeyHasHash<K, std::void_t<decltype(std::declval<const K&>().hash())>>
+    : std::true_type {};
+
 template <typename K, typename N>
 struct HeapTimerHasher {
   size_t operator()(const TimerHeapInternalTimer<K, N>& a) const {
-    return bits::hashMix(a.timestamp(), a.key());
+    // Backend keys (LogicalKey) hash through hash(); the legacy integer
+    // keys hash as themselves.
+    if constexpr (KeyHasHash<K>::value) {
+      return bits::hashMix(a.timestamp(), a.key().hash());
+    } else {
+      return bits::hashMix(a.timestamp(), a.key());
+    }
   }
 };
 
