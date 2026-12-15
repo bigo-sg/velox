@@ -16,6 +16,8 @@
 #include "velox/experimental/stateful/window/GroupWindowAssigner.h"
 #include <cstdint>
 
+#include "velox/experimental/stateful/window/TimeWindowUtil.h"
+
 namespace facebook::velox::stateful {
 SessionWindowAssigner::SessionWindowAssigner(int64_t gap, bool isEventTime)
     : gap_(gap), isEventTime_(isEventTime) {}
@@ -30,8 +32,15 @@ void SessionWindowAssigner::mergeWindows(
     TimeWindow newWindow,
     std::set<TimeWindow>& sortedWindows,
     MergeResultCollector& callback) {
-  auto ceiling = sortedWindows.upper_bound(newWindow);
-  auto floor = sortedWindows.lower_bound(newWindow);
+  // The neighbors of the new window in the sorted in-flight set, the
+  // translation of Java NavigableSet::ceiling / floor: the ceiling is the
+  // least window >= newWindow, the floor the greatest window below it (the
+  // predecessor of the ceiling). The in-flight windows are pairwise
+  // disjoint (they merged when they entered), and a session window spans
+  // at least the gap, so at most these two can intersect the new window.
+  auto ceiling = sortedWindows.lower_bound(newWindow);
+  auto floor = ceiling != sortedWindows.begin() ? std::prev(ceiling)
+                                                : sortedWindows.end();
 
   std::set<TimeWindow> mergedWindows;
   TimeWindow mergeResult = newWindow;

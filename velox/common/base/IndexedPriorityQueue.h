@@ -166,8 +166,30 @@ class IndexedPriorityQueue {
 
   /// Return negative number if value at i should be ordered before j; positive
   /// number if j should be ordered before i. Otherwise return 0.
+  ///
+  /// The priorities are ordered by comparing them, not by subtracting them.
+  /// This file is otherwise left as upstream on purpose; the reason for the
+  /// change is that subtraction cannot order every pair of priorities.
+  /// HeapPriorityQueue::remove in
+  /// velox/experimental/stateful/InternalPriorityQueue.h evicts an entry by
+  /// assigning it a sentinel priority more extreme than any real one
+  /// (INT64_MIN for a min-heap, INT64_MAX for a max-heap) and letting the heap
+  /// percolate it to the top. With the subtraction, INT64_MIN - priority
+  /// overflows for every positive priority and wraps to a positive value, so
+  /// percolateUp stops at once, the evicted entry stays inside the heap and
+  /// pop() removes a different entry; for a timer queue that deletes the
+  /// wrong timer. A max-heap fails the same way with INT64_MAX and a negative
+  /// priority. Every caller of compare() only tests the sign of the result,
+  /// so -1, 0 and 1 carry exactly the same ordering as the difference did.
   int64_t compare(int i, int j) const {
-    int64_t result = priorities_[i] - priorities_[j];
+    int64_t result;
+    if (priorities_[i] < priorities_[j]) {
+      result = -1;
+    } else if (priorities_[i] > priorities_[j]) {
+      result = 1;
+    } else {
+      result = 0;
+    }
     if constexpr (kMaxQueue) {
       result = -result;
     }
