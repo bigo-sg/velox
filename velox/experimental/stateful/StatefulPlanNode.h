@@ -17,6 +17,8 @@
 #include <cstdint>
 
 #include "velox/core/PlanNode.h"
+#include "velox/experimental/stateful/StateKeySpec.h"
+#include "velox/experimental/stateful/window/Window.h"
 
 namespace facebook::velox::stateful {
 
@@ -574,16 +576,46 @@ class StreamWindowAggregationNode : public core::PlanNode {
   int windowEndIndex_;
 };
 
+/// Handler of a group-window aggregation: the aggregate calls in plan form
+/// (core::AggregationNode::Aggregate entries) plus the operator's output
+/// schema. The runtime handler (GroupWindowAggsHandler) resolves the entries
+/// into function instances; countStarIndex names the COUNT(*) position among
+/// the aggregates (-1 when absent). It is not consumed by the insert-only
+/// implementation; it is reserved for the retraction support, where it
+/// feeds the retraction record counter.
 class GroupWindowAggsHandlerNode : public core::PlanNode {
  public:
-  // TODO: finish this class
   GroupWindowAggsHandlerNode(
       const core::PlanNodeId& id,
-      const RowTypePtr& outputType)
-      : PlanNode(id), outputType_(std::move(outputType)) {}
+      const RowTypePtr& outputType,
+      const std::vector<core::AggregationNode::Aggregate>& aggregates,
+      int32_t countStarIndex)
+      : PlanNode(id),
+        outputType_(std::move(outputType)),
+        aggregates_(aggregates),
+        countStarIndex_(countStarIndex) {
+    VELOX_CHECK_GE(
+        countStarIndex_,
+        -1,
+        "countStarIndex is -1 (absent) or an aggregate index");
+    VELOX_CHECK(
+        countStarIndex_ == -1 ||
+            static_cast<size_t>(countStarIndex_) < aggregates_.size(),
+        "countStarIndex {} out of range for {} aggregates",
+        countStarIndex_,
+        aggregates_.size());
+  }
 
   const RowTypePtr& outputType() const override {
     return outputType_;
+  }
+
+  const std::vector<core::AggregationNode::Aggregate>& aggregates() const {
+    return aggregates_;
+  }
+
+  int32_t countStarIndex() const {
+    return countStarIndex_;
   }
 
   std::string_view name() const override {
@@ -600,32 +632,71 @@ class GroupWindowAggsHandlerNode : public core::PlanNode {
   void addDetails(std::stringstream& stream) const override;
 
   const RowTypePtr outputType_;
+  const std::vector<core::AggregationNode::Aggregate> aggregates_;
+  const int32_t countStarIndex_;
 };
 
+/// Legacy group-window aggregation with Flink changelog semantics.
 class GroupWindowAggregationNode : public core::PlanNode {
  public:
   GroupWindowAggregationNode(
       const core::PlanNodeId& id,
-      std::shared_ptr<const GroupWindowAggsHandlerNode>& aggregationNode,
-      const std::shared_ptr<const core::PartitionFunctionSpec>& keySelectorSpec,
-      const std::shared_ptr<const core::PartitionFunctionSpec>&
-          sliceAssignerSpec,
+      const std::shared_ptr<const GroupWindowAggsHandlerNode>& aggregationNode,
+      const std::shared_ptr<const StateKeySpec>& stateKeySpec,
+      const RowTypePtr& inputType,
       int64_t allowedLateness,
       bool produceUpdates,
       int rowtimeIndex,
       bool isEventTime,
       int windowType,
+      int64_t gap,
+      int windowStartIndex,
+      int windowEndIndex,
       const RowTypePtr& outputType)
       : PlanNode(id),
-        aggregation_(std::move(aggregationNode)),
-        keySelectorSpec_(std::move(keySelectorSpec)),
-        sliceAssignerSpec_(std::move(sliceAssignerSpec)),
+        aggregation_(aggregationNode),
+        stateKeySpec_(stateKeySpec),
+        inputType_(std::move(inputType)),
         allowedLateness_(allowedLateness),
         produceUpdates_(produceUpdates),
         rowtimeIndex_(rowtimeIndex),
         isEventTime_(isEventTime),
         windowType_(windowType),
-        outputType_(std::move(outputType)) {}
+        gap_(gap),
+        windowStartIndex_(windowStartIndex),
+        windowEndIndex_(windowEndIndex),
+        outputType_(std::move(outputType)) {
+    VELOX_CHECK_NOT_NULL(
+        stateKeySpec_, "GroupWindowAggregationNode requires a StateKeySpec");
+    VELOX_CHECK_NOT_NULL(
+        asRowType(inputType_),
+        "GroupWindowAggregationNode input type must be ROW");
+    VELOX_CHECK(
+        isEventTime_,
+        "GroupWindowAggregationNode requires an event-time attribute");
+    // produceUpdates / non-zero allowedLateness are not supported yet:
+    // they arrive with the EMIT strategies.
+    VELOX_CHECK(
+        !produceUpdates_,
+        "GroupWindowAggregationNode does not support produceUpdates");
+    VELOX_CHECK_EQ(
+        allowedLateness_,
+        0,
+        "GroupWindowAggregationNode requires allowedLateness = 0");
+    // Per-window-type parameter validation (the planner pins the rest).
+    switch (static_cast<WindowType>(windowType_)) {
+      case WindowType::SESSION:
+        VELOX_CHECK_GT(
+            gap_,
+            0,
+            "GroupWindowAggregationNode requires a positive session gap");
+        break;
+      default:
+        VELOX_UNSUPPORTED(
+            "GroupWindowAggregationNode does not support windowType {}",
+            windowType_);
+    }
+  }
 
   const RowTypePtr& outputType() const override {
     return outputType_;
@@ -635,14 +706,12 @@ class GroupWindowAggregationNode : public core::PlanNode {
     return aggregation_;
   }
 
-  const std::shared_ptr<const core::PartitionFunctionSpec>& keySelectorSpec()
-      const {
-    return keySelectorSpec_;
+  const std::shared_ptr<const StateKeySpec>& stateKeySpec() const {
+    return stateKeySpec_;
   }
 
-  const std::shared_ptr<const core::PartitionFunctionSpec>& sliceAssignerSpec()
-      const {
-    return sliceAssignerSpec_;
+  const RowTypePtr& inputType() const {
+    return inputType_;
   }
 
   int64_t allowedLateness() const {
@@ -653,6 +722,10 @@ class GroupWindowAggregationNode : public core::PlanNode {
     return produceUpdates_;
   }
 
+  int rowtimeIndex() const {
+    return rowtimeIndex_;
+  }
+
   bool isEventTime() const {
     return isEventTime_;
   }
@@ -661,8 +734,16 @@ class GroupWindowAggregationNode : public core::PlanNode {
     return windowType_;
   }
 
-  int rowtimeIndex() const {
-    return rowtimeIndex_;
+  int64_t gap() const {
+    return gap_;
+  }
+
+  int windowStartIndex() const {
+    return windowStartIndex_;
+  }
+
+  int windowEndIndex() const {
+    return windowEndIndex_;
   }
 
   const std::vector<core::PlanNodePtr>& sources() const override;
@@ -679,13 +760,16 @@ class GroupWindowAggregationNode : public core::PlanNode {
   void addDetails(std::stringstream& stream) const override;
 
   const std::shared_ptr<const GroupWindowAggsHandlerNode> aggregation_;
-  const std::shared_ptr<const core::PartitionFunctionSpec> keySelectorSpec_;
-  const std::shared_ptr<const core::PartitionFunctionSpec> sliceAssignerSpec_;
+  const std::shared_ptr<const StateKeySpec> stateKeySpec_;
+  const RowTypePtr inputType_;
   int64_t allowedLateness_ = 0;
   bool produceUpdates_;
   int rowtimeIndex_;
   bool isEventTime_;
   int windowType_;
+  int64_t gap_;
+  int windowStartIndex_;
+  int windowEndIndex_;
   const RowTypePtr outputType_;
 };
 
