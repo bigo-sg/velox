@@ -102,6 +102,19 @@ int64_t TimeWindowUtil::cleanupTime(
 }
 
 // static
+int64_t TimeWindowUtil::lateTime(
+    int64_t maxTimestamp,
+    int64_t allowedLateness,
+    bool isEventTime) {
+  if (isEventTime) {
+    int64_t lateTime = maxTimestamp + allowedLateness;
+    return lateTime >= maxTimestamp ? lateTime : INT64_MAX;
+  } else {
+    return maxTimestamp;
+  }
+}
+
+// static
 int64_t TimeWindowUtil::toEpochMillsForTimer(
     int64_t timestamp,
     int shiftTimeZone) {
