@@ -32,26 +32,3 @@ velox_link_libraries(
 if(VELOX_FOLLY_LIBUNWIND)
   target_link_libraries(velox_connector_format_test ${VELOX_FOLLY_LIBUNWIND})
 endif()
-
-add_executable(
-  velox_connector_format_json_deser_bench
-  StreamJSONRecordDeserializerBench.cpp)
-
-velox_link_libraries(
-  velox_connector_format_json_deser_bench
-  velox_connector_format
-  velox_vector
-  velox_memory
-  velox_type
-  velox_exception
-  velox_common_base
-  simdjson::simdjson
-  double-conversion::double-conversion
-  Folly::folly
-  Folly::follybenchmark
-  glog::glog)
-
-if(VELOX_FOLLY_LIBUNWIND)
-  target_link_libraries(velox_connector_format_json_deser_bench
-                        ${VELOX_FOLLY_LIBUNWIND})
-endif()
