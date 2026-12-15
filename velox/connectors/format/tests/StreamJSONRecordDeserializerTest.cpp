@@ -378,13 +378,17 @@ TEST_F(StreamJSONRecordDeserializerTest, usesFlinkDateAndDecimalConversions) {
         R"({"date":"1970-01-01","rounded":"-99.49"})", 0, vector));
     EXPECT_EQ(row->childAt(0)->asFlatVector<int32_t>()->valueAt(0), 0);
     EXPECT_EQ(row->childAt(2)->asFlatVector<int64_t>()->valueAt(0), -99);
+    ASSERT_TRUE(deserializer->deserialize(
+        R"({"date":"+999999999-01-01","decimal":"1.00","rounded":5})", 0, vector));
+    EXPECT_EQ(row->childAt(0)->asFlatVector<int32_t>()->valueAt(0), 169559947);
+    EXPECT_EQ(row->childAt(1)->asFlatVector<int64_t>()->valueAt(0), 100);
+    EXPECT_EQ(row->childAt(2)->asFlatVector<int64_t>()->valueAt(0), 5);
   }
 
   for (const std::string message : {
            R"({"date":"2025-9-3","rounded":5})",
            R"({"date":"2025-02-29","rounded":5})",
            R"({"date":" 2025-09-03 ","rounded":5})",
-           R"({"date":"+999999999-01-01","rounded":5})",
            R"({"decimal":" not-a-number ","rounded":5})"}) {
     SCOPED_TRACE(message);
     VELOX_ASSERT_THROW(
@@ -395,6 +399,109 @@ TEST_F(StreamJSONRecordDeserializerTest, usesFlinkDateAndDecimalConversions) {
     EXPECT_EQ(row->childAt(2)->asFlatVector<int64_t>()->valueAt(0), 5);
   }
   EXPECT_EQ(ignoring.getDeserializeFailed(), 0);
+}
+
+TEST_F(StreamJSONRecordDeserializerTest, coercesJsonTokensToFlinkBoolean) {
+  const auto type = ROW({"v"}, {BOOLEAN()});
+  StreamJSONRecordDeserializer strict(type, pool_.get());
+  StreamJSONRecordDeserializer ignoring(type, pool_.get(), true);
+  VectorPtr vector = RowVector::createEmpty(type, pool_.get());
+  vector->resize(1);
+
+  const auto expectBool = [&](const char* json, bool expected) {
+    for (auto* deserializer : {&strict, &ignoring}) {
+      SCOPED_TRACE(json);
+      ASSERT_TRUE(deserializer->deserialize(json, 0, vector));
+      const auto* row = vector->as<RowVector>();
+      ASSERT_FALSE(row->childAt(0)->isNullAt(0));
+      EXPECT_EQ(row->childAt(0)->asFlatVector<bool>()->valueAt(0), expected);
+    }
+  };
+
+  expectBool(R"({"v":true})", true);
+  expectBool(R"({"v":false})", false);
+  expectBool(R"({"v":1})", false);
+  expectBool(R"({"v":0})", false);
+  expectBool(R"({"v":"true"})", true);
+  expectBool(R"({"v":" TrUE\t"})", true);
+  expectBool(R"({"v":"trueA"})", false);
+  expectBool(R"({"v":"bad"})", false);
+}
+
+TEST_F(StreamJSONRecordDeserializerTest, coercesJsonValuesToFlinkVarchar) {
+  const auto type = ROW({"v"}, {VARCHAR()});
+  StreamJSONRecordDeserializer strict(type, pool_.get());
+  StreamJSONRecordDeserializer ignoring(type, pool_.get(), true);
+  VectorPtr vector = RowVector::createEmpty(type, pool_.get());
+  vector->resize(1);
+
+  const auto expectVarchar = [&](const char* json, const char* expected) {
+    for (auto* deserializer : {&strict, &ignoring}) {
+      SCOPED_TRACE(json);
+      ASSERT_TRUE(deserializer->deserialize(json, 0, vector));
+      const auto* row = vector->as<RowVector>();
+      ASSERT_FALSE(row->childAt(0)->isNullAt(0));
+      const auto got =
+          row->childAt(0)->asFlatVector<StringView>()->valueAt(0);
+      EXPECT_EQ(std::string(got.data(), got.size()), expected);
+    }
+  };
+
+  expectVarchar(R"({"v":true})", "true");
+  expectVarchar(R"({"v":123.234})", "123.234");
+  expectVarchar(R"({"v":1234567})", "1234567");
+  expectVarchar(R"({"v":"string field"})", "string field");
+  expectVarchar(
+      R"({"v":["array data1","array data2",123,234.345]})",
+      R"(["array data1","array data2",123,234.345])");
+  expectVarchar(
+      R"({"v":{"k1":123,"k2":234.234,"k3":"string data"}})",
+      R"({"k1":123,"k2":234.234,"k3":"string data"})");
+
+  for (auto* deserializer : {&strict, &ignoring}) {
+    ASSERT_TRUE(deserializer->deserialize(R"({"v":null})", 0, vector));
+    EXPECT_TRUE(vector->as<RowVector>()->childAt(0)->isNullAt(0));
+  }
+}
+
+TEST_F(StreamJSONRecordDeserializerTest, narrowsJsonFractionalNumbersToIntegral) {
+  const auto intType = ROW({"v"}, {INTEGER()});
+  StreamJSONRecordDeserializer strict(intType, pool_.get());
+  StreamJSONRecordDeserializer ignoring(intType, pool_.get(), true);
+  VectorPtr vector = RowVector::createEmpty(intType, pool_.get());
+  vector->resize(1);
+
+  for (auto* deserializer : {&strict, &ignoring}) {
+    ASSERT_TRUE(deserializer->deserialize(R"({"v":112.013})", 0, vector));
+    EXPECT_EQ(
+        vector->as<RowVector>()->childAt(0)->asFlatVector<int32_t>()->valueAt(
+            0),
+        112);
+  }
+
+  const auto bigType = ROW({"v"}, {BIGINT()});
+  StreamJSONRecordDeserializer strictBig(bigType, pool_.get());
+  VectorPtr bigVector = RowVector::createEmpty(bigType, pool_.get());
+  bigVector->resize(1);
+  ASSERT_TRUE(strictBig.deserialize(R"({"v":112.013})", 0, bigVector));
+  EXPECT_EQ(
+      bigVector->as<RowVector>()->childAt(0)->asFlatVector<int64_t>()->valueAt(
+          0),
+      112);
+
+  ASSERT_TRUE(ignoring.deserialize(R"({"v":11211111111.013})", 0, vector));
+  EXPECT_TRUE(vector->as<RowVector>()->childAt(0)->isNullAt(0));
+
+  const auto arrayType = ROW({"items"}, {ARRAY(INTEGER())});
+  StreamJSONRecordDeserializer strictArr(arrayType, pool_.get());
+  VectorPtr arrVec = RowVector::createEmpty(arrayType, pool_.get());
+  arrVec->resize(1);
+  ASSERT_TRUE(strictArr.deserialize(R"({"items":[1.5,-2.9]})", 0, arrVec));
+  const auto* items = arrVec->as<RowVector>()->childAt(0)->as<ArrayVector>();
+  const auto offset = items->offsetAt(0);
+  const auto* values = items->elements()->asFlatVector<int32_t>();
+  EXPECT_EQ(values->valueAt(offset), 1);
+  EXPECT_EQ(values->valueAt(offset + 1), -2);
 }
 
 TEST_F(StreamJSONRecordDeserializerTest, keepsValidValuesOnConversionErrors) {
@@ -431,7 +538,7 @@ TEST_F(StreamJSONRecordDeserializerTest, keepsValidValuesOnConversionErrors) {
   EXPECT_EQ(elements->valueAt(itemsOffset), 1);
   EXPECT_TRUE(elements->isNullAt(itemsOffset + 1));
   EXPECT_EQ(elements->valueAt(itemsOffset + 2), 3);
-  EXPECT_TRUE(elements->isNullAt(itemsOffset + 3));
+  EXPECT_EQ(elements->valueAt(itemsOffset + 3), 1);
 
   const auto* metrics = row->childAt(2)->as<MapVector>();
   ASSERT_EQ(metrics->sizeAt(0), 3);

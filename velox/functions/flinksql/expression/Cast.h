@@ -162,10 +162,7 @@ inline Expected<int32_t> castStringToDate(std::string_view text) {
   }
   const auto epochDay =
       days.value() + static_cast<int64_t>(cycles) * util::kDaysPerYearInterval;
-  if (epochDay < std::numeric_limits<int32_t>::min() ||
-      epochDay > std::numeric_limits<int32_t>::max()) {
-    return folly::makeUnexpected(Status::UserError("Date is out of range."));
-  }
+  // Flink JsonToRowDataConverters.convertToDate: (int) LocalDate.toEpochDay().
   return static_cast<int32_t>(epochDay);
 }
 

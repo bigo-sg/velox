@@ -22,6 +22,7 @@
 #include <folly/container/F14Map.h>
 #include <folly/small_vector.h>
 #include <charconv>
+#include <cmath>
 #include <limits>
 #include <tuple>
 #include <type_traits>
@@ -360,6 +361,50 @@ FOLLY_NOINLINE bool writeNumberFallback(
     }
     return true;
   }
+  if constexpr (std::is_same_v<T, bool>) {
+    if (type == simdjson::ondemand::json_type::number) {
+      std::string_view text;
+      if (!readJsonNumber(value, text, error)) {
+        return false;
+      }
+      vec->asFlatVector<bool>()->set(
+          index, functions::flinksql::castStringToBoolean(text));
+      return true;
+    }
+    if (type == simdjson::ondemand::json_type::array) {
+      JSONArray array;
+      VELOX_SJ_ASSIGN(array, value.get_array(), error);
+      static_cast<void>(array.raw_json());
+      // Jackson JsonNode.asText() is empty for container nodes.
+      vec->asFlatVector<bool>()->set(index, false);
+      return true;
+    }
+    if (type == simdjson::ondemand::json_type::object) {
+      JSONRow object;
+      VELOX_SJ_ASSIGN(object, value.get_object(), error);
+      static_cast<void>(object.raw_json());
+      vec->asFlatVector<bool>()->set(index, false);
+      return true;
+    }
+  }
+  if constexpr (std::is_integral_v<T> && !std::is_same_v<T, bool>) {
+    if (type == simdjson::ondemand::json_type::number) {
+      // Flink JsonToRowDataConverters: fractional JSON numbers truncate toward
+      // zero when coerced to integral types (e.g. 112.013 -> 112).
+      double number = 0;
+      VELOX_SJ_ASSIGN(number, value.get_double(), error);
+      if (!std::isfinite(number)) {
+        return error.failConversionFmt("Invalid JSON number");
+      }
+      if (number > static_cast<double>(std::numeric_limits<T>::max()) ||
+          number < static_cast<double>(std::numeric_limits<T>::min())) {
+        return error.failConversionFmt(
+            "JSON number {} is out of range", number);
+      }
+      vec->asFlatVector<T>()->set(index, static_cast<T>(number));
+      return true;
+    }
+  }
   if constexpr (std::is_floating_point_v<T>) {
     if (type == simdjson::ondemand::json_type::number) {
       std::string_view text;
@@ -410,21 +455,56 @@ FOLLY_ALWAYS_INLINE bool writeNumber(
   return true;
 }
 
-inline FOLLY_NOINLINE bool writeStringFallback(
-    simdjson::error_code code,
+/// Flink {@code JsonToRowDataConverters.convertToString}: scalars via asText(),
+/// containers via JsonNode.toString() (raw JSON substring in simdjson).
+inline bool writeVarchar(
     JSONValue& value,
     size_t index,
     VectorPtr& vec,
     ParseError& error) {
-  if (code == simdjson::INCORRECT_TYPE) {
-    bool isNull;
-    VELOX_SJ_ASSIGN(isNull, value.is_null(), error);
-    if (isNull) {
+  simdjson::ondemand::json_type type;
+  VELOX_SJ_ASSIGN(type, value.type(), error);
+  std::string_view text;
+  switch (type) {
+    case simdjson::ondemand::json_type::null: {
+      bool isNull;
+      VELOX_SJ_ASSIGN(isNull, value.is_null(), error);
+      if (!isNull) {
+        return error.fail(simdjson::TAPE_ERROR);
+      }
       vec->setNull(index, true);
       return true;
     }
+    case simdjson::ondemand::json_type::string:
+      VELOX_SJ_ASSIGN(text, value.get_string(), error);
+      break;
+    case simdjson::ondemand::json_type::boolean: {
+      bool boolean;
+      VELOX_SJ_ASSIGN(boolean, value.get_bool(), error);
+      text = boolean ? std::string_view("true") : std::string_view("false");
+      break;
+    }
+    case simdjson::ondemand::json_type::number:
+      if (!readJsonNumber(value, text, error)) {
+        return false;
+      }
+      break;
+    case simdjson::ondemand::json_type::array: {
+      JSONArray array;
+      VELOX_SJ_ASSIGN(array, value.get_array(), error);
+      text = array.raw_json();
+      break;
+    }
+    case simdjson::ondemand::json_type::object: {
+      JSONRow object;
+      VELOX_SJ_ASSIGN(object, value.get_object(), error);
+      text = object.raw_json();
+      break;
+    }
   }
-  return failFieldRead(value, code, error);
+  vec->asFlatVector<StringView>()->set(
+      index, StringView(text.data(), text.size()));
+  return true;
 }
 
 FOLLY_ALWAYS_INLINE bool writeScalar(
@@ -448,16 +528,8 @@ FOLLY_ALWAYS_INLINE bool writeScalar(
       return writeNumber<float>(e, index, vec, error);
     case FieldDispatch::kDouble:
       return writeNumber<double>(e, index, vec, error);
-    case FieldDispatch::kVarchar: {
-      auto text = e.get_string();
-      if (const auto code = text.error(); FOLLY_UNLIKELY(code)) {
-        return writeStringFallback(code, e, index, vec, error);
-      }
-      const auto s = std::move(text).value_unsafe();
-      vec->asFlatVector<StringView>()->set(
-          index, StringView(s.data(), s.size()));
-      return true;
-    }
+    case FieldDispatch::kVarchar:
+      return writeVarchar(e, index, vec, error);
     case FieldDispatch::kComplex:
       break;
   }
@@ -527,12 +599,7 @@ struct StreamStringDeserializer : public StreamJSONDeserializer {
       size_t index,
       VectorPtr& vec,
       ParseError& error) override {
-    std::string_view s;
-    if (!detail::takeFieldValue(e.get_string(), e, s, error)) {
-      return false;
-    }
-    vec->asFlatVector<StringView>()->set(index, StringView(s.data(), s.size()));
-    return true;
+    return detail::writeVarchar(e, index, vec, error);
   }
 };
 
