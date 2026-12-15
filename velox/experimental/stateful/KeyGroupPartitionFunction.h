@@ -28,10 +28,10 @@ namespace facebook::velox::stateful {
 /// Routes each row to the partition that owns the row's key group, with
 /// the same two-step assignment the keyed state backend derives key
 /// groups with: hash the key columns through the same VectorHasher chain
-/// the state side probes through (KeyTable's stable hash chain), fold the
-/// hash into a key group (hash % maxParallelism), then map the key group
-/// to a partition by contiguous ranges (keyGroup * numPartitions /
-/// maxParallelism, integer division).
+/// the state side probes through (HeapStateKeySpace's stable hash chain), fold
+/// the hash into a key group (hash % maxParallelism), then map the key group to
+/// a partition by contiguous ranges (keyGroup * numPartitions / maxParallelism,
+/// integer division).
 ///
 /// The second step is a range mapping, never hash % numPartitions. A
 /// partition's ownership is the contiguous key-group range
@@ -64,7 +64,7 @@ class KeyGroupPartitionFunction : public core::PartitionFunction {
 
 /// Factory for KeyGroupPartitionFunction. 'maxParallelism' must be the
 /// same value every other key-group derivation uses (the state backend's
-/// key table, snapshots, restores), or routing and state ownership drift
+/// heap key space, snapshots, restores), or routing and state ownership drift
 /// apart; it is a spec field because create() only receives the partition
 /// count.
 class KeyGroupPartitionFunctionSpec : public core::PartitionFunctionSpec {

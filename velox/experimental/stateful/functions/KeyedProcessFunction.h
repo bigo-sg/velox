@@ -15,14 +15,14 @@
  */
 #pragma once
 
-#include "velox/experimental/stateful/state/StreamOperatorStateHandler.h"
+#include "velox/experimental/stateful/state/KeyedStateBackend.h"
 
 namespace facebook::velox::stateful {
 
 /// This class is relevant to Flink KeyedProcessFunction.
 class KeyedProcessFunction {
  public:
-  virtual void open(StreamOperatorStateHandler* stateHandler) = 0;
+  virtual void open(KeyedStateBackend* keyedStateBackend) = 0;
 
   virtual RowVectorPtr processElements(int64_t key, RowVectorPtr input) = 0;
 };

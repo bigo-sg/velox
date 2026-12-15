@@ -20,18 +20,18 @@ namespace facebook::velox::stateful {
 
 // static
 JoinRecordStateViewPtr JoinRecordStateViews::create(
-    StreamOperatorStateHandler* stateHandler,
+    KeyedStateBackend* keyedStateBackend,
     std::string stateName,
     // JoinInputSideSpec inputSideSpec,
     // InternalTypeInfo<RowData> recordType,
     int64_t retentionTime) {
   StateTtlConfig ttlConfig(retentionTime);
   return std::make_unique<InputSideHasNoUniqueKey>(
-      stateHandler, stateName, ttlConfig);
+      keyedStateBackend, stateName, ttlConfig);
 }
 
 InputSideHasNoUniqueKey::InputSideHasNoUniqueKey(
-    StreamOperatorStateHandler* stateHandler,
+    KeyedStateBackend* keyedStateBackend,
     std::string& stateName,
     StateTtlConfig ttlConfig) {
   StateDescriptor recordStateDesc(stateName);
@@ -40,7 +40,7 @@ InputSideHasNoUniqueKey::InputSideHasNoUniqueKey(
     recordStateDesc.enableTimeToLive(ttlConfig);
   }
   */
-  recordState_ = stateHandler->getMapState(recordStateDesc);
+  recordState_ = keyedStateBackend->getOrCreateMapState(recordStateDesc);
 }
 
 void InputSideHasNoUniqueKey::addRecord(uint32_t key, RowVectorPtr record) {

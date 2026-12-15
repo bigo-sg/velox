@@ -19,15 +19,58 @@
 #include <folly/init/Init.h>
 #include <gtest/gtest.h>
 
+#include <optional>
+#include <string>
+#include <vector>
+
+#include "velox/common/base/BitUtil.h"
+#include "velox/common/base/tests/GTestUtils.h"
+#include "velox/common/memory/MemoryPool.h"
 #include "velox/core/PlanFragment.h"
 #include "velox/core/PlanNode.h"
 #include "velox/exec/Driver.h"
 #include "velox/exec/Values.h"
 #include "velox/exec/tests/utils/OperatorTestBase.h"
+#include "velox/experimental/stateful/KeySelector.h"
+#include "velox/experimental/stateful/StateKeySpec.h"
 #include "velox/experimental/stateful/StatefulTask.h"
+#include "velox/experimental/stateful/TypeSerializer.h"
+#include "velox/experimental/stateful/state/CheckpointStream.h"
+#include "velox/experimental/stateful/state/KeyedStateBackend.h"
+#include "velox/experimental/stateful/state/Namespace.h"
+#include "velox/experimental/stateful/state/StateBackend.h"
+#include "velox/experimental/stateful/state/StateDescriptor.h"
+#include "velox/experimental/stateful/state/TypedState.h"
+#include "velox/experimental/stateful/state/heap/HashMapStateBackend.h"
 
 namespace facebook::velox::stateful::test {
 namespace {
+
+// The envelope the walk frames an operator's keyed-state record with, laid
+// out here independently of the implementation so the test pins the format:
+// the length-prefixed magic "VSKR", the one-byte version, the
+// length-prefixed plan node id, the length-prefixed keyed-state stream.
+constexpr std::string_view kRecordMagic = "VSKR";
+
+std::string framedRecord(
+    std::string_view magic,
+    uint8_t version,
+    const std::string& planNodeId,
+    std::string_view payload) {
+  std::string record;
+  CheckpointWriter writer(record);
+  writer.writeBytes(magic);
+  writer.writeUInt8(version);
+  writer.writeBytes(planNodeId);
+  writer.writeBytes(payload);
+  return record;
+}
+
+std::string framedRecord(
+    const std::string& planNodeId,
+    std::string_view payload) {
+  return framedRecord(kRecordMagic, 1, planNodeId, payload);
+}
 
 /// An exec::Operator double with no data-plane behavior that records every
 /// checkpoint-plane call (snapshot, restore, commit, abort) and answers with
@@ -111,6 +154,70 @@ class CheckpointSpyOperator : public exec::Operator {
   std::vector<std::string> restoredRecords_;
 };
 
+/// A StatefulOperator owning a keyed state backend the way the keyed
+/// operators do: the backend is created from the task's state backend in
+/// initializeStateBackend(), its one value state is registered there, and
+/// the walk's checkpoint plane frames and routes its stream. Key 0 of the
+/// probe input is the state key.
+class KeyedSpyOperator : public StatefulOperator {
+ public:
+  using Value = std::shared_ptr<int64_t>;
+  using ValueState = TypedValueState<VoidNamespace, Value>;
+
+  KeyedSpyOperator(
+      exec::DriverCtx* driverCtx,
+      const std::string& planNodeId,
+      memory::MemoryPool* pool)
+      : StatefulOperator(
+            std::make_unique<CheckpointSpyOperator>(
+                driverCtx,
+                planNodeId,
+                std::vector<std::string>{planNodeId + "-record"}),
+            std::vector<std::unique_ptr<StatefulOperator>>()),
+        pool_(pool),
+        serializer_(std::make_shared<SharedPtrSerializer<int64_t>>(
+            std::make_shared<ValueSerializer<int64_t>>())) {}
+
+  void initializeStateBackend(StateBackend* stateBackend) override {
+    keyedBackend_ = stateBackend->createKeyedStateBackend(
+        StateKeySpec({0}, {BIGINT()}), pool_);
+    value_ = keyedBackend_->getOrCreateValueState<VoidNamespace, Value>(
+        ValueStateDescriptor<Value>("value", serializer_, pool_));
+    StatefulOperator::initializeStateBackend(stateBackend);
+  }
+
+  /// Stores 'value' under the key of row 'row' of 'input'.
+  void store(const RowVectorPtr& input, vector_size_t row, int64_t value) {
+    KeySelector selector(keyedBackend_->keySpace(), {0});
+    selector.probe(input);
+    value_->update(
+        selector.keys()[row],
+        VoidNamespace::instance(),
+        std::make_shared<int64_t>(value));
+  }
+
+  // The value under the key of row 0 of 'input', nullopt on a miss.
+  std::optional<int64_t> read(const RowVectorPtr& input) {
+    KeySelector selector(keyedBackend_->keySpace(), {0});
+    selector.probe(input);
+    const auto value =
+        value_->value(selector.keys()[0], VoidNamespace::instance());
+    if (!value.has_value()) {
+      return std::nullopt;
+    }
+    return **value;
+  }
+
+  KeyedStateBackend* backend() const {
+    return keyedBackend_.get();
+  }
+
+ private:
+  memory::MemoryPool* pool_;
+  TypeSerializerPtr serializer_;
+  std::shared_ptr<ValueState> value_;
+};
+
 /// A three-level chain of plain StatefulOperators over spy operators:
 /// root -> middle -> leaf, one spy per level, so the checkpoint walk can be
 /// asserted at every depth.
@@ -139,9 +246,16 @@ class StatefulOperatorCheckpointTest : public exec::test::OperatorTestBase {
     driver_ = exec::Driver::testingCreate();
     driverCtx_ = std::make_unique<exec::DriverCtx>(task_, 0, 0, 0, 0);
     driverCtx_->driver = driver_.get();
+    // A second driver context, so two operators of one plan node id can
+    // coexist in the task: the operator pools are named per driver.
+    driver1_ = exec::Driver::testingCreate();
+    driverCtx1_ = std::make_unique<exec::DriverCtx>(task_, 1, 0, 0, 0);
+    driverCtx1_->driver = driver1_.get();
   }
 
   void TearDown() override {
+    driverCtx1_.reset();
+    driver1_.reset();
     driverCtx_.reset();
     driver_.reset();
     task_.reset();
@@ -175,10 +289,35 @@ class StatefulOperatorCheckpointTest : public exec::test::OperatorTestBase {
     return SpyChain{std::move(root), rootSpyPtr, middleSpyPtr, leafSpyPtr};
   }
 
+  // A keyed spy over the task-level heap state backend, its backend
+  // created and its state registered as the walk's initializeStateBackend()
+  // would.
+  std::unique_ptr<KeyedSpyOperator> makeKeyed(
+      const std::string& planNodeId,
+      exec::DriverCtx* driverCtx = nullptr) {
+    auto keyed = std::make_unique<KeyedSpyOperator>(
+        driverCtx ? driverCtx : driverCtx_.get(), planNodeId, pool());
+    keyed->initializeStateBackend(stateBackend_.get());
+    return keyed;
+  }
+
+  // The one-row input every keyed spy keys on.
+  RowVectorPtr keyedInput() {
+    return makeRowVector({makeFlatVector<int64_t>({391})});
+  }
+
   std::shared_ptr<folly::CPUThreadPoolExecutor> executor_;
   std::shared_ptr<StatefulTask> task_;
   std::shared_ptr<exec::Driver> driver_;
+  std::shared_ptr<exec::Driver> driver1_;
   std::unique_ptr<exec::DriverCtx> driverCtx_;
+  std::unique_ptr<exec::DriverCtx> driverCtx1_;
+  std::unique_ptr<StateBackend> stateBackend_ =
+      std::make_unique<HashMapStateBackend>(
+          std::make_shared<KeyedStateBackendParameters>(
+              StateBackendType::HEAP,
+              "job",
+              "operator"));
 };
 
 TEST_F(StatefulOperatorCheckpointTest, snapshotWalkCollectsEveryOperator) {
@@ -235,6 +374,119 @@ TEST_F(StatefulOperatorCheckpointTest, restoreStillDeliversToEveryOperator) {
   EXPECT_EQ(
       (std::vector<std::string>{"record-1", "record-2"}),
       chain.leafSpy->restoredRecords());
+}
+
+// The owned backend's stream rides the walk as one framed record per
+// snapshot, after the wrapped operator's own records, and a fresh operator
+// of the same id restores it inside the walk's lifecycle pair.
+TEST_F(StatefulOperatorCheckpointTest, keyedStreamRoundTripsThroughTheWalk) {
+  auto keyed = makeKeyed("keyed");
+  keyed->store(keyedInput(), 0, 7);
+
+  const auto records = keyed->snapshotState(1);
+  ASSERT_EQ(2, records.size());
+  EXPECT_EQ("keyed-record", records[0]);
+  EXPECT_EQ(
+      framedRecord("keyed", keyed->backend()->snapshotBytes()), records[1]);
+
+  auto restored = makeKeyed("keyed", driverCtx1_.get());
+  EXPECT_EQ(BackendPhase::kRegistering, restored->backend()->phase());
+  restored->beginRestore();
+  EXPECT_EQ(BackendPhase::kRestoring, restored->backend()->phase());
+  restored->restoreState(records);
+  restored->completeRestore();
+  EXPECT_EQ(BackendPhase::kRunning, restored->backend()->phase());
+  EXPECT_EQ(7, restored->read(keyedInput()));
+  // The wrapped operator still receives the whole broadcast, the framed
+  // record included: the records are opaque to it.
+  EXPECT_EQ(
+      records,
+      dynamic_cast<CheckpointSpyOperator*>(restored->op().get())
+          ->restoredRecords());
+}
+
+// Restore routes by the envelope: records without the magic - other legs'
+// strings, another operator's framed stream - are skipped, never parsed; a
+// record with the magic is ours, and a corrupt one fails loud.
+TEST_F(
+    StatefulOperatorCheckpointTest,
+    restoreSkipsForeignRecordsAndRefusesCorruptOwns) {
+  auto keyed = makeKeyed("keyed");
+  keyed->store(keyedInput(), 0, 7);
+  const auto own = keyed->snapshotState(1)[1];
+
+  auto restored = makeKeyed("keyed", driverCtx1_.get());
+  restored->beginRestore();
+  restored->restoreState(
+      {"plain",
+       "VSK",
+       framedRecord("other", keyed->backend()->snapshotBytes()),
+       own});
+  restored->completeRestore();
+  EXPECT_EQ(7, restored->read(keyedInput()));
+
+  // Ours with an unknown envelope version: refused while routing, before
+  // the backend sees anything.
+  VELOX_ASSERT_THROW(
+      restored->restoreState({framedRecord(kRecordMagic, 2, "keyed", "")}),
+      "envelope version");
+  // Ours and truncated after the version.
+  std::string truncated;
+  CheckpointWriter writer(truncated);
+  writer.writeBytes(kRecordMagic);
+  writer.writeUInt8(1);
+  VELOX_ASSERT_THROW(
+      restored->restoreState({truncated}), "exceeds the remaining");
+  // Ours with trailing bytes after the payload.
+  VELOX_ASSERT_THROW(
+      restored->restoreState({own + "x"}), "trailing bytes after the payload");
+}
+
+// The walk's lifecycle pair reaches every owned backend in the chain, and
+// the backend's phase check refuses a stream handed to it outside the pair
+// - before beginRestore and after completeRestore alike.
+TEST_F(StatefulOperatorCheckpointTest, restoreWalkRunsInsideTheLifecyclePair) {
+  auto root = makeKeyed("root");
+  root->targets().push_back(makeKeyed("leaf", driverCtx1_.get()));
+  auto* leaf = root->targets().back().get();
+  auto* rootBackend = root->ownedKeyedStateBackend();
+  auto* leafBackend = leaf->ownedKeyedStateBackend();
+  // Each backend's own empty stream, framed for its node: a well-formed
+  // record for every backend of the chain.
+  const std::string rootRecord =
+      framedRecord("root", rootBackend->snapshotBytes());
+  const std::string leafRecord =
+      framedRecord("leaf", leafBackend->snapshotBytes());
+
+  // Outside the pair: refused, before the first beginRestore.
+  VELOX_ASSERT_THROW(
+      root->restoreState({rootRecord}), "can only restore between");
+  EXPECT_EQ(BackendPhase::kRegistering, rootBackend->phase());
+
+  root->beginRestore();
+  EXPECT_EQ(BackendPhase::kRestoring, rootBackend->phase());
+  EXPECT_EQ(BackendPhase::kRestoring, leafBackend->phase());
+  // Inside the pair, each backend takes its own record only.
+  root->restoreState({leafRecord, rootRecord});
+  root->completeRestore();
+  EXPECT_EQ(BackendPhase::kRunning, rootBackend->phase());
+  EXPECT_EQ(BackendPhase::kRunning, leafBackend->phase());
+
+  // Outside the pair again: refused, after completeRestore.
+  VELOX_ASSERT_THROW(
+      root->restoreState({rootRecord}), "can only restore between");
+}
+
+// close() releases the owned backend first and is idempotent, as the
+// destructor path relies on.
+TEST_F(StatefulOperatorCheckpointTest, closeReleasesTheOwnedKeyedBackend) {
+  auto keyed = makeKeyed("keyed");
+  EXPECT_EQ(BackendPhase::kRegistering, keyed->backend()->phase());
+  auto* backend = keyed->backend();
+  keyed->close();
+  EXPECT_EQ(BackendPhase::kClosed, backend->phase());
+  keyed->close();
+  EXPECT_EQ(BackendPhase::kClosed, backend->phase());
 }
 
 } // namespace

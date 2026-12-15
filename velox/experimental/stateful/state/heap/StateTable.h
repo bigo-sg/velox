@@ -19,7 +19,7 @@
 #include <vector>
 
 #include "velox/common/base/Exceptions.h"
-#include "velox/experimental/stateful/state/StateMap.h"
+#include "velox/experimental/stateful/state/heap/StateMap.h"
 
 namespace facebook::velox::stateful {
 
@@ -28,12 +28,13 @@ namespace facebook::velox::stateful {
 /// and the bucket index is key.keyGroup() - startKeyGroup, so the bucket
 /// index is the key group and snapshotting can stream bucket by bucket
 /// without recomputing hashes. Layer 2 is a StateMap keyed by the composite
-/// (K, N). All StateMaps are created eagerly at construction, as in Flink
-/// org.apache.flink.runtime.state.heap.StateTable.
-/// @param <K> type of key, a StateKey subclass
-/// @param <N> type of namespace, a Namespace subclass
+/// (key, namespace), with the namespace erased to the Namespace contract. All
+/// StateMaps are created eagerly at construction, as in Flink
+/// org.apache.flink.runtime.state.heap.StateTable. Keys are StateKeyHandles of
+/// the backend's key space; the bucket index comes from the key's cached
+/// key group.
 /// @param <S> type of state, a nullable pointer type (miss is nullptr)
-template <typename K, typename N, typename S>
+template <typename S>
 class StateTable {
  public:
   /// 'observer', when set, is notified of every entry existence change in
@@ -42,7 +43,7 @@ class StateTable {
   StateTable(
       uint32_t startKeyGroup,
       uint32_t numKeyGroups,
-      KeyRowLifecycleObserver<K>* observer = nullptr)
+      KeyRowLifecycleObserver* observer = nullptr)
       : startKeyGroup_(startKeyGroup), buckets_(numKeyGroups) {
     VELOX_CHECK(numKeyGroups > 0, "numKeyGroups must be greater than 0");
     for (auto& bucket : buckets_) {
@@ -51,15 +52,24 @@ class StateTable {
   }
 
   /// Returns the state for (key, ns) or nullptr on a miss.
-  S get(const K& key, const N& ns) {
+  S get(const StateKeyHandle& key, const Namespace& ns) {
     return bucket(key).get(key, ns);
   }
 
-  void put(const K& key, const N& ns, S state) {
+  void put(const StateKeyHandle& key, const Namespace& ns, S state) {
     bucket(key).put(key, ns, state);
   }
 
-  void remove(const K& key, const N& ns) {
+  /// Same, with the caller's clone of the namespace: the new entry stores
+  /// it instead of cloning (see StateMap::put).
+  void put(
+      const StateKeyHandle& key,
+      std::shared_ptr<const Namespace> nsPtr,
+      S state) {
+    bucket(key).put(key, std::move(nsPtr), std::move(state));
+  }
+
+  void remove(const StateKeyHandle& key, const Namespace& ns) {
     bucket(key).remove(key, ns);
   }
 
@@ -90,7 +100,7 @@ class StateTable {
 
   /// Returns the StateMap of one key group; the snapshot path streams
   /// bucket by bucket. 'keyGroup' must be inside the sub-range.
-  StateMap<K, N, S>& stateMapForKeyGroup(uint32_t keyGroup) {
+  StateMap<S>& stateMapForKeyGroup(uint32_t keyGroup) {
     VELOX_CHECK(
         keyGroup >= startKeyGroup_ &&
             keyGroup < startKeyGroup_ + buckets_.size(),
@@ -102,11 +112,11 @@ class StateTable {
   }
 
  private:
-  StateMap<K, N, S>& bucket(const K& key) {
+  StateMap<S>& bucket(const StateKeyHandle& key) {
     return stateMapForKeyGroup(static_cast<uint32_t>(key.keyGroup()));
   }
 
   const uint32_t startKeyGroup_;
-  std::vector<StateMap<K, N, S>> buckets_;
+  std::vector<StateMap<S>> buckets_;
 };
 } // namespace facebook::velox::stateful

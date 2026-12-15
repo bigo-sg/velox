@@ -138,6 +138,60 @@ class AggregatingStateDescriptor : public StateDescriptor {
     return mergeRow_;
   }
 
+  /// Declares the operator's own plain fixed-width columns, appended after
+  /// the accumulators in every state row (the container's dependent
+  /// columns): the operator reads and writes them through
+  /// AggregatingState::readOperatorColumn / writeOperatorColumn, the state
+  /// initializes them with 'initialValues' at row materialization and
+  /// carries them through snapshot / restore as raw fixed-width frames.
+  /// They never reach the user output. Not wrapped into an Aggregate: an
+  /// operator's bookkeeping (a record count, for instance) is not a user
+  /// aggregate and must not depend on any aggregate function. BIGINT
+  /// columns only for now; the check fails loud here, at declaration.
+  AggregatingStateDescriptor& setOperatorColumns(
+      std::vector<TypePtr> types,
+      std::vector<int64_t> initialValues) {
+    VELOX_CHECK_EQ(
+        types.size(),
+        initialValues.size(),
+        "AggregatingStateDescriptor needs one initial value per operator column");
+    for (const auto& type : types) {
+      VELOX_CHECK(
+          type->kind() == TypeKind::BIGINT,
+          "Operator columns support BIGINT only for now, got {}",
+          type->toString());
+    }
+    operatorColumnTypes_ = std::move(types);
+    operatorColumnInitialValues_ = std::move(initialValues);
+    return *this;
+  }
+
+  const std::vector<TypePtr>& operatorColumnTypes() const {
+    return operatorColumnTypes_;
+  }
+
+  const std::vector<int64_t>& operatorColumnInitialValues() const {
+    return operatorColumnInitialValues_;
+  }
+
+  /// The operator columns' part of the state's value schema id: empty when
+  /// none are declared, else "+dependent:" and the column types in order,
+  /// so a stream written without them (or with another layout) is rejected
+  /// at restore instead of being read as zeros.
+  std::string operatorColumnsSchemaId() const {
+    if (operatorColumnTypes_.empty()) {
+      return "";
+    }
+    std::string schema = "+dependent:";
+    for (const auto& type : operatorColumnTypes_) {
+      if (schema.back() != ':') {
+        schema += ",";
+      }
+      schema += type->kindName();
+    }
+    return schema;
+  }
+
  private:
   // Non-owning: each entry's closures capture the operator's raw Aggregate
   // pointers. The Aggregate objects must outlive every state handle created
@@ -152,6 +206,10 @@ class AggregatingStateDescriptor : public StateDescriptor {
   const std::vector<exec::Accumulator> accumulators_;
   const InitRowsCallback initializeRows_;
   const MergeRowCallback mergeRow_;
+  // The operator's own columns (see setOperatorColumns); empty unless
+  // declared.
+  std::vector<TypePtr> operatorColumnTypes_;
+  std::vector<int64_t> operatorColumnInitialValues_;
 };
 
 // Descriptor of a ValueState: the value type V is serialized with

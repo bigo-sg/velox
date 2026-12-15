@@ -40,14 +40,14 @@ RowTimeDeduplicateRanker::RowTimeDeduplicateRanker(
       generateInsert_(generateInsert),
       keepLastRow_(keepLastRow) {}
 
-void RowTimeDeduplicateRanker::open(StreamOperatorStateHandler* stateHandler) {
+void RowTimeDeduplicateRanker::open(KeyedStateBackend* keyedStateBackend) {
   StateDescriptor stateDesc("deduplicate-state");
   // TODO: support ttl
   // StateTtlConfig ttlConfig = createTtlConfig(stateRetentionTime);
   // if (ttlConfig.isEnabled()) {
   //    stateDesc.enableTimeToLive(ttlConfig);
   // }
-  state_ = stateHandler->getValueState(stateDesc);
+  state_ = keyedStateBackend->getOrCreateValueState(stateDesc);
 }
 
 RowVectorPtr RowTimeDeduplicateRanker::processElements(

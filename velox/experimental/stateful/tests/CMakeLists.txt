@@ -177,12 +177,12 @@ target_link_libraries(
   GTest::gtest
   GTest::gtest_main)
 
-add_executable(velox_stateful_state_key_test StateKeyTest.cpp)
+add_executable(velox_stateful_state_key_serializer_test StateKeySerializerTest.cpp)
 
-add_test(velox_stateful_state_key_test velox_stateful_state_key_test)
+add_test(velox_stateful_state_key_serializer_test velox_stateful_state_key_serializer_test)
 
 target_link_libraries(
-  velox_stateful_state_key_test
+  velox_stateful_state_key_serializer_test
   velox_stateful_exec
   velox_stateful_agg
   velox_stateful_join

@@ -23,8 +23,8 @@
 #include "rocksdb/slice.h"
 #include "velox/common/memory/MemoryPool.h"
 #include "velox/experimental/stateful/TypeSerializer.h"
-#include "velox/experimental/stateful/state/SerializedCompositeKeyBuilder.h"
 #include "velox/experimental/stateful/state/State.h"
+#include "velox/experimental/stateful/state/rocksdb/SerializedCompositeKeyBuilder.h"
 #include "velox/vector/ComplexVector.h"
 
 namespace facebook::velox::stateful {
