@@ -16,7 +16,9 @@
 #pragma once
 #include <cstdint>
 
+#include "velox/core/QueryConfig.h"
 #include "velox/functions/Macros.h"
+#include "velox/functions/flinksql/SessionTimeZone.h"
 #include "velox/functions/lib/TimeUtils.h"
 
 #include <algorithm>
@@ -24,9 +26,19 @@
 
 namespace facebook::velox::stateful::udf {
 
-template <typename T>
-struct ExtractFunction {
+template <typename T, bool LocalZoned>
+struct ExtractFunctionImpl {
   VELOX_DEFINE_FUNCTION_TYPES(T);
+
+  FOLLY_ALWAYS_INLINE void initialize(
+      const std::vector<TypePtr>& /*inputTypes*/,
+      const core::QueryConfig& config,
+      const arg_type<Varchar>* /*field*/,
+      const arg_type<Timestamp>* /*timestamp*/) {
+    if constexpr (LocalZoned) {
+      timeZone_ = functions::flinksql::detail::getSessionTimeZone(config);
+    }
+  }
 
   FOLLY_ALWAYS_INLINE bool call(
       int64_t& result,
@@ -36,8 +48,14 @@ struct ExtractFunction {
     std::transform(
         fieldLower.begin(), fieldLower.end(), fieldLower.begin(), ::tolower);
 
-    // TODO: maybe should support timezone
-    time_t time = timestamp.getSeconds();
+    Timestamp value(timestamp);
+    if constexpr (LocalZoned) {
+      if (timeZone_ != nullptr) {
+        value.toTimezone(*timeZone_);
+      }
+    }
+    const uint64_t nanos = value.getNanos();
+    time_t time = value.getSeconds();
     struct tm timeInfo;
     gmtime_r(&time, &timeInfo);
 
@@ -56,6 +74,12 @@ struct ExtractFunction {
       result = timeInfo.tm_min;
     } else if (fieldLower == "second") {
       result = timeInfo.tm_sec;
+    } else if (fieldLower == "millisecond") {
+      result = nanos / 1'000'000;
+    } else if (fieldLower == "microsecond") {
+      result = nanos / 1'000;
+    } else if (fieldLower == "nanosecond") {
+      result = nanos;
     } else if (fieldLower == "day_of_week" || fieldLower == "dow") {
       // Flink DAYOFWEEK: Sun=1..Sat=7. tm_wday is Sun=0..Sat=6 so shift +1.
       result = timeInfo.tm_wday + 1;
@@ -65,7 +89,7 @@ struct ExtractFunction {
     } else if (fieldLower == "day_of_year" || fieldLower == "doy") {
       result = timeInfo.tm_yday + 1;
     } else if (fieldLower == "week" || fieldLower == "week_of_year") {
-      result = functions::getWeek(timestamp, nullptr, false);
+      result = functions::getWeek(value, nullptr, false);
     } else {
       return false;
     }
@@ -78,6 +102,15 @@ struct ExtractFunction {
       const arg_type<Date>& date) {
     return call(result, field, Timestamp::fromDate(date));
   }
+
+ private:
+  const tz::TimeZone* timeZone_{nullptr};
 };
+
+template <typename T>
+using ExtractFunction = ExtractFunctionImpl<T, false>;
+
+template <typename T>
+using ExtractLtzFunction = ExtractFunctionImpl<T, true>;
 
 } // namespace facebook::velox::stateful::udf

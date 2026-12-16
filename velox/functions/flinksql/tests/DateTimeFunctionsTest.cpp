@@ -71,6 +71,22 @@ TEST_F(DateTimeFunctionsTest, fromUnixtimeDefaultFormat) {
   EXPECT_EQ("9999-12-31 23:59:59", fromUnixtime(253402300799));
 }
 
+TEST_F(DateTimeFunctionsTest, fromUnixtimeOutOfRangeWrapsLikeFlink) {
+  // Flink's `unixtime * 1000` overflows silently: the extremes wrap to -1000 ms
+  // and 0 ms instead of failing the job.
+  setSessionTimezone("UTC");
+  EXPECT_EQ(
+      "1969-12-31 23:59:59", fromUnixtime(std::numeric_limits<int64_t>::max()));
+  EXPECT_EQ(
+      "1970-01-01 00:00:00", fromUnixtime(std::numeric_limits<int64_t>::min()));
+  EXPECT_EQ(
+      "", fromUnixtime(std::numeric_limits<int64_t>::max(), std::string("")));
+
+  setSessionTimezone("Asia/Shanghai");
+  EXPECT_EQ(
+      "1970-01-01 07:59:59", fromUnixtime(std::numeric_limits<int64_t>::max()));
+}
+
 TEST_F(DateTimeFunctionsTest, fromUnixtimeSessionTimezone) {
   setSessionTimezone("Asia/Shanghai");
   EXPECT_EQ("2025-10-09 16:53:20", fromUnixtime(1760000000));

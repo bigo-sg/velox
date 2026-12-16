@@ -119,6 +119,50 @@ TEST_F(StringFormatterTest, testRowFormatterToString) {
   ASSERT_TRUE(ssPrefix.str() == "-U[99, +I[1, 2], null]");
 }
 
+TEST_F(StringFormatterTest, testFlinkTimestampToString) {
+  // A TIMESTAMP renders as java.time.LocalDateTime.toString(): seconds are
+  // kept unless they and the fraction are zero, the fraction is as short as
+  // 3/6/9 digits allow; a TIMESTAMP WITH LOCAL TIME ZONE renders as
+  // java.time.Instant.toString() in UTC.
+  auto rowType = ROW(
+      {{"ts", FLINK_TIMESTAMP(6)},
+       {"ltz", FLINK_TIMESTAMP_LTZ(3)},
+       {"plain", TIMESTAMP()}});
+  auto formatter = createFormatter(rowType, tz::locateZone("UTC"));
+  std::vector<VectorPtr> children;
+  for (int i = 0; i < 3; ++i) {
+    children.push_back(BaseVector::create<FlatVector<Timestamp>>(
+        rowType->childAt(i), 5, memoryPool.get()));
+  }
+  const Timestamp values[5] = {
+      Timestamp(1704170096, 123456789), // 2024-01-02 04:34:56.123456789
+      Timestamp(1704170096, 120000000), // 2024-01-02 04:34:56.120
+      Timestamp(1704170096, 0), // 2024-01-02 04:34:56
+      Timestamp(1704170100, 0), // 2024-01-02 04:35:00
+      Timestamp(1704170100, 500000000), // 2024-01-02 04:35:00.500
+  };
+  for (int i = 0; i < 3; ++i) {
+    auto flat = children[i]->asFlatVector<Timestamp>();
+    for (int j = 0; j < 5; ++j) {
+      flat->set(j, values[j]);
+    }
+  }
+  auto row = std::make_shared<RowVector>(
+      memoryPool.get(), rowType, /*nulls=*/nullptr, 5, children);
+  const std::string expected[5] = {
+      "+I[2024-01-02T04:34:56.123456789, 2024-01-02T04:34:56.123456789Z, 2024-01-02T04:34:56.123456789]",
+      "+I[2024-01-02T04:34:56.120, 2024-01-02T04:34:56.120Z, 2024-01-02T04:34:56.120]",
+      "+I[2024-01-02T04:34:56, 2024-01-02T04:34:56Z, 2024-01-02T04:34:56]",
+      "+I[2024-01-02T04:35, 2024-01-02T04:35:00Z, 2024-01-02T04:35]",
+      "+I[2024-01-02T04:35:00.500, 2024-01-02T04:35:00.500Z, 2024-01-02T04:35:00.500]",
+  };
+  for (int j = 0; j < 5; ++j) {
+    std::stringstream ss;
+    formatter->toString(row, rowType, j, ss);
+    ASSERT_EQ(expected[j], ss.str()) << "row " << j;
+  }
+}
+
 TEST_F(StringFormatterTest, testDoubleFormatterToString) {
   // The print connector must render doubles like Java's Double.toString so
   // dual-run comparisons stay exact. The old `ss << t` path kept only 6

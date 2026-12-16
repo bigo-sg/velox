@@ -22,6 +22,9 @@
 #include <folly/Try.h>
 #include <charconv>
 #include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <ctime>
 #include <memory>
 #include <string>
@@ -80,6 +83,84 @@ inline std::string javaFloatingPointToString(T t) {
   }
   const int exp = std::stoi(s.substr(epos + 1));
   return mantissa + "E" + std::to_string(exp);
+}
+
+/// Renders a timestamp the way Flink's print sink does: a TIMESTAMP as
+/// java.time.LocalDateTime.toString() (ISO date, 'T', HH:mm, seconds unless
+/// they and the fraction are zero, the fraction as 3, 6 or 9 digits), a
+/// TIMESTAMP WITH LOCAL TIME ZONE as java.time.Instant.toString() (UTC,
+/// seconds always, a trailing 'Z').
+inline void flinkTimestampToString(
+    const Timestamp& timestamp,
+    bool localZoned,
+    std::stringstream& ss) {
+  std::tm dateTime{};
+  VELOX_CHECK(Timestamp::epochToCalendarUtc(timestamp.getSeconds(), dateTime));
+  const int32_t year = dateTime.tm_year + 1900;
+  char buffer[32];
+  size_t n = 0;
+  if (year >= 0 && year <= 9999) {
+    buffer[n++] = '0' + (year / 1000) % 10;
+    buffer[n++] = '0' + (year / 100) % 10;
+    buffer[n++] = '0' + (year / 10) % 10;
+    buffer[n++] = '0' + year % 10;
+  } else {
+    const int32_t absYear = std::abs(year);
+    buffer[n++] = year < 0 ? '-' : '+';
+    if (absYear < 1000) {
+      buffer[n++] = '0';
+    }
+    if (absYear < 100) {
+      buffer[n++] = '0';
+    }
+    if (absYear < 10) {
+      buffer[n++] = '0';
+    }
+    n += snprintf(buffer + n, sizeof(buffer) - n, "%d", absYear);
+  }
+  ss.write(buffer, n);
+  char rest[32];
+  n = 0;
+  rest[n++] = '-';
+  rest[n++] = '0' + (dateTime.tm_mon + 1) / 10;
+  rest[n++] = '0' + (dateTime.tm_mon + 1) % 10;
+  rest[n++] = '-';
+  rest[n++] = '0' + dateTime.tm_mday / 10;
+  rest[n++] = '0' + dateTime.tm_mday % 10;
+  rest[n++] = 'T';
+  rest[n++] = '0' + dateTime.tm_hour / 10;
+  rest[n++] = '0' + dateTime.tm_hour % 10;
+  rest[n++] = ':';
+  rest[n++] = '0' + dateTime.tm_min / 10;
+  rest[n++] = '0' + dateTime.tm_min % 10;
+  const uint64_t nanos = timestamp.getNanos();
+  if (localZoned || dateTime.tm_sec != 0 || nanos != 0) {
+    rest[n++] = ':';
+    rest[n++] = '0' + dateTime.tm_sec / 10;
+    rest[n++] = '0' + dateTime.tm_sec % 10;
+  }
+  if (nanos != 0) {
+    int digits = 9;
+    if (nanos % 1'000'000 == 0) {
+      digits = 3;
+    } else if (nanos % 1'000 == 0) {
+      digits = 6;
+    }
+    rest[n++] = '.';
+    uint64_t value = nanos;
+    for (int i = digits; i < 9; ++i) {
+      value /= 10;
+    }
+    for (int i = 0; i < digits; ++i) {
+      rest[n + digits - 1 - i] = '0' + value % 10;
+      value /= 10;
+    }
+    n += digits;
+  }
+  if (localZoned) {
+    rest[n++] = 'Z';
+  }
+  ss.write(rest, n);
 }
 
 struct StringFormatter {
@@ -164,6 +245,11 @@ struct DefaultFormatter : public StringFormatter {
         } else if (std::is_same_v<T, int64_t>) {
           ss << static_cast<int64_t>(val);
         }
+      } else if constexpr (std::is_same_v<T, Timestamp>) {
+        const auto flinkType =
+            std::dynamic_pointer_cast<const FlinkTimestampType>(type);
+        flinkTimestampToString(
+            val, flinkType != nullptr && flinkType->localZoned(), ss);
       } else {
         toString(val, ss);
       }
