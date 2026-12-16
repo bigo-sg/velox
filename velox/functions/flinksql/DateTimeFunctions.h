@@ -543,7 +543,12 @@ struct FromUnixtimeFunction {
 
  protected:
   void formatSeconds(out_type<Varchar>& result, const int64_t second) {
-    const Timestamp timestamp{second, 0};
+    // Flink computes `unixtime * 1000` in a long before formatting: an input
+    // beyond the millisecond range wraps around instead of failing.
+    const int64_t millis =
+        static_cast<int64_t>(static_cast<uint64_t>(second) * 1000ULL);
+    // fromMillis floors, as the wrapped java.util.Date does.
+    const Timestamp timestamp = Timestamp::fromMillis(millis);
     result.reserve(maxResultSize_);
     const int32_t resultSize = formatter_->format(
         timestamp, sessionTimeZone_, maxResultSize_, result.data(), true);
@@ -836,7 +841,29 @@ struct ToDateWithFormatFunction {
 // flinkParseTimestampWithFormat: LENIENT_SIMPLE engine wrapper with the three
 // to_timestamp deltas (no toGMT / build failure -> NULL / full Timestamp at
 // millisecond precision); every failure path -> NULL (no job failure).
-std::optional<Timestamp> flinkParseTimestamp(std::string_view s);
+std::optional<Timestamp> flinkParseTimestamp(
+    std::string_view s,
+    int precision = 3);
+
+// Floors the fraction to `precision` digits (Flink's
+// DateTimeUtils.truncate / fromTemporalAccessor precision handling).
+inline uint64_t truncateNanos(uint64_t nanos, int precision) {
+  static constexpr uint64_t kPow10[10] = {
+      1,
+      10,
+      100,
+      1'000,
+      10'000,
+      100'000,
+      1'000'000,
+      10'000'000,
+      100'000'000,
+      1'000'000'000};
+  VELOX_USER_CHECK_GE(precision, 0);
+  VELOX_USER_CHECK_LE(precision, 9);
+  const uint64_t divisor = kPow10[9 - precision];
+  return nanos / divisor * divisor;
+}
 std::optional<Timestamp> flinkParseTimestampWithFormat(
     std::string_view s,
     std::string_view format);

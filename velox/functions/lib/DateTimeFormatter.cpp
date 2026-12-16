@@ -16,6 +16,7 @@
 
 #include "velox/functions/lib/DateTimeFormatter.h"
 #include <folly/String.h>
+#include <algorithm>
 #include <charconv>
 #include <cstring>
 #include "velox/common/base/CountBits.h"
@@ -625,6 +626,19 @@ int64_t parseHalfDayOfDay(const char* cur, const char* end, Date& date) {
   } else {
     return -1;
   }
+}
+
+std::string formatFractionOfNanos(uint64_t nanos, size_t minRepresentDigits) {
+  std::string toAdd(9, '0');
+  for (int i = 8; i >= 0; --i) {
+    toAdd[i] = '0' + nanos % 10;
+    nanos /= 10;
+  }
+  toAdd.resize(std::min<size_t>(minRepresentDigits, 9));
+  if (minRepresentDigits > 9) {
+    toAdd.append(minRepresentDigits - 9, '0');
+  }
+  return toAdd;
 }
 
 std::string formatFractionOfSecond(
@@ -1468,9 +1482,12 @@ int32_t DateTimeFormatter::format(
           break;
 
         case DateTimeFormatSpecifier::FRACTION_OF_SECOND: {
-          const auto& piece = formatFractionOfSecond(
-              durationInTheDay.subseconds().count(),
-              token.pattern.minRepresentDigits);
+          const std::string piece = nanosFraction_
+              ? formatFractionOfNanos(
+                    t.getNanos(), token.pattern.minRepresentDigits)
+              : formatFractionOfSecond(
+                    durationInTheDay.subseconds().count(),
+                    token.pattern.minRepresentDigits);
           std::memcpy(result, piece.data(), piece.length());
           result += piece.length();
         } break;
@@ -1818,6 +1835,12 @@ Expected<std::shared_ptr<DateTimeFormatter>> buildMysqlDateTimeFormatter(
 
 Expected<std::shared_ptr<DateTimeFormatter>> buildJodaDateTimeFormatter(
     const std::string_view& format) {
+  return buildJodaDateTimeFormatter(format, /*nanosFraction=*/false);
+}
+
+Expected<std::shared_ptr<DateTimeFormatter>> buildJodaDateTimeFormatter(
+    const std::string_view& format,
+    bool nanosFraction) {
   if (format.empty()) {
     if (threadSkipErrorDetails()) {
       return folly::makeUnexpected(Status::UserError());
@@ -1946,7 +1969,9 @@ Expected<std::shared_ptr<DateTimeFormatter>> buildJodaDateTimeFormatter(
       }
     }
   }
-  return builder.setType(DateTimeFormatterType::JODA).build();
+  return builder.setType(DateTimeFormatterType::JODA)
+      .setNanosFraction(nanosFraction)
+      .build();
 }
 
 Expected<std::shared_ptr<DateTimeFormatter>> buildSimpleDateTimeFormatter(

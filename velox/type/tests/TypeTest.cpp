@@ -36,6 +36,65 @@ void testTypeSerde(const TypePtr& type) {
 }
 } // namespace
 
+TEST(TypeTest, flinkTimestampSerde) {
+  Type::registerSerDe();
+
+  auto timestamp =
+      velox::ISerializable::deserialize<Type>(folly::dynamic::object(
+          "name", "Type")("type", "FLINK_TIMESTAMP")("precision", 3));
+  ASSERT_EQ(timestamp->kind(), TypeKind::TIMESTAMP);
+  ASSERT_STREQ(timestamp->name(), "TIMESTAMP");
+  ASSERT_EQ(timestamp->toString(), "TIMESTAMP(3)");
+  ASSERT_EQ(timestamp->serialize()["precision"].asInt(), 3);
+  ASSERT_FALSE(timestamp->serialize()["localZoned"].asBool());
+
+  auto timestampLtz =
+      velox::ISerializable::deserialize<Type>(folly::dynamic::object(
+          "name", "Type")("type", "FLINK_TIMESTAMP_LTZ")("precision", 9));
+  ASSERT_EQ(timestampLtz->kind(), TypeKind::TIMESTAMP);
+  ASSERT_STREQ(timestampLtz->name(), "TIMESTAMP");
+  ASSERT_EQ(timestampLtz->toString(), "TIMESTAMP_LTZ(9)");
+  ASSERT_EQ(timestampLtz->serialize()["precision"].asInt(), 9);
+  ASSERT_TRUE(timestampLtz->serialize()["localZoned"].asBool());
+
+  // The same metadata written by FlinkTimestampType::serialize().
+  ASSERT_EQ(
+      timestamp->toString(),
+      velox::ISerializable::deserialize<Type>(timestamp->serialize())
+          ->toString());
+  ASSERT_EQ(
+      timestampLtz->toString(),
+      velox::ISerializable::deserialize<Type>(timestampLtz->serialize())
+          ->toString());
+
+  // The Flink metadata does not take part in type equivalence, which the
+  // function-signature matching relies on.
+  ASSERT_TRUE(timestamp->equivalent(*TIMESTAMP()));
+  ASSERT_TRUE(TIMESTAMP()->equivalent(*timestamp));
+  ASSERT_TRUE(timestamp->equivalent(*timestampLtz));
+  ASSERT_TRUE(timestamp->equivalent(*FLINK_TIMESTAMP(6)));
+
+  // It does take part in type identity.
+  ASSERT_NE(*timestamp, *TIMESTAMP());
+  ASSERT_NE(*TIMESTAMP(), *timestamp);
+  ASSERT_NE(*timestamp, *timestampLtz);
+  ASSERT_NE(*timestamp, *FLINK_TIMESTAMP(6));
+  ASSERT_EQ(*timestamp, *FLINK_TIMESTAMP(3));
+  ASSERT_NE(*timestampLtz, *FLINK_TIMESTAMP(9));
+  ASSERT_EQ(*timestampLtz, *FLINK_TIMESTAMP_LTZ(9));
+
+  auto timestampCopy = std::dynamic_pointer_cast<const FlinkTimestampType>(
+      velox::ISerializable::deserialize<Type>(timestamp->serialize()));
+  ASSERT_EQ(timestampCopy->toString(), "TIMESTAMP(3)");
+  ASSERT_EQ(timestampCopy->precision(), 3);
+  ASSERT_FALSE(timestampCopy->localZoned());
+
+  auto timestampLtzCopy = std::dynamic_pointer_cast<const FlinkTimestampType>(
+      velox::ISerializable::deserialize<Type>(timestampLtz->serialize()));
+  ASSERT_EQ(timestampLtzCopy->precision(), 9);
+  ASSERT_TRUE(timestampLtzCopy->localZoned());
+}
+
 TEST(TypeTest, constructorThrow) {
   EXPECT_NO_THROW(RowType({"a", "b"}, {VARCHAR(), INTEGER()}));
 
