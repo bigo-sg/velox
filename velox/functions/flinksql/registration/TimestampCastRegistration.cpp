@@ -27,8 +27,6 @@ void registerTimestampCastFunctions(const std::string& prefix) {
       {prefix + "timestamp_to_string"});
   registerFunction<StringToTimestampFunction, Timestamp, Varchar>(
       {prefix + "string_to_timestamp"});
-  registerFunction<StringToTimestampLtzFunction, Timestamp, Varchar>(
-      {prefix + "string_to_timestamp_ltz"});
   registerFunction<TruncateTimestampFunction, Timestamp, Timestamp, int64_t>(
       {prefix + "truncate_timestamp"});
   registerFunction<TimestampToLtzFunction, Timestamp, Timestamp>(
@@ -39,8 +37,6 @@ void registerTimestampCastFunctions(const std::string& prefix) {
       {prefix + "timestamp_to_date"});
   registerFunction<DateToTimestampFunction, Timestamp, Date>(
       {prefix + "date_to_timestamp"});
-  registerFunction<DateToTimestampLtzFunction, Timestamp, Date>(
-      {prefix + "date_to_timestamp_ltz"});
 }
 
 } // namespace facebook::velox::functions::flinksql
