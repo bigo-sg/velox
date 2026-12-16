@@ -103,6 +103,45 @@ inline Timestamp wallClockToInstant(
       wallClock.getNanos());
 }
 
+// Flink's DateTimeUtils.truncate, used by the casts to a lower precision: the
+// fraction is untouched when the nanos printed without padding have at most
+// `precision` digits (so 1 nano survives a cast to TIMESTAMP(6)), otherwise
+// the last digits are zeroed.
+constexpr int64_t kPow10[10] = {
+    1,
+    10,
+    100,
+    1'000,
+    10'000,
+    100'000,
+    1'000'000,
+    10'000'000,
+    100'000'000,
+    1'000'000'000};
+
+inline int64_t zeroLastDigits(int64_t value, int digits) {
+  const int64_t divisor = kPow10[digits];
+  return value / divisor * divisor;
+}
+
+inline Timestamp truncateLikeFlink(const Timestamp& timestamp, int precision) {
+  const uint64_t nanos = timestamp.getNanos();
+  if (std::to_string(nanos).size() <= precision) {
+    return timestamp;
+  }
+  if (precision > 3) {
+    const uint64_t nanoOfMillisecond = nanos % 1'000'000;
+    return Timestamp(
+        timestamp.getSeconds(),
+        nanos - nanoOfMillisecond +
+            zeroLastDigits(nanoOfMillisecond, 9 - precision));
+  }
+  const int64_t millis =
+      timestamp.getSeconds() * 1'000 + static_cast<int64_t>(nanos / 1'000'000);
+  const int64_t truncated = zeroLastDigits(millis, 3 - precision);
+  return Timestamp(truncated / 1'000, (truncated % 1'000) * 1'000'000);
+}
+
 } // namespace detail
 
 // Flink's CAST(... AS STRING) over a Flink timestamp type: the wall clock of a
@@ -178,9 +217,7 @@ struct TruncateTimestampFunction {
       out_type<Timestamp>& result,
       const arg_type<Timestamp>& timestamp,
       int64_t /*precision*/) {
-    result = Timestamp(
-        timestamp.getSeconds(),
-        truncateNanos(timestamp.getNanos(), precision_));
+    result = detail::truncateLikeFlink(timestamp, precision_);
     return true;
   }
 

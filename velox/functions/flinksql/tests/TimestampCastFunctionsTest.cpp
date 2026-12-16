@@ -144,6 +144,29 @@ TEST_F(TimestampCastFunctionsTest, TruncateTimestampFloorsTheFraction) {
           "truncate_timestamp(c0, 0)", kTs(), FLINK_TIMESTAMP(9)));
 }
 
+TEST_F(TimestampCastFunctionsTest, TruncateFollowsFlinksDigitRule) {
+  // Flink keeps the fraction when the nanos printed without padding have at
+  // most the target precision digits, however small the value is.
+  EXPECT_EQ(
+      Timestamp(1704170096, 1),
+      evaluateTimestamp(
+          "truncate_timestamp(c0, 6)",
+          Timestamp(1704170096, 1),
+          FLINK_TIMESTAMP(9)));
+  EXPECT_EQ(
+      Timestamp(1704170096, 123456000),
+      evaluateTimestamp(
+          "truncate_timestamp(c0, 6)",
+          Timestamp(1704170096, 123456789),
+          FLINK_TIMESTAMP(9)));
+  EXPECT_EQ(
+      Timestamp(1704170096, 0),
+      evaluateTimestamp(
+          "truncate_timestamp(c0, 3)",
+          Timestamp(1704170096, 1234),
+          FLINK_TIMESTAMP(9)));
+}
+
 TEST_F(TimestampCastFunctionsTest, KindConversionUsesSessionTimezone) {
   setSessionTimezone("Asia/Shanghai");
 
