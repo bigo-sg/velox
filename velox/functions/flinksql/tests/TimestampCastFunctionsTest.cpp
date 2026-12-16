@@ -34,10 +34,10 @@ class TimestampCastFunctionsTest : public FlinkFunctionBaseTest {
 
   std::optional<Timestamp> toTimestamp(
       const std::string& s,
-      const std::string& fn) {
+      const std::string& expr) {
     auto input =
         makeRowVector({makeNullableFlatVector<std::string>({s}, VARCHAR())});
-    auto result = evaluate(fn + "(c0)", input);
+    auto result = evaluate(expr, input);
     if (result->isNullAt(0)) {
       return std::nullopt;
     }
@@ -170,9 +170,12 @@ TEST_F(TimestampCastFunctionsTest, StringToTimestampLtzUsesSessionTimezone) {
   setSessionTimezone("Asia/Shanghai");
 
   // The wall clock is a Shanghai local time: 12:34:56 there is 04:34:56 UTC.
+  // A TIMESTAMP_LTZ target is the kind conversion of the parsed wall clock.
   EXPECT_EQ(
       Timestamp(1704170096, 0),
-      toTimestamp("2024-01-02 12:34:56", "string_to_timestamp_ltz"));
+      toTimestamp(
+          "2024-01-02 12:34:56",
+          "timestamp_to_ltz(string_to_timestamp(c0, 3))"));
 }
 
 TEST_F(TimestampCastFunctionsTest, TruncateTimestampFloorsTheFraction) {
@@ -249,7 +252,7 @@ TEST_F(TimestampCastFunctionsTest, DateToTimestampUsesTheTargetKind) {
           ->valueAt(0));
   EXPECT_EQ(
       Timestamp(1704124800, 0),
-      evaluate("date_to_timestamp_ltz(c0)", input)
+      evaluate("timestamp_to_ltz(date_to_timestamp(c0))", input)
           ->asFlatVector<Timestamp>()
           ->valueAt(0));
 }
@@ -267,7 +270,9 @@ TEST_F(TimestampCastFunctionsTest, WallClockInsideDstGapShiftsForward) {
           FLINK_TIMESTAMP(3)));
   EXPECT_EQ(
       Timestamp(1710055800, 0),
-      toTimestamp("2024-03-10 02:30:00", "string_to_timestamp_ltz"));
+      toTimestamp(
+          "2024-03-10 02:30:00",
+          "timestamp_to_ltz(string_to_timestamp(c0, 3))"));
 }
 
 } // namespace facebook::velox::functions::flinksql::test

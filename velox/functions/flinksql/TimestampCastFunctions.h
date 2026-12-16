@@ -202,36 +202,6 @@ struct TryStringToTimestampFunction : StringToTimestampFunction<TExec> {
   }
 };
 
-// Flink's CAST(string AS TIMESTAMP WITH LOCAL TIME ZONE): the parsed wall
-// clock is a local time in the session timezone.
-template <typename TExec>
-struct StringToTimestampLtzFunction {
-  VELOX_DEFINE_FUNCTION_TYPES(TExec);
-
-  FOLLY_ALWAYS_INLINE void initialize(
-      const std::vector<TypePtr>& /*inputTypes*/,
-      const core::QueryConfig& config,
-      const arg_type<Varchar>* /*s*/) {
-    zone_ = detail::getSessionTimeZone(config);
-  }
-
-  FOLLY_ALWAYS_INLINE bool call(
-      out_type<Timestamp>& result,
-      const arg_type<Varchar>& s) {
-    auto parsed = flinkParseTimestamp(std::string_view(s), 9);
-    if (!parsed.has_value()) {
-      return false;
-    }
-    result = zone_ != nullptr
-        ? detail::wallClockToInstant(parsed.value(), *zone_)
-        : parsed.value();
-    return true;
-  }
-
- private:
-  const tz::TimeZone* zone_{nullptr};
-};
-
 template <typename TExec>
 struct TruncateTimestampFunction {
   VELOX_DEFINE_FUNCTION_TYPES(TExec);
@@ -321,32 +291,6 @@ struct DateToTimestampFunction {
     result = Timestamp::fromDate(date);
     return true;
   }
-};
-
-// Flink's CAST(date AS TIMESTAMP WITH LOCAL TIME ZONE): the date's midnight is
-// a local time of the session timezone.
-template <typename TExec>
-struct DateToTimestampLtzFunction {
-  VELOX_DEFINE_FUNCTION_TYPES(TExec);
-
-  FOLLY_ALWAYS_INLINE void initialize(
-      const std::vector<TypePtr>& /*inputTypes*/,
-      const core::QueryConfig& config,
-      const arg_type<Date>* /*date*/) {
-    zone_ = detail::getSessionTimeZone(config);
-  }
-
-  FOLLY_ALWAYS_INLINE bool call(
-      out_type<Timestamp>& result,
-      const arg_type<Date>& date) {
-    const Timestamp midnight = Timestamp::fromDate(date);
-    result = zone_ != nullptr ? detail::wallClockToInstant(midnight, *zone_)
-                              : midnight;
-    return true;
-  }
-
- private:
-  const tz::TimeZone* zone_{nullptr};
 };
 
 // Flink's CAST(timestamp AS DATE): the wall-clock date of a no-timezone
