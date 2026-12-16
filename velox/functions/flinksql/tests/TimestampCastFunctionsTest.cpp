@@ -154,6 +154,13 @@ TEST_F(
       toTimestamp(
           "2024-01-02 04:34:56.000000001", "string_to_timestamp(c0, 6)"));
 
+  // The digit rule of the timestamp-to-timestamp casts keeps that nanosecond.
+  EXPECT_EQ(
+      Timestamp(1704170096, 1),
+      toTimestamp(
+          "2024-01-02 04:34:56.000000001",
+          "truncate_timestamp(string_to_timestamp(c0, 9), 6)"));
+
   // A string that cannot be parsed fails the CAST; the TRY_CAST variant
   // yields NULL.
   ASSERT_ANY_THROW(evaluate(
@@ -195,6 +202,46 @@ TEST_F(TimestampCastFunctionsTest, TruncateTimestampFloorsTheFraction) {
       Timestamp(1704170096, 0),
       evaluateTimestamp(
           "truncate_timestamp(c0, 0)", kTs(), FLINK_TIMESTAMP(9)));
+
+  // Before 1970 the truncated milliseconds split with floor semantics: the
+  // signed remainder would wrap as the nanos argument.
+  EXPECT_EQ(
+      Timestamp(-1, 123000000),
+      evaluateTimestamp(
+          "truncate_timestamp(c0, 3)",
+          Timestamp(-1, 123456789),
+          FLINK_TIMESTAMP(9)));
+  // Flink zeroes the last digits of the epoch milliseconds toward zero, so
+  // -877 ms truncates to 0 at precision 0.
+  EXPECT_EQ(
+      Timestamp(0, 0),
+      evaluateTimestamp(
+          "truncate_timestamp(c0, 0)",
+          Timestamp(-1, 123456789),
+          FLINK_TIMESTAMP(9)));
+}
+
+TEST_F(TimestampCastFunctionsTest, TruncateFollowsFlinksDigitRule) {
+  // Flink keeps the fraction when the nanos printed without padding have at
+  // most the target precision digits, however small the value is.
+  EXPECT_EQ(
+      Timestamp(1704170096, 1),
+      evaluateTimestamp(
+          "truncate_timestamp(c0, 6)",
+          Timestamp(1704170096, 1),
+          FLINK_TIMESTAMP(9)));
+  EXPECT_EQ(
+      Timestamp(1704170096, 123456000),
+      evaluateTimestamp(
+          "truncate_timestamp(c0, 6)",
+          Timestamp(1704170096, 123456789),
+          FLINK_TIMESTAMP(9)));
+  EXPECT_EQ(
+      Timestamp(1704170096, 0),
+      evaluateTimestamp(
+          "truncate_timestamp(c0, 3)",
+          Timestamp(1704170096, 1234),
+          FLINK_TIMESTAMP(9)));
 }
 
 TEST_F(TimestampCastFunctionsTest, KindConversionUsesSessionTimezone) {
