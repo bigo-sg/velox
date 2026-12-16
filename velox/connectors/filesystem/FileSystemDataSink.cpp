@@ -118,13 +118,17 @@ const std::unique_ptr<dwio::common::Writer> FileSystemDataSink::createWriter(
     options->compressionKind = writeConfig_->getFileCompressionType();
   }
 
-  if (options->compressionKind == common::CompressionKind_ZSTD) {
-    if (auto* parquetOptions =
-            dynamic_cast<parquet::WriterOptions*>(options.get())) {
-      if (!parquetOptions->codecOptions) {
-        parquetOptions->codecOptions = std::make_shared<parquet::CodecOptions>(
-            writeConfig_->getZstdCompressionLevel());
-      }
+  if (auto* parquetOptions =
+          dynamic_cast<parquet::WriterOptions*>(options.get())) {
+    // Hive ParquetHiveSerDe expects INT96 timestamps; INT64 logical timestamps
+    // surface as LongWritable and fail Hive reads with ClassCastException.
+    if (writeConfig_->writeInt96AsTimestamp()) {
+      parquetOptions->writeInt96AsTimestamp = true;
+    }
+    if (options->compressionKind == common::CompressionKind_ZSTD &&
+        !parquetOptions->codecOptions) {
+      parquetOptions->codecOptions = std::make_shared<parquet::CodecOptions>(
+          writeConfig_->getZstdCompressionLevel());
     }
   }
 

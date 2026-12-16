@@ -51,6 +51,15 @@ class FileSystemWriteConfig {
   static constexpr const char* kFlushOnWrite = "sink.flush-on-write";
   static constexpr const char* kParquetCompressionCodec =
       "parquet.compression-codec";
+  /// When true, write Parquet TIMESTAMP columns as legacy INT96 so Hive
+  /// ParquetHiveSerDe can read them. When unset, defaults to true for
+  /// format=parquet and connector in {hive, filesystem} (see
+  /// FileSystemDataSink).
+  static constexpr const char* kWriteInt96Timestamp =
+      "parquet.write.int96.timestamp";
+  /// Write-table parameter (not the Velox connector id). Gluten-Flink sets
+  /// ``filesystem`` on the offloaded filesystem sink.
+  static constexpr const char* kConnector = "connector";
   static constexpr const char* kZstdCompressionLevel =
       "sink.zstd-compression-level";
   /// The default value of max partitions per writer.
@@ -84,6 +93,9 @@ class FileSystemWriteConfig {
   const common::CompressionKind getFileCompressionType();
   const int32_t getZstdCompressionLevel();
   const bool flushOnWrite();
+  /// Whether Parquet timestamps should be written as INT96 for Hive
+  /// compatibility.
+  const bool writeInt96AsTimestamp();
   const bool exists(const std::string& configKey) {
     return config_ && config_->valueExists(configKey);
   }

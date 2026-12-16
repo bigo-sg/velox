@@ -20,7 +20,13 @@
 #include "velox/connectors/hive/storage_adapters/hdfs/RegisterHdfsFileSystem.h"
 #include "velox/connectors/hive/storage_adapters/hdfs/tests/HdfsMiniCluster.h"
 #ifdef VELOX_ENABLE_PARQUET
+#include "velox/dwio/common/BufferedInput.h"
+#include "velox/dwio/common/ColumnSelector.h"
+#include "velox/dwio/common/ScanSpec.h"
 #include "velox/dwio/parquet/RegisterParquetWriter.h"
+#include "velox/dwio/parquet/reader/ParquetReader.h"
+#include "velox/dwio/parquet/reader/ParquetTypeWithId.h"
+#include "velox/dwio/parquet/thrift/ParquetThriftTypes.h"
 #endif
 
 #include <folly/init/Init.h>
@@ -44,7 +50,100 @@ std::vector<std::string> snapshotAndCommit(
   return fsDataSink->commit(checkpointId);
 }
 
+#ifdef VELOX_ENABLE_PARQUET
+namespace {
+
+std::string localPathFromFileUrl(const std::string& fileUrl) {
+  if (fileUrl.rfind("file://", 0) == 0) {
+    return fileUrl.substr(7);
+  }
+  return fileUrl;
+}
+
+std::unique_ptr<parquet::ParquetReader> openParquetReader(
+    const std::string& targetFilePath,
+    memory::MemoryPool* pool) {
+  dwio::common::ReaderOptions readerOpts{pool};
+  auto input = std::make_unique<dwio::common::BufferedInput>(
+      std::make_shared<LocalReadFile>(localPathFromFileUrl(targetFilePath)),
+      *pool);
+  return std::make_unique<parquet::ParquetReader>(std::move(input), readerOpts);
+}
+
+parquet::thrift::Type::type parquetLeafPhysicalType(
+    const parquet::ParquetReader& reader,
+    const std::string& columnName) {
+  auto parquetRoot = std::static_pointer_cast<const parquet::ParquetTypeWithId>(
+      reader.typeWithId());
+  for (uint32_t i = 0; i < parquetRoot->size(); ++i) {
+    const auto& child = parquetRoot->parquetChildAt(i);
+    if (child.name_ == columnName) {
+      VELOX_CHECK(child.parquetType_.has_value());
+      return child.parquetType_.value();
+    }
+  }
+  VELOX_FAIL("Parquet column not found: {}", columnName);
+}
+
+void assertParquetTimestampRoundTrip(
+    const std::string& targetFilePath,
+    const RowTypePtr& schema,
+    const RowVectorPtr& expected,
+    memory::MemoryPool* pool) {
+  auto reader = openParquetReader(targetFilePath, pool);
+  dwio::common::RowReaderOptions rowReaderOpts;
+  rowReaderOpts.select(std::make_shared<dwio::common::ColumnSelector>(
+      schema, schema->names(), nullptr, false));
+  auto scanSpec = std::make_shared<common::ScanSpec>("");
+  scanSpec->addAllChildFields(*schema);
+  rowReaderOpts.setScanSpec(scanSpec);
+  auto rowReader = reader->createRowReader(rowReaderOpts);
+  VectorPtr result = BaseVector::create(schema, 0, pool);
+  ASSERT_EQ(rowReader->next(1000, result), expected->size());
+  for (vector_size_t i = 0; i < expected->size(); ++i) {
+    ASSERT_TRUE(expected->equalValueAt(result.get(), i, i))
+        << "row " << i << " expected " << expected->toString(i) << " got "
+        << result->toString(i);
+  }
+  ASSERT_EQ(rowReader->next(1000, result), 0);
+}
+
+} // namespace
+#endif // VELOX_ENABLE_PARQUET
+
 class FileSystemConnectorTest : public FileSystemConnectorTestBase {
+ protected:
+#ifdef VELOX_ENABLE_PARQUET
+  std::string writeParquetViaDataSink(
+      const RowTypePtr& schema,
+      const RowVectorPtr& input,
+      const std::unordered_map<std::string, std::string>& tableParams) {
+    std::shared_ptr<connector::Connector> fsConnector =
+        getConnector(fileSystemConnectorId);
+    auto queryCtx = createQueryCtx();
+    auto tableHandle =
+        std::make_shared<connector::filesystem::FileSystemInsertTableHandle>(
+            "FilesystemWriter",
+            schema,
+            std::vector<uint32_t>{},
+            std::vector<std::string>{},
+            tableParams);
+    std::unique_ptr<DataSink> dataSink = fsConnector->createDataSink(
+        schema,
+        std::move(tableHandle),
+        queryCtx.get(),
+        connector::CommitStrategy::kNoCommit);
+    auto* fsDataSink = reinterpret_cast<FileSystemDataSink*>(dataSink.get());
+    fsDataSink->appendData(input);
+    const std::vector<std::string> committed = snapshotAndCommit(fsDataSink, 0);
+    VELOX_CHECK_EQ(committed.size(), 1);
+    const auto writerParams = fsDataSink->getWriteInfos()[0]->writerParameters;
+    return writerParams.targetDirectory() + "/" +
+        writerParams.targetFileName();
+  }
+#endif // VELOX_ENABLE_PARQUET
+
+ private:
   FileSystemDataSink* createFileSystemSink(
       const std::vector<uint32_t>& partitionIndexes,
       const std::vector<std::string>&);
@@ -81,6 +180,7 @@ TEST_F(FileSystemConnectorTest, testWriteConfigDefaults) {
       writeConfig->getZstdCompressionLevel(),
       FileSystemWriteConfig::defaultZstdCompressionLevel);
   ASSERT_FALSE(writeConfig->flushOnWrite());
+  ASSERT_FALSE(writeConfig->writeInt96AsTimestamp());
 }
 
 TEST_F(FileSystemConnectorTest, testWriteConfigValues) {
@@ -111,6 +211,108 @@ TEST_F(FileSystemConnectorTest, testWriteConfigValues) {
   ASSERT_EQ(
       writeConfig->getFileCompressionType(), common::CompressionKind_SNAPPY);
 }
+
+TEST_F(FileSystemConnectorTest, testWriteConfigInt96Timestamp) {
+  // Parquet without a connector id keeps INT64 (non-table-parameter sinks).
+  ASSERT_FALSE(makeWriteConfig(
+                   {
+                       {FileSystemWriteConfig::kFormat, "parquet"},
+                   })
+                   ->writeInt96AsTimestamp());
+
+  // Hive parquet sinks default to INT96 for ParquetHiveSerDe compatibility.
+  ASSERT_TRUE(makeWriteConfig(
+                  {
+                      {FileSystemWriteConfig::kConnector, "hive"},
+                      {FileSystemWriteConfig::kFormat, "parquet"},
+                  })
+                  ->writeInt96AsTimestamp());
+
+  // Gluten-Flink Velox filesystem sink: connector=filesystem + parquet.
+  ASSERT_TRUE(makeWriteConfig(
+                  {
+                      {FileSystemWriteConfig::kConnector, "filesystem"},
+                      {FileSystemWriteConfig::kFormat, "parquet"},
+                  })
+                  ->writeInt96AsTimestamp());
+
+  // Explicit false wins over the default.
+  ASSERT_FALSE(makeWriteConfig(
+                   {
+                       {FileSystemWriteConfig::kConnector, "filesystem"},
+                       {FileSystemWriteConfig::kFormat, "parquet"},
+                       {FileSystemWriteConfig::kWriteInt96Timestamp, "false"},
+                   })
+                   ->writeInt96AsTimestamp());
+
+  // Explicit true enables INT64 override paths when connector is omitted.
+  ASSERT_TRUE(makeWriteConfig(
+                  {
+                      {FileSystemWriteConfig::kFormat, "parquet"},
+                      {FileSystemWriteConfig::kWriteInt96Timestamp, "true"},
+                  })
+                  ->writeInt96AsTimestamp());
+}
+
+#ifdef VELOX_ENABLE_PARQUET
+TEST_F(FileSystemConnectorTest, testParquetTimestampInt96WriteReadRoundTrip) {
+  parquet::registerParquetWriterFactory();
+
+  const RowTypePtr schema = ROW({"event_time"}, {TIMESTAMP()});
+  const Timestamp kTs(1'709'251'200, 123'000);
+  const RowVectorPtr input =
+      makeRowVector({makeFlatVector<Timestamp>({kTs})});
+
+  std::unordered_map<std::string, std::string> tableParams;
+  tableParams[FileSystemWriteConfig::kPath] = dataPath;
+  tableParams[FileSystemWriteConfig::kFormat] = "parquet";
+  tableParams[FileSystemWriteConfig::kConnector] = "filesystem";
+
+  const std::string targetFilePath =
+      writeParquetViaDataSink(schema, input, tableParams);
+  auto reader = openParquetReader(targetFilePath, memoryPool.get());
+  EXPECT_EQ(
+      parquetLeafPhysicalType(*reader, "event_time"),
+      parquet::thrift::Type::INT96);
+  assertParquetTimestampRoundTrip(
+      targetFilePath, schema, input, memoryPool.get());
+
+  auto fs =
+      filesystems::getFileSystem(dataPath, getConnector(fileSystemConnectorId)
+                                                 ->connectorConfig());
+  fs->remove(targetFilePath);
+  parquet::unregisterParquetWriterFactory();
+}
+
+TEST_F(FileSystemConnectorTest, testParquetTimestampInt64WhenInt96Disabled) {
+  parquet::registerParquetWriterFactory();
+
+  const RowTypePtr schema = ROW({"event_time"}, {TIMESTAMP()});
+  const RowVectorPtr input = makeRowVector(
+      {makeFlatVector<Timestamp>({Timestamp(1'600'000'000, 0)})});
+
+  std::unordered_map<std::string, std::string> tableParams;
+  tableParams[FileSystemWriteConfig::kPath] = dataPath;
+  tableParams[FileSystemWriteConfig::kFormat] = "parquet";
+  tableParams[FileSystemWriteConfig::kConnector] = "filesystem";
+  tableParams[FileSystemWriteConfig::kWriteInt96Timestamp] = "false";
+
+  const std::string targetFilePath =
+      writeParquetViaDataSink(schema, input, tableParams);
+  auto reader = openParquetReader(targetFilePath, memoryPool.get());
+  EXPECT_EQ(
+      parquetLeafPhysicalType(*reader, "event_time"),
+      parquet::thrift::Type::INT64);
+  assertParquetTimestampRoundTrip(
+      targetFilePath, schema, input, memoryPool.get());
+
+  auto fs =
+      filesystems::getFileSystem(dataPath, getConnector(fileSystemConnectorId)
+                                                 ->connectorConfig());
+  fs->remove(targetFilePath);
+  parquet::unregisterParquetWriterFactory();
+}
+#endif // VELOX_ENABLE_PARQUET
 
 TEST_F(FileSystemConnectorTest, testWriteConfigCompressionValues) {
   ASSERT_EQ(

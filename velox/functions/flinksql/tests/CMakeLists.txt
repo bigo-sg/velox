@@ -22,6 +22,7 @@ add_executable(
   LogicalFunctionsTest.cpp
   StringFunctionsTest.cpp
   TemporalFunctionsTest.cpp
+  SessionTimezoneCompatibilityTest.cpp
   ToDateTest.cpp
   ToTimestampTest.cpp
   ToTimestampLtzTest.cpp

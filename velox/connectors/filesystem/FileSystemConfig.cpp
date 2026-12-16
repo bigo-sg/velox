@@ -159,6 +159,32 @@ const bool FileSystemWriteConfig::flushOnWrite() {
   return checkAndGetConfigValue<bool, false>(kFlushOnWrite, false);
 }
 
+namespace {
+
+bool isHiveCompatibleParquetSink(
+    const std::string& connector,
+    const std::string& format) {
+  if (format != "parquet") {
+    return false;
+  }
+  // Gluten-Flink passes connector=filesystem on the Velox filesystem sink;
+  // Hive catalog tables still need INT96 for ParquetHiveSerDe.
+  return connector == "hive" || connector == "filesystem";
+}
+
+} // namespace
+
+const bool FileSystemWriteConfig::writeInt96AsTimestamp() {
+  if (exists(kWriteInt96Timestamp)) {
+    return checkAndGetConfigValue<bool, false>(kWriteInt96Timestamp, false);
+  }
+  const std::string connector =
+      checkAndGetConfigValue<std::string, false>(kConnector, "");
+  const std::string format =
+      checkAndGetConfigValue<std::string, false>(kFormat, "");
+  return isHiveCompatibleParquetSink(connector, format);
+}
+
 const int32_t FileSystemWriteConfig::getZstdCompressionLevel() {
   return checkAndGetConfigValue<int32_t, false>(
       kZstdCompressionLevel, defaultZstdCompressionLevel);
