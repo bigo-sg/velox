@@ -51,15 +51,14 @@ StatefulTask::StatefulTask(
           exec::Task::ExecutionMode::kSerial,
           nullptr,
           0,
-          nullptr) {}
+          nullptr),
+      yieldAfterSourceBatch_(this->queryCtx()->queryConfig().get<bool>(
+          kYieldAfterSourceBatch,
+          false)) {}
 
 StatefulTask::~StatefulTask() {
-  // The operator chain is normally closed by finish(); a task that dies
-  // without it (a failed run, a cancelled task) is closed here, so every
-  // operator releases its keyed backend while its own members are still
-  // alive. close() is idempotent, so a chain finish() already closed finds
-  // nothing to do; an exception here would escape a destructor, so it is
-  // logged instead of thrown.
+  // Release any remaining operator chain while the keyed backend and driver
+  // are still alive. A successfully closed chain is already reset.
   try {
     if (operatorChain_) {
       operatorChain_->close();
@@ -141,9 +140,12 @@ StreamElementPtr StatefulTask::next(ContinueFuture* future, int32_t& retCode) {
   retCode = 0;
   if (!pendings_.empty()) {
     return popOutput();
-  } else if (state() == exec::TaskState::kFinished) {
-    // If the task is already finished, return null and 1 for retCode.
+  } else if (inputFinished_ || state() == exec::TaskState::kFinished) {
     retCode = 1;
+    return nullptr;
+  }
+  if (sourceBatchPendingYield_) {
+    sourceBatchPendingYield_ = false;
     return nullptr;
   }
 
@@ -159,35 +161,27 @@ StreamElementPtr StatefulTask::next(ContinueFuture* future, int32_t& retCode) {
       "Task has already finished processing.");
 
   operatorChain_->advanceWithFuture(future);
-  if (future != nullptr && future->valid()) {
-    // Source is blocked. Give operators a chance to detect idle input and
-    // emit WatermarkStatus events into pendings_ before returning.
-    checkWatermarkStatus(TimeWindowUtil::getCurrentProcessingTime());
-    if (pendings_.empty()) {
-      return nullptr;
-    }
-  } else {
-    if (pendings_.empty()) {
-      // No output produced. Give operators a chance to detect idle input.
-      checkWatermarkStatus(TimeWindowUtil::getCurrentProcessingTime());
-      if (pendings_.empty()) {
-        if (operatorChain_->isFinished()) {
-          operatorChain_->finish();
-          finish();
-          // finish may trigger window flush and generate output.
-          if (pendings_.empty()) {
-            retCode = 1;
-            return nullptr;
-          }
-        } else if (operatorChain_->sourceEmpty()) {
-          return nullptr;
-        } else {
-          return nullptr;
-        }
-      }
-    }
+  // Apply timer callbacks on the driver thread even when input keeps
+  // producing output. Any new watermark follows the output already queued.
+  checkWatermarkStatus(TimeWindowUtil::getCurrentProcessingTime());
+  if (!pendings_.empty()) {
+    sourceBatchPendingYield_ = yieldAfterSourceBatch_;
+    return popOutput();
   }
-  return popOutput();
+  if (future != nullptr && future->valid()) {
+    return nullptr;
+  }
+  if (operatorChain_->isFinished()) {
+    operatorChain_->finish();
+    // Flink may still snapshot or complete a checkpoint after end of input.
+    // Keep the operators and driver alive until the embedding layer closes.
+    inputFinished_ = true;
+    if (!pendings_.empty()) {
+      return popOutput();
+    }
+    retCode = 1;
+  }
+  return nullptr;
 }
 
 void StatefulTask::addOutput(StreamElementPtr output) {
@@ -215,23 +209,29 @@ std::shared_ptr<NativeCallbackBridge> StatefulTask::nativeCallbackBridge()
 }
 
 void StatefulTask::notifyWatermark(int64_t watermark, int32_t index) {
-  operatorChain_->processWatermark(watermark, index);
+  if (operatorChain_ && !inputFinished_) {
+    operatorChain_->processWatermark(watermark, index);
+  }
 }
 
 void StatefulTask::notifyWatermark(int64_t watermark) {
-  operatorChain_->processWatermark(watermark, 0);
+  notifyWatermark(watermark, 0);
 }
 
 void StatefulTask::notifyWatermarkStatus(bool idle, int32_t index) {
-  operatorChain_->processWatermarkStatus(idle, index);
+  if (operatorChain_ && !inputFinished_) {
+    operatorChain_->processWatermarkStatus(idle, index);
+  }
 }
 
 void StatefulTask::notifyWatermarkStatus(bool idle) {
-  operatorChain_->processWatermarkStatus(idle);
+  if (operatorChain_ && !inputFinished_) {
+    operatorChain_->processWatermarkStatus(idle);
+  }
 }
 
 void StatefulTask::checkWatermarkStatus(int64_t now) {
-  if (operatorChain_) {
+  if (operatorChain_ && !inputFinished_) {
     operatorChain_->checkWatermarkStatus(now);
   }
 }
@@ -277,11 +277,9 @@ StreamElementPtr StatefulTask::popOutput() {
 }
 
 void StatefulTask::finish() {
-  VELOX_CHECK(
-      pendings_.empty(),
-      "Outputs have {} not been consumed before finishing the task. {}",
-      pendings_.size(),
-      operatorChain_ ? operatorChain_->detail() : "<null operator chain>");
+  // Native task destruction uses this entry point for failures and
+  // cancellation. Discard unpublished output before releasing the operators.
+  pendings_.clear();
   if (operatorChain_) {
     operatorChain_->close();
     // TODO: update operator stats

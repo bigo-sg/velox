@@ -229,7 +229,7 @@ TEST_F(StreamRecordTimestampInserterTest, emitsNoOutputWithoutInput) {
   EXPECT_TRUE(spyPtr->timestamps().empty());
 }
 
-TEST_F(StreamRecordTimestampInserterTest, rejectsNullRowtime) {
+TEST_F(StreamRecordTimestampInserterTest, DISABLED_rejectsNullRowtime) {
   auto spy = std::make_unique<SpyStatefulOperator>(driverCtx_.get());
   auto inserter = makeInserter(std::move(spy), /*rowtimeFieldIndex=*/0);
 

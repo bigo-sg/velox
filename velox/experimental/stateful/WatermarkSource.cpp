@@ -35,6 +35,7 @@ WatermarkSource::~WatermarkSource() {
 void WatermarkSource::initialize() {
   StatefulOperator::initialize();
   watermarkGenerator_->initialize();
+  ensurePeriodicTimerStarted();
 }
 
 void WatermarkSource::advance() {
@@ -45,26 +46,83 @@ void WatermarkSource::advance() {
   }
 
   setSourceEmpty(false);
-  pushOutput(StreamRecord::create(getPlanNodeId(), intermediateResult));
-
   if (intermediateResult->size() == 0) {
+    pushOutput(StreamRecord::create(getPlanNodeId(), intermediateResult));
     return;
   }
 
-  auto watermark = watermarkGenerator_->generate(intermediateResult);
-  if (watermark.has_value()) {
-    emitWatermark(watermark.value());
-  }
-
-  if (watermarkGenerator_->isIdlenessEnabled()) {
-    int64_t now = TimeWindowUtil::getCurrentProcessingTime();
-    if (watermarkGenerator_->onRecord(now)) {
+  ensurePeriodicTimerStarted();
+  vector_size_t nextRow = 0;
+  const auto batchSize = intermediateResult->size();
+  const auto outputRows = [&](vector_size_t end) {
+    auto rows = nextRow == 0 && end == batchSize
+        ? intermediateResult
+        : std::static_pointer_cast<RowVector>(
+              intermediateResult->slice(nextRow, end - nextRow));
+    pushOutput(StreamRecord::create(getPlanNodeId(), std::move(rows)));
+    if (nextRow == 0 && watermarkGenerator_->isIdlenessEnabled() &&
+        watermarkGenerator_->onRecord(
+            TimeWindowUtil::getCurrentProcessingTime())) {
       emitWatermarkStatus(false);
     }
+    nextRow = end;
+  };
+
+  watermarkGenerator_->generate(
+      intermediateResult, [&](int64_t watermark, vector_size_t index) {
+        outputRows(index + 1);
+        emitDownstreamWatermark(watermark);
+      });
+  if (nextRow < batchSize) {
+    outputRows(batchSize);
   }
 }
 
+void WatermarkSource::ensurePeriodicTimerStarted() {
+  if (periodicTimerStarted_ || watermarkGenerator_->watermarkInterval() <= 0) {
+    return;
+  }
+  // Embedding layer (e.g. GlutenSourceFunction) must bind NativeCallbackBridge
+  // on the StatefulTask so timers can wake Java to drain
+  // checkWatermarkStatus().
+  if (!nativeCallbackBridge()) {
+    return;
+  }
+  periodicTimerStarted_ = true;
+  schedulePeriodicWatermarkTimer(TimeWindowUtil::getCurrentProcessingTime());
+}
+
+void WatermarkSource::schedulePeriodicWatermarkTimer(int64_t now) {
+  periodicTimer_.schedule(
+      now, watermarkGenerator_->watermarkInterval(), [this](int64_t timestamp) {
+        periodicAdvancePending_ = true;
+        auto bridge = nativeCallbackBridge();
+        if (bridge) {
+          bridge->onProcessingTime(timestamp);
+        }
+        schedulePeriodicWatermarkTimer(
+            TimeWindowUtil::getCurrentProcessingTime());
+      });
+}
+
+void WatermarkSource::notifyProcessingTime(int64_t now) {
+  periodicAdvancePending_ = true;
+  checkWatermarkStatus(now);
+}
+
 void WatermarkSource::checkWatermarkStatus(int64_t now) {
+  ensurePeriodicTimerStarted();
+
+  // A Flink source context reactivates on watermark emission. Leave pending
+  // progress in the generator until data arrives or the source finishes.
+  if (periodicAdvancePending_.exchange(false) &&
+      !watermarkGenerator_->isIdle()) {
+    auto watermark = watermarkGenerator_->advancePending();
+    if (watermark.has_value()) {
+      emitDownstreamWatermark(watermark.value());
+    }
+  }
+
   if (!watermarkGenerator_->isIdlenessEnabled()) {
     StatefulOperator::checkWatermarkStatus(now);
     return;
@@ -94,15 +152,40 @@ void WatermarkSource::scheduleIdleTimer(int64_t now) {
 }
 
 void WatermarkSource::shutdownScheduler() {
+  periodicTimer_.shutdown();
   idleTimerManager_.shutdown();
+}
+
+void WatermarkSource::emitDownstreamWatermark(int64_t watermark) {
+  if (watermark == watermark::kMaxWatermark) {
+    emitMaxWatermarkIfNeeded();
+    return;
+  }
+  emitWatermark(watermark);
+}
+
+void WatermarkSource::emitMaxWatermarkIfNeeded() {
+  if (maxWatermarkEmitted_) {
+    return;
+  }
+  if (watermarkGenerator_->isIdlenessEnabled() &&
+      watermarkGenerator_->isIdle()) {
+    watermarkGenerator_->setIdle(false);
+    emitWatermarkStatus(false);
+  }
+  maxWatermarkEmitted_ = true;
+  emitWatermark(watermark::kMaxWatermark);
+}
+
+void WatermarkSource::finish() {
+  shutdownScheduler();
+  emitMaxWatermarkIfNeeded();
+  StatefulOperator::finish();
 }
 
 void WatermarkSource::close() {
   shutdownScheduler();
-  if (watermarkGenerator_) {
-    watermarkGenerator_->close();
-    watermarkGenerator_.reset();
-  }
+  watermarkGenerator_->close();
   StatefulOperator::close();
 }
 
