@@ -77,9 +77,20 @@ jobs:
               core.setFailed('GitHub could not prepare a merge commit for this pull request.');
               return;
             }
+            // The pull request can report an older base SHA even when the
+            // test merge already uses the current target branch tip.
+            const [{ data: target }, { data: merge }] = await Promise.all([
+              github.rest.repos.getBranch({ owner, repo, branch: pr.base.ref }),
+              github.rest.git.getCommit({ owner, repo, commit_sha: pr.merge_commit_sha }),
+            ]);
+            const [baseParent, headParent] = merge.parents;
+            if (baseParent?.sha !== target.commit.sha || headParent?.sha !== pr.head.sha) {
+              core.setFailed('The test merge is out of date. Comment /run-ci again after GitHub refreshes it.');
+              return;
+            }
             core.setOutput('head', pr.head.sha);
             core.setOutput('merge', pr.merge_commit_sha);
-            core.setOutput('base', pr.base.sha);
+            core.setOutput('base', baseParent.sha);
             core.setOutput('target', pr.base.ref);
             core.setOutput('title', pr.title);
             await github.rest.repos.createCommitStatus({
