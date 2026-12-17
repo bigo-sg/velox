@@ -32,6 +32,10 @@ target_link_libraries(
   GTest::gtest
   GTest::gtest_main)
 
+if(VELOX_FOLLY_LIBUNWIND)
+  target_link_libraries(velox_pulsar_connector_test ${VELOX_FOLLY_LIBUNWIND})
+endif()
+
 option(VELOX_ENABLE_PULSAR_INTEGRATION_TESTS
        "Enable Pulsar connector standalone integration tests." OFF)
 

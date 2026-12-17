@@ -17,6 +17,8 @@
 
 #include <folly/experimental/FunctionScheduler.h>
 #include <atomic>
+#include <deque>
+#include <map>
 #include <unordered_map>
 #include "velox/common/base/RuntimeMetrics.h"
 #include "velox/common/future/VeloxPromise.h"
@@ -68,7 +70,9 @@ class PulsarDataSource : public DataSource {
 
   void restoreState(const std::vector<std::string>& checkpointRecords) override;
 
-  std::vector<std::string> commit(int64_t id) override;
+  std::vector<std::string> commit(int64_t checkpointId) override;
+
+  void abortCheckpoint(int64_t checkpointId) override;
 
   std::unordered_map<std::string, RuntimeCounter> runtimeStats() override;
 
@@ -96,16 +100,26 @@ class PulsarDataSource : public DataSource {
   VectorPtr outRow_;
   std::vector<PulsarMessage> queue_;
   size_t consumePos_ = 0;
+  size_t acknowledgePos_ = 0;
   uint64_t acknowledgedMessages_ = 0;
-  std::string checkpointStateToCommit_;
-  std::unordered_map<std::string, TopicPartitionOffset> checkpointAckOffsets_;
+
+  struct PendingCheckpoint {
+    std::string record;
+    uint64_t acknowledgeThrough;
+  };
+  std::map<int64_t, PendingCheckpoint> pendingCheckpoints_;
+  struct CheckpointMessage {
+    std::string partitionedTopic;
+    ::pulsar::MessageId messageId;
+  };
+  std::deque<CheckpointMessage> checkpointMessages_;
+  uint64_t checkpointAcknowledgedThrough_ = 0;
   std::vector<std::string> restoredCheckpointRecords_;
   std::unordered_map<std::string, TopicPartitionOffset> topicPartitionOffsets_;
 
   bool consumerCanbeCreated() const;
   void createConsumerForPartitions();
   void resetSplitState();
-  bool cumulativeAck() const;
   void completeBlockingFuture();
   std::optional<RowVectorPtr> blockOnReceiveTimeout(
       velox::ContinueFuture& future);

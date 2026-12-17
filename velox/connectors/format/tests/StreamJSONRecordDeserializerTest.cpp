@@ -493,8 +493,12 @@ TEST_F(StreamJSONRecordDeserializerTest, coercesJsonValuesToFlinkVarchar) {
   expectVarchar(
       R"({"v":{ "key\u0031" : "\u0061  b\t\"\\", "key1" : -0,
                 "key1" : 1.20e+8, "nested" : [ [ ], {"x": true} ] }})",
-      R"({"key\u0031":"\u0061  b\t\"\\","key1":-0,"key1":1.20e+8,"nested":[[],{"x":true}]})");
+      R"({"key1":1.2E8,"nested":[[],{"x":true}]})");
   expectVarchar("{\"v\": [ \t\r\n  ]}", "[]");
+
+  expectVarchar(
+      R"({"v":{"\u0061":"\u0062","n":[-0,1e1,1e400,184467440737095516160]}})",
+      R"({"a":"b","n":[0,10.0,"Infinity",184467440737095516160]})");
 
   const char* malformedContainers[] = {
       R"({"v":[truX],"tail":7})",
@@ -630,6 +634,30 @@ TEST_F(StreamJSONRecordDeserializerTest, checksJsonBigIntBoundariesExactly) {
   EXPECT_EQ(ignoring.getDeserializeFailed(), 1);
 }
 
+TEST_F(
+    StreamJSONRecordDeserializerTest,
+    keepsOtherFieldsOnNarrowIntegerOverflow) {
+  for (const auto& valueType :
+       std::vector<TypePtr>{TINYINT(), SMALLINT(), INTEGER()}) {
+    const auto type = ROW({"v", "tail"}, {valueType, INTEGER()});
+    StreamJSONRecordDeserializer strict(type, pool_.get());
+    StreamJSONRecordDeserializer ignoring(type, pool_.get(), true);
+    auto output = BaseVector::create(type, 1, pool_.get());
+    auto* row = output->as<RowVector>();
+    for (const auto* value : {"1e400", "-1e400", "9223372036854775808"}) {
+      const auto message = fmt::format(R"({{"v":{},"tail":7}})", value);
+      VELOX_ASSERT_THROW(
+          strict.deserialize(message, 0, output), "Failed to deserialize JSON");
+      ASSERT_TRUE(ignoring.deserialize(message, 0, output));
+      EXPECT_TRUE(row->childAt(0)->isNullAt(0));
+      EXPECT_EQ(row->childAt(1)->asFlatVector<int32_t>()->valueAt(0), 7);
+    }
+    EXPECT_EQ(ignoring.getDeserializeFailed(), 0);
+    EXPECT_FALSE(ignoring.deserialize(R"({"v":1e+,"tail":7})", 0, output));
+    EXPECT_EQ(ignoring.getDeserializeFailed(), 1);
+  }
+}
+
 TEST_F(StreamJSONRecordDeserializerTest, keepsValidValuesOnConversionErrors) {
   const auto nestedType = ROW({"a", "b"}, {INTEGER(), INTEGER()});
   const auto type = ROW(
@@ -746,6 +774,56 @@ TEST_F(StreamJSONRecordDeserializerTest, reusesOutputRowAfterPartialWrite) {
   EXPECT_EQ(
       elements->childAt(1)->asFlatVector<int32_t>()->valueAt(items->offsetAt(1)),
       200);
+}
+
+TEST_F(
+    StreamJSONRecordDeserializerTest,
+    rollsBackBackingVectorsOfRejectedRows) {
+  const auto type =
+      ROW({"v", "m", "text", "rows", "tail"},
+          {ARRAY(ARRAY(INTEGER())),
+           MAP(INTEGER(), ARRAY(INTEGER())),
+           VARCHAR(),
+           ARRAY(ROW({"id"}, {INTEGER()})),
+           INTEGER()});
+  StreamJSONRecordDeserializer deserializer(type, pool_.get(), true);
+  auto output = BaseVector::create(type, 2, pool_.get());
+  auto* row = output->as<RowVector>();
+  const auto* nested =
+      row->childAt(0)->as<ArrayVector>()->elements()->as<ArrayVector>();
+  const auto* mapValues =
+      row->childAt(1)->as<MapVector>()->mapValues()->as<ArrayVector>();
+  const auto* strings = row->childAt(2)->asFlatVector<StringView>();
+  const auto* rowElements =
+      row->childAt(3)->as<ArrayVector>()->elements()->as<RowVector>();
+
+  ASSERT_TRUE(deserializer.deserialize(
+      R"({"v":[[1]],"m":{"1":[2]},"text":"accepted long string","rows":[{"id":1}]})",
+      0,
+      output));
+  ASSERT_EQ(strings->stringBuffers().size(), 1);
+  const auto usedStringBytes = strings->stringBuffers().back()->size();
+  for (int i = 0; i < 3; ++i) {
+    EXPECT_FALSE(deserializer.deserialize(
+        R"({"v":[[3,4,5]],"m":{"2":[6,7]},"text":"rejected long string","rows":[{"id":2}],"tail":truX})",
+        1,
+        output));
+    EXPECT_EQ(nested->size(), 1);
+    EXPECT_EQ(nested->elements()->size(), 1);
+    EXPECT_EQ(mapValues->size(), 1);
+    EXPECT_EQ(mapValues->elements()->size(), 1);
+    ASSERT_EQ(strings->stringBuffers().size(), 1);
+    EXPECT_EQ(strings->stringBuffers().back()->size(), usedStringBytes);
+    EXPECT_EQ(strings->valueAt(0).str(), "accepted long string");
+    EXPECT_EQ(rowElements->size(), 1);
+    EXPECT_EQ(rowElements->childAt(0)->size(), 1);
+  }
+  EXPECT_TRUE(deserializer.deserialize(
+      R"({"v":[],"m":{"2":[3,4],"invalid":[5]}})", 1, output));
+  EXPECT_TRUE(row->childAt(1)->isNullAt(1));
+  EXPECT_EQ(mapValues->size(), 1);
+  EXPECT_EQ(mapValues->elements()->size(), 1);
+  output->validate();
 }
 
 TEST_F(StreamJSONRecordDeserializerTest, testIgnoreJsonParseErrors) {

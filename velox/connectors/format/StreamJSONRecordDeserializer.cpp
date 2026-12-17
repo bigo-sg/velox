@@ -17,6 +17,7 @@
 #include "velox/connectors/format/StreamJSONRecordDeserializer.h"
 
 #include <folly/String.h>
+#include <folly/json.h>
 #include <cstring>
 
 #include "velox/buffer/Buffer.h"
@@ -49,36 +50,147 @@ std::string logPreview(std::string_view text) {
   return preview;
 }
 
+bool appendJsonValue(JSONValue& value, std::string& out, ParseError& error);
+
+bool appendJsonObject(JSONValue& value, std::string& out, ParseError& error) {
+  JSONRow object;
+  if (!detail::take(value.get_object(), object, error)) {
+    return false;
+  }
+
+  // Jackson retains the first position of a key and the last value, comparing
+  // decoded keys so e.g. "a" and "\u0061" address the same entry.
+  folly::small_vector<std::pair<std::string_view, std::string>, 8> fields;
+  folly::F14FastMap<std::string_view, size_t> indices;
+  for (auto field : object) {
+    std::string_view key;
+    JSONValue child;
+    if (!detail::take(field.unescaped_key(true), key, error) ||
+        !detail::take(field.value(), child, error)) {
+      return false;
+    }
+    const auto [it, inserted] = indices.try_emplace(key, fields.size());
+    if (inserted) {
+      fields.emplace_back(key, std::string{});
+    }
+    auto& text = fields[it->second].second;
+    text.clear();
+    if (!appendJsonValue(child, text, error)) {
+      return false;
+    }
+  }
+  out.push_back('{');
+  for (size_t i = 0; i < fields.size(); ++i) {
+    if (i != 0) {
+      out.push_back(',');
+    }
+    const auto& [key, text] = fields[i];
+    folly::json::escapeString(key, out, {});
+    out.push_back(':');
+    out.append(text);
+  }
+  out.push_back('}');
+  return true;
+}
+
+bool appendJsonArray(JSONValue& value, std::string& out, ParseError& error) {
+  JSONArray array;
+  if (!detail::take(value.get_array(), array, error)) {
+    return false;
+  }
+  out.push_back('[');
+  bool first = true;
+  for (auto element : array) {
+    if (!first) {
+      out.push_back(',');
+    }
+    first = false;
+    JSONValue child;
+    if (!detail::take(std::move(element), child, error) ||
+        !appendJsonValue(child, out, error)) {
+      return false;
+    }
+  }
+  out.push_back(']');
+  return true;
+}
+
+bool appendJsonValue(JSONValue& value, std::string& out, ParseError& error) {
+  if (value.current_depth() >=
+      static_cast<int32_t>(simdjson::DEFAULT_MAX_DEPTH)) {
+    return error.fail(simdjson::DEPTH_ERROR);
+  }
+  using JsonType = simdjson::ondemand::json_type;
+  JsonType type;
+  if (!detail::take(value.type(), type, error)) {
+    return false;
+  }
+  switch (type) {
+    case JsonType::object:
+      return appendJsonObject(value, out, error);
+    case JsonType::array:
+      return appendJsonArray(value, out, error);
+    case JsonType::string: {
+      std::string_view text;
+      if (!detail::take(value.get_string(), text, error)) {
+        return false;
+      }
+      folly::json::escapeString(text, out, {});
+      return true;
+    }
+    case JsonType::number: {
+      std::string_view text;
+      if (!detail::readJsonNumber(value, text, error)) {
+        return false;
+      }
+      if (text.find_first_of(".eE") == std::string_view::npos) {
+        out.append(text == "-0" ? "0" : text);
+      } else {
+        double number;
+        if (!functions::flinksql::castStringToFloatingPoint(text, number)) {
+          return error.failConversion(simdjson::NUMBER_OUT_OF_RANGE);
+        }
+        const auto numberText = functions::flinksql::javaDoubleToString(number);
+        if (std::isfinite(number)) {
+          out.append(numberText);
+        } else {
+          folly::json::escapeString(numberText, out, {});
+        }
+      }
+      return true;
+    }
+    case JsonType::boolean: {
+      bool boolean;
+      if (!detail::take(value.get_bool(), boolean, error)) {
+        return false;
+      }
+      out.append(boolean ? "true" : "false");
+      return true;
+    }
+    case JsonType::null: {
+      bool isNull;
+      if (!detail::take(value.is_null(), isNull, error) || !isNull) {
+        return error.fail(simdjson::TAPE_ERROR);
+      }
+      out.append("null");
+      return true;
+    }
+  }
+  return error.fail(simdjson::TAPE_ERROR);
+}
+
 } // namespace
 
-bool detail::writeCompactJson(
-    std::string_view text,
+bool detail::writeJsonContainer(
+    JSONValue& value,
     vector_size_t index,
     FlatVector<StringView>& vector,
     ParseError& error) {
-  char inlineBytes[StringView::kInlineSize];
-  char* output = inlineBytes;
-  Buffer* buffer = nullptr;
-  size_t offset = 0;
-  if (text.size() > sizeof(inlineBytes)) {
-    buffer = vector.getBufferWithSpace(text.size());
-    offset = buffer->size();
-    output = buffer->asMutable<char>() + offset;
+  std::string text;
+  if (!appendJsonValue(value, text, error)) {
+    return false;
   }
-
-  // The caller has validated the subtree. Only strip whitespace outside
-  // strings, preserving the spelling of keys and values.
-  size_t size;
-  if (const auto code =
-          simdjson::minify(text.data(), text.size(), output, size);
-      FOLLY_UNLIKELY(code)) {
-    return error.fail(code);
-  }
-  const StringView compact(output, size);
-  if (!compact.isInline()) {
-    buffer->setSize(offset + size);
-  }
-  vector.setNoCopy(index, compact);
+  error.writeString(vector, index, StringView(text));
   return true;
 }
 
@@ -193,9 +305,13 @@ bool StreamJSONRecordDeserializer::deserializeImpl(
   } // destroy ondemand document before any throw
 
   if (FOLLY_LIKELY(parseError_.ok())) {
+    parseError_.appendedVectors.clear();
     return true;
   }
 
+  // A later field can reject a row after preceding nested fields have grown
+  // their backing vectors. The connector will reuse this same output index.
+  parseError_.rollbackAppends(0);
   LOG(WARNING) << "Failed to deserialize record (" << message.size()
                << " bytes): " << logPreview(message)
                << ", error: " << logPreview(parseError_.toString());

@@ -17,6 +17,7 @@
 
 #include "velox/connectors/format/RecordDeserializer.h"
 
+#include <fmt/format.h>
 #include <folly/Likely.h>
 #include <folly/base64.h>
 #include <folly/container/F14Map.h>
@@ -27,7 +28,6 @@
 #include <tuple>
 #include <type_traits>
 #include <typeinfo>
-#include <fmt/format.h>
 #include "simdjson.h"
 #include "velox/functions/flinksql/expression/Cast.h"
 #include "velox/type/StringView.h"
@@ -59,6 +59,69 @@ struct ParseError {
   bool conversionFailure{false};
   // Filled only on non-simdjson failures; success path never touches it.
   std::string message;
+  struct VectorAppend {
+    BaseVector* vector;
+    size_t extent;
+    std::optional<vector_size_t> stringIndex;
+    size_t bufferSize{0};
+  };
+  folly::small_vector<VectorAppend, 8> appendedVectors;
+
+  void recordAppend(BaseVector& vector) {
+    if (!ignoreConversionErrors) {
+      return;
+    }
+    appendedVectors.push_back(
+        {&vector, static_cast<size_t>(vector.size()), std::nullopt});
+    // RowVector grows its children during resize but does not shrink them.
+    // Capture them too so a failed row leaves no allocated child slots.
+    if (vector.typeKind() == TypeKind::ROW) {
+      for (const auto& child : static_cast<RowVector&>(vector).children()) {
+        if (child) {
+          recordAppend(*child);
+        }
+      }
+    }
+  }
+
+  void writeString(
+      FlatVector<StringView>& vector,
+      vector_size_t index,
+      StringView value) {
+    if (ignoreConversionErrors && !value.isInline()) {
+      const auto& buffers = vector.stringBuffers();
+      appendedVectors.push_back(
+          {&vector,
+           buffers.size(),
+           index,
+           buffers.empty() ? 0 : buffers.back()->size()});
+    }
+    vector.set(index, value);
+  }
+
+  void rollbackAppends(size_t mark) {
+    while (appendedVectors.size() > mark) {
+      const auto [vector, extent, stringIndex, bufferSize] =
+          appendedVectors.back();
+      appendedVectors.pop_back();
+      if (!stringIndex.has_value()) {
+        vector->resize(extent);
+        continue;
+      }
+
+      auto& strings = *static_cast<FlatVector<StringView>*>(vector);
+      if (*stringIndex < strings.size()) {
+        strings.set(*stringIndex, StringView{});
+      }
+      const auto& buffers = strings.stringBuffers();
+      if (buffers.size() > extent) {
+        strings.setStringBuffers({buffers.begin(), buffers.begin() + extent});
+      }
+      if (extent != 0 && strings.stringBuffers().back()->size() != bufferSize) {
+        strings.stringBuffers().back()->setSize(bufferSize);
+      }
+    }
+  }
 
   FOLLY_ALWAYS_INLINE bool ok() const noexcept {
     return !failed;
@@ -469,10 +532,14 @@ FOLLY_NOINLINE bool writeNumberFallback(
         vec->asFlatVector<T>()->set(index, converted);
         return true;
       }
-      double number = 0;
-      VELOX_SJ_ASSIGN(number, value.get_double(), error);
-      if (!std::isfinite(number)) {
-        return error.failConversionFmt("Invalid JSON number");
+      std::string_view text;
+      if (!readJsonNumber(value, text, error)) {
+        return false;
+      }
+      double number;
+      if (!functions::flinksql::castStringToFloatingPoint(text, number) ||
+          !std::isfinite(number)) {
+        return error.failConversion(simdjson::NUMBER_OUT_OF_RANGE);
       }
       if (number > static_cast<double>(std::numeric_limits<T>::max()) ||
           number < static_cast<double>(std::numeric_limits<T>::min())) {
@@ -533,8 +600,8 @@ FOLLY_ALWAYS_INLINE bool writeNumber(
   return true;
 }
 
-bool writeCompactJson(
-    std::string_view text,
+bool writeJsonContainer(
+    JSONValue& value,
     vector_size_t index,
     FlatVector<StringView>& vector,
     ParseError& error);
@@ -574,22 +641,11 @@ inline bool writeVarchar(
       break;
     case simdjson::ondemand::json_type::array:
     case simdjson::ondemand::json_type::object: {
-      const auto* start = value.raw_json_token().data();
-      if (!validateSkippedValue(value, error)) {
-        return false;
-      }
-      // The cursor points to the enclosing delimiter after validation.
-      const char* end;
-      VELOX_SJ_ASSIGN(end, value.current_location(), error);
-      return writeCompactJson(
-          std::string_view(start, end - start),
-          index,
-          *vec->asFlatVector<StringView>(),
-          error);
+      return writeJsonContainer(
+          value, index, *vec->asFlatVector<StringView>(), error);
     }
   }
-  vec->asFlatVector<StringView>()->set(
-      index, StringView(text.data(), text.size()));
+  error.writeString(*vec->asFlatVector<StringView>(), index, StringView(text));
   return true;
 }
 
@@ -651,6 +707,7 @@ FOLLY_ALWAYS_INLINE bool writeValue(
     VectorPtr& vec,
     const std::shared_ptr<StreamJSONDeserializer>& complex,
     ParseError& error) {
+  const auto mark = error.appendedVectors.size();
   bool written;
   if (FOLLY_LIKELY(dispatch != FieldDispatch::kComplex)) {
     written = writeScalar(dispatch, e, index, vec, error);
@@ -670,6 +727,7 @@ FOLLY_ALWAYS_INLINE bool writeValue(
   if (!error.ignoreConversionErrors || !error.conversionFailure) {
     return false;
   }
+  error.rollbackAppends(mark);
   error.clear();
   vec->setNull(index, true);
   return true;
@@ -878,8 +936,8 @@ struct StreamBinaryDeserializer : StreamJSONDeserializer {
     }
     try {
       std::string bytes = folly::base64Decode(encoded);
-      vec->asFlatVector<StringView>()->set(
-          index, StringView(bytes.data(), bytes.size()));
+      error.writeString(
+          *vec->asFlatVector<StringView>(), index, StringView(bytes));
       return true;
     } catch (const folly::base64_decode_error& ex) {
       return error.failConversionFmt("Invalid JSON binary: {}", ex.what());
@@ -929,6 +987,7 @@ struct StreamArrayDeserializer : StreamJSONDeserializer {
     }
     size_t elementCount = 0;
     VELOX_SJ_ASSIGN(elementCount, jsonArray.count_elements(), error);
+    error.recordAppend(*elements);
     elements->resize(offset + static_cast<vector_size_t>(elementCount));
     vector_size_t count = 0;
     for (auto result : jsonArray) {
@@ -941,7 +1000,9 @@ struct StreamArrayDeserializer : StreamJSONDeserializer {
               elements,
               elementDeserializer_,
               error)) {
-        elements->resize(offset);
+        if (!error.ignoreConversionErrors) {
+          elements->resize(offset);
+        }
         return false;
       }
       ++count;
@@ -1004,11 +1065,16 @@ struct StreamMapDeserializer : StreamJSONDeserializer {
     }
     size_t fieldCount = 0;
     VELOX_SJ_ASSIGN(fieldCount, jsonObject.count_fields(), error);
+    const auto mark = error.appendedVectors.size();
+    error.recordAppend(*keys);
+    error.recordAppend(*values);
     keys->resize(offset + static_cast<vector_size_t>(fieldCount));
     values->resize(offset + static_cast<vector_size_t>(fieldCount));
     const auto rollback = [&]() {
-      keys->resize(offset);
-      values->resize(offset);
+      if (!error.ignoreConversionErrors) {
+        keys->resize(offset);
+        values->resize(offset);
+      }
       return false;
     };
     vector_size_t count = 0;
@@ -1061,10 +1127,12 @@ struct StreamMapDeserializer : StreamJSONDeserializer {
       }
     }
     if (invalidKey) {
+      error.rollbackAppends(mark);
       count = 0;
+    } else {
+      keys->resize(offset + count);
+      values->resize(offset + count);
     }
-    keys->resize(offset + count);
-    values->resize(offset + count);
     map->setOffsetAndSize(index, offset, count);
     map->setNull(index, invalidKey);
     return true;
@@ -1184,14 +1252,14 @@ struct StreamMapDeserializer : StreamJSONDeserializer {
         return true;
       }
       case TypeKind::VARCHAR:
-        keys->asFlatVector<StringView>()->set(
-            index, StringView(key.data(), key.size()));
+        error.writeString(
+            *keys->asFlatVector<StringView>(), index, StringView(key));
         return true;
       case TypeKind::VARBINARY: {
         try {
           const auto bytes = folly::base64Decode(key);
-          keys->asFlatVector<StringView>()->set(
-              index, StringView(bytes.data(), bytes.size()));
+          error.writeString(
+              *keys->asFlatVector<StringView>(), index, StringView(bytes));
           return true;
         } catch (const folly::base64_decode_error& ex) {
           return error.failConversionFmt(

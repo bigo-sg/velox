@@ -58,6 +58,11 @@ class PulsarConsumer {
       const TopicPartitionOffset& topicPartitionOffset,
       bool cumulative);
 
+  void acknowledge(
+      const std::string& partitionedTopic,
+      const ::pulsar::MessageId& messageId,
+      bool cumulative);
+
   const std::string& topic() const {
     return topic_;
   }

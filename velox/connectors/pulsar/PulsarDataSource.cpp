@@ -329,6 +329,8 @@ void PulsarDataSource::createConsumerForPartitions() {
   for (const auto& [partitionedTopic, topicPartitionOffset] :
        topicPartitionOffsets_) {
     TopicPartitionOffset resolvedTopicPartitionOffset = topicPartitionOffset;
+    const bool useSubscriptionCursor =
+        topicPartitionOffset.messageId.empty() && initialMessageId.empty();
     if (resolvedTopicPartitionOffset.messageId.empty()) {
       if (!initialMessageId.empty()) {
         resolvedTopicPartitionOffset.messageId = initialMessageId;
@@ -352,6 +354,12 @@ void PulsarDataSource::createConsumerForPartitions() {
                   "<initial-position:{}>", config_->getInitialPosition())
             : resolvedTopicPartitionOffset.messageId);
     resolvedTopicPartitionOffsets.push_back(resolvedTopicPartitionOffset);
+    if (useSubscriptionCursor) {
+      // Subscribe at the broker's cursor. Seeking to markDeletePosition can
+      // replay the last ACKed message, and resets the shared subscription.
+      // Keep the cursor in the data source for snapshots before the first read.
+      resolvedTopicPartitionOffsets.back().messageId.clear();
+    }
     resolvedTopicPartitionOffsetMap.insert_or_assign(
         resolvedTopicPartitionOffset.partitionedTopic,
         std::move(resolvedTopicPartitionOffset));
@@ -366,8 +374,10 @@ void PulsarDataSource::resetSplitState() {
   consumer_.reset();
   queue_.clear();
   consumePos_ = 0;
-  checkpointStateToCommit_.clear();
-  checkpointAckOffsets_.clear();
+  acknowledgePos_ = 0;
+  pendingCheckpoints_.clear();
+  checkpointMessages_.clear();
+  checkpointAcknowledgedThrough_ = 0;
   topicPartitionOffsets_.clear();
   cancelled_ = false;
   completeBlockingFuture();
@@ -576,6 +586,22 @@ std::optional<RowVectorPtr> PulsarDataSource::next(
   if (cancelled_) {
     return RowVectorPtr{nullptr};
   }
+  // A subsequent read confirms that the previous vector has been handed off.
+  // If an individual ACK fails partway, every ACK here is for an already
+  // returned batch. Cancellation leaves outstanding messages replayable.
+  const bool checkpointEnabled = config_->getCheckpointEnabled();
+  if (!checkpointEnabled) {
+    while (acknowledgePos_ < consumePos_) {
+      consumer_->acknowledge(queue_[acknowledgePos_].message, false);
+      ++acknowledgePos_;
+      ++acknowledgedMessages_;
+    }
+  }
+  if (consumePos_ == queue_.size()) {
+    queue_.clear();
+    consumePos_ = 0;
+    acknowledgePos_ = 0;
+  }
   if (queue_.empty()) {
     VELOX_CHECK_NOT_NULL(
         consumer_.get(),
@@ -603,27 +629,20 @@ std::optional<RowVectorPtr> PulsarDataSource::next(
   const auto output = std::static_pointer_cast<RowVector>(
       writtenRows == processDataSize ? outRow_
                                      : outRow_->slice(0, writtenRows));
-  // Acknowledge messages and advance offsets only after the full batch is
-  // ready to return. Include rows skipped with json.ignore-parse-errors.
-  const bool acknowledge = !config_->getCheckpointEnabled();
+  // Include ignored records in the acknowledged prefix once this batch
+  // is delivered or covered by a completed checkpoint.
   for (size_t pos = 0; pos < processDataSize; ++pos) {
     const auto& message = queue_[pos + consumePos_];
-    const auto consumedTopicPartitionOffset =
-        consumer_->topicPartitionOffset(message.message);
-    if (acknowledge) {
-      consumer_->acknowledge(message.message, false);
+    auto offset = consumer_->topicPartitionOffset(message.message);
+    topicPartitionOffsets_.insert_or_assign(offset.partitionedTopic, offset);
+    if (checkpointEnabled) {
+      checkpointMessages_.push_back(
+          {std::move(offset.partitionedTopic), message.message.getMessageId()});
     }
-    topicPartitionOffsets_.insert_or_assign(
-        consumedTopicPartitionOffset.partitionedTopic,
-        consumedTopicPartitionOffset);
     completedBytes_ += message.payload.size();
   }
   completedRows_ += processDataSize;
   consumePos_ += processDataSize;
-  if (consumePos_ >= queue_.size()) {
-    queue_.clear();
-    consumePos_ = 0;
-  }
   return output;
 }
 
@@ -644,34 +663,42 @@ std::vector<std::string> PulsarDataSource::snapshotState(int64_t checkpointId) {
       config_->getSubscriptionName(),
       config_->getFormat(),
       std::move(topicPartitionOffsets));
-  checkpointStateToCommit_ = snapshotToJson(checkpointId, split);
-  checkpointAckOffsets_ = topicPartitionOffsets_;
-  return {checkpointStateToCommit_};
+  auto record = snapshotToJson(checkpointId, split);
+  pendingCheckpoints_.insert_or_assign(
+      checkpointId,
+      PendingCheckpoint{
+          record, checkpointAcknowledgedThrough_ + checkpointMessages_.size()});
+  return {std::move(record)};
 }
 
-std::vector<std::string> PulsarDataSource::commit(int64_t) {
-  if (checkpointStateToCommit_.empty()) {
+std::vector<std::string> PulsarDataSource::commit(int64_t checkpointId) {
+  const auto end = pendingCheckpoints_.upper_bound(checkpointId);
+  if (end == pendingCheckpoints_.begin()) {
     return {};
   }
 
-  auto consumer = consumer_;
-  if (!consumer || consumer->closed()) {
-    LOG(WARNING) << fmt::format(
-        "Skip committing Pulsar checkpoint because consumer is {}.",
-        consumer ? "closed" : "not created");
+  if (!consumer_ || consumer_->closed()) {
+    LOG(WARNING)
+        << "Skip committing Pulsar checkpoint because the consumer is closed";
     return {};
   }
 
-  for (const auto& [_, topicPartitionOffset] : checkpointAckOffsets_) {
-    if (!topicPartitionOffset.messageId.empty()) {
-      consumer->acknowledge(topicPartitionOffset, true);
-    }
+  const auto& checkpoint = std::prev(end)->second;
+  while (checkpointAcknowledgedThrough_ < checkpoint.acknowledgeThrough) {
+    // Individual ACKs also work with Shared and Key_Shared subscriptions.
+    const auto& message = checkpointMessages_.front();
+    consumer_->acknowledge(message.partitionedTopic, message.messageId, false);
+    checkpointMessages_.pop_front();
+    ++checkpointAcknowledgedThrough_;
+    ++acknowledgedMessages_;
   }
-
-  std::vector<std::string> committed{checkpointStateToCommit_};
-  checkpointStateToCommit_.clear();
-  checkpointAckOffsets_.clear();
+  std::vector<std::string> committed{checkpoint.record};
+  pendingCheckpoints_.erase(pendingCheckpoints_.begin(), end);
   return committed;
+}
+
+void PulsarDataSource::abortCheckpoint(int64_t checkpointId) {
+  pendingCheckpoints_.erase(checkpointId);
 }
 
 void PulsarDataSource::restoreState(
