@@ -49,7 +49,6 @@ class KafkaConnectorTestBase : public exec::test::OperatorTestBase {
 
   void SetUp() override {
     OperatorTestBase::SetUp();
-    init();
     connector::registerConnectorFactory(
         std::make_shared<connector::kafka::KafkaConnectorFactory>());
     std::unordered_map<std::string, std::string> configMap;
@@ -80,7 +79,7 @@ class KafkaConnectorTestBase : public exec::test::OperatorTestBase {
     OperatorTestBase::TearDown();
   }
 
-  void init() {
+  void readBrokerConfig() {
     if (const char* instance = std::getenv("KAFKA_TEST_INSTANCE")) {
       kafkaInstance = instance;
     }

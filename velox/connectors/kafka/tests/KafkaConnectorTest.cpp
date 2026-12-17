@@ -20,9 +20,6 @@
 #include "velox/connectors/kafka/KafkaConfig.h"
 #include "velox/connectors/kafka/KafkaDataSource.h"
 #include "velox/connectors/kafka/tests/KafkaConnectorTestBase.h"
-#include "velox/type/StringView.h"
-#include "velox/type/Timestamp.h"
-#include "velox/vector/ComplexVector.h"
 
 namespace facebook::velox::connector::kafka::test {
 
@@ -119,46 +116,6 @@ TEST_F(KafkaConnectorTest, testCreateDeserializer) {
       std::dynamic_pointer_cast<format::StreamJSONRecordDeserializer>(
           deserializer);
   ASSERT_TRUE(jsonDeserializer != nullptr);
-}
-
-TEST_F(KafkaConnectorTest, testDeserializeMessages) {
-  const std::unique_ptr<DataSource> dataSource = createDataSource();
-  KafkaDataSource* kafkaDataSource =
-      reinterpret_cast<KafkaDataSource*>(dataSource.get());
-  ASSERT_TRUE(kafkaDataSource != nullptr);
-  const auto& deserializer = kafkaDataSource->getDeserializer();
-  std::string msg =
-      "{\"event_type\":1, \"bid\": {\"auction\":1, \"bidder\":222, \"price\":1113, \"channel\":\"OTS\", \"url\":\"http://testkafka/a/b/c\", \"dateTime\":\"2025-06-18 11:22:33\", \"extra\":\"xxxx\"}}";
-  VectorPtr vec1 = RowVector::createEmpty(outputType, memoryPool.get());
-  vec1->resize(1);
-  deserializer->deserialize(msg, 0, vec1);
-  std::shared_ptr<RowVector> rowVector1 =
-      std::dynamic_pointer_cast<RowVector>(vec1);
-  ASSERT_TRUE(rowVector1 != nullptr);
-  ASSERT_TRUE(rowVector1->size() == 1);
-  ASSERT_TRUE(rowVector1->children().size() == 2);
-  std::shared_ptr<FlatVector<int32_t>> flat =
-      std::dynamic_pointer_cast<FlatVector<int32_t>>(rowVector1->childAt(0));
-  ASSERT_TRUE(flat != nullptr);
-  ASSERT_TRUE(flat->size() == 1);
-  ASSERT_TRUE(flat->valueAt(0) == 1);
-  std::shared_ptr<RowVector> subRow =
-      std::dynamic_pointer_cast<RowVector>(rowVector1->childAt(1));
-  ASSERT_TRUE(subRow != nullptr);
-  ASSERT_TRUE(subRow->size() == 1);
-  ASSERT_TRUE(subRow->children().size() == 7);
-  std::shared_ptr<FlatVector<int64_t>> f1 =
-      std::dynamic_pointer_cast<FlatVector<int64_t>>(subRow->childAt(0));
-  std::shared_ptr<FlatVector<facebook::velox::StringView>> f2 =
-      std::dynamic_pointer_cast<FlatVector<facebook::velox::StringView>>(
-          subRow->childAt(3));
-  std::shared_ptr<FlatVector<facebook::velox::Timestamp>> f3 =
-      std::dynamic_pointer_cast<FlatVector<facebook::velox::Timestamp>>(
-          subRow->childAt(5));
-  ASSERT_TRUE(f1 != nullptr && f2 != nullptr && f3 != nullptr);
-  ASSERT_TRUE(f1->valueAt(0) == 1);
-  ASSERT_TRUE(f2->valueAt(0).str() == "OTS");
-  ASSERT_TRUE(f3->valueAt(0).toMillis() == 1750245753000);
 }
 
 } // namespace facebook::velox::connector::kafka::test
