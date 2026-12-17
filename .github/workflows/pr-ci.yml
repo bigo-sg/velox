@@ -24,11 +24,11 @@ jobs:
   authorize:
     if: >-
       github.event.issue.pull_request &&
-      github.event.comment.body == '/run-ci' &&
-      github.event.comment.user.id == github.event.issue.user.id
+      github.event.comment.body == '/run-ci'
     runs-on: ubuntu-latest
     permissions:
       pull-requests: read
+      contents: read
       statuses: write
     outputs:
       head: ${{ steps.pr.outputs.head }}
@@ -42,15 +42,36 @@ jobs:
         with:
           script: |
             const { owner, repo } = context.repo;
-            const actor = context.payload.comment.user.id;
+            const actorId = context.payload.comment.user.id;
+            const actorLogin = context.payload.comment.user.login;
             if (context.payload.comment.body !== '/run-ci') return;
             const pull_number = context.issue.number;
+            const writePermissions = new Set(['write', 'maintain', 'admin']);
+            async function canTriggerCi(pr) {
+              if (pr.user.id === actorId) {
+                return true;
+              }
+              const { data } = await github.rest.repos.getCollaboratorPermissionLevel({
+                owner,
+                repo,
+                username: actorLogin,
+              });
+              return writePermissions.has(data.permission);
+            }
             let pr;
             for (let i = 0; i < 5; ++i) {
               ({ data: pr } = await github.rest.pulls.get({ owner, repo, pull_number }));
-              if (pr.state !== 'open' || pr.user.id !== actor) return;
+              if (pr.state !== 'open') {
+                return;
+              }
               if (pr.mergeable !== null) break;
               await new Promise(resolve => setTimeout(resolve, 2000));
+            }
+            if (!(await canTriggerCi(pr))) {
+              core.setFailed(
+                'Only the PR author or a collaborator with write (or higher) access can run /run-ci.'
+              );
+              return;
             }
             if (pr.mergeable !== true || !pr.merge_commit_sha) {
               core.setFailed('GitHub could not prepare a merge commit for this pull request.');
