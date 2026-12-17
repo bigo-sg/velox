@@ -504,9 +504,13 @@ std::optional<Timestamp> flinkParseTimestampWithFormatter(
   } catch (...) {
     return std::nullopt;
   }
-  // Release builds let an illegal (wrapped-negative) nanos through the
-  // Timestamp constructor; guard it into a NULL row.
-  if (parsed->timestamp.getNanos() > Timestamp::kMaxNanos) {
+  // Release builds let an illegal (wrapped-negative) nanos and a seconds
+  // value beyond the Timestamp range (a huge year) through the Timestamp
+  // constructor, where the debug build throws into the catch above; guard
+  // both into a NULL row, which is also Flink's result.
+  if (parsed->timestamp.getNanos() > Timestamp::kMaxNanos ||
+      parsed->timestamp.getSeconds() < Timestamp::kMinSeconds ||
+      parsed->timestamp.getSeconds() > Timestamp::kMaxSeconds) {
     return std::nullopt;
   }
   // Flink's fromTemporalAccessor defaults a missing year to 1970, the engine

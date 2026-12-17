@@ -216,7 +216,7 @@ TEST_F(StringFormatterTest, testDoubleFormatterToString) {
   for (size_t i = 0; i < cases.size(); ++i) {
     std::stringstream ss;
     formatter->toString(row, rowType, i, ss);
-    ASSERT_EQ(cases[i].expected, ss.str())
+    ASSERT_EQ("+I[" + cases[i].expected + "]", ss.str())
         << "input double bit pattern: " << std::hexfloat << cases[i].input;
   }
 }
