@@ -137,8 +137,7 @@ StreamElementPtr StatefulTask::next(ContinueFuture* future, int32_t& retCode) {
   retCode = 0;
   if (!pendings_.empty()) {
     return popOutput();
-  } else if (state() == exec::TaskState::kFinished) {
-    // If the task is already finished, return null and 1 for retCode.
+  } else if (inputFinished_ || state() == exec::TaskState::kFinished) {
     retCode = 1;
     return nullptr;
   }
@@ -166,7 +165,9 @@ StreamElementPtr StatefulTask::next(ContinueFuture* future, int32_t& retCode) {
   }
   if (operatorChain_->isFinished()) {
     operatorChain_->finish();
-    closeOperatorChain();
+    // Flink may still snapshot or complete a checkpoint after end of input.
+    // Keep the operators and driver alive until the embedding layer closes.
+    inputFinished_ = true;
     if (!pendings_.empty()) {
       return popOutput();
     }
@@ -200,23 +201,29 @@ std::shared_ptr<NativeCallbackBridge> StatefulTask::nativeCallbackBridge()
 }
 
 void StatefulTask::notifyWatermark(int64_t watermark, int32_t index) {
-  operatorChain_->processWatermark(watermark, index);
+  if (operatorChain_ && !inputFinished_) {
+    operatorChain_->processWatermark(watermark, index);
+  }
 }
 
 void StatefulTask::notifyWatermark(int64_t watermark) {
-  operatorChain_->processWatermark(watermark, 0);
+  notifyWatermark(watermark, 0);
 }
 
 void StatefulTask::notifyWatermarkStatus(bool idle, int32_t index) {
-  operatorChain_->processWatermarkStatus(idle, index);
+  if (operatorChain_ && !inputFinished_) {
+    operatorChain_->processWatermarkStatus(idle, index);
+  }
 }
 
 void StatefulTask::notifyWatermarkStatus(bool idle) {
-  operatorChain_->processWatermarkStatus(idle);
+  if (operatorChain_ && !inputFinished_) {
+    operatorChain_->processWatermarkStatus(idle);
+  }
 }
 
 void StatefulTask::checkWatermarkStatus(int64_t now) {
-  if (operatorChain_) {
+  if (operatorChain_ && !inputFinished_) {
     operatorChain_->checkWatermarkStatus(now);
   }
 }
@@ -265,10 +272,6 @@ void StatefulTask::finish() {
   // Native task destruction uses this entry point for failures and
   // cancellation. Discard unpublished output before releasing the operators.
   pendings_.clear();
-  closeOperatorChain();
-}
-
-void StatefulTask::closeOperatorChain() {
   if (operatorChain_) {
     operatorChain_->close();
     // TODO: update operator stats

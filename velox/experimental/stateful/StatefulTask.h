@@ -59,6 +59,8 @@ class StatefulTask : public exec::Task {
   ///
   /// The caller is required to add all the necessary splits, and signal
   /// no-more-splits before calling 'next' for the first time.
+  /// After consuming the output and handling final checkpoint callbacks,
+  /// the caller must call finish() to release the task.
   StreamElementPtr next(int32_t& retCode);
 
   StreamElementPtr next(ContinueFuture* future, int32_t& retCode);
@@ -88,7 +90,7 @@ class StatefulTask : public exec::Task {
 
   void init();
 
-  // Release the task and discard pending output during cleanup.
+  // Release the task after checkpoint callbacks are done, or on cancellation.
   void finish();
 
   // get stats for stateful task.
@@ -112,11 +114,10 @@ class StatefulTask : public exec::Task {
   void initStateBackend(
       const std::shared_ptr<const KeyedStateBackendParameters> parameters);
 
-  void closeOperatorChain();
-
   StreamElementPtr popOutput();
 
   std::unique_ptr<StatefulOperator> operatorChain_;
+  bool inputFinished_{false};
 
   // A task may have multi outputs once run,
   // store them and return one by one.

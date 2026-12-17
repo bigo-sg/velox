@@ -132,10 +132,16 @@ void WatermarkAssigner::processWatermark(int64_t timestamp, int32_t index) {
 }
 
 void WatermarkAssigner::processWatermarkStatus(bool idle) {
-  if (idleTracker_.isIdle() != idle) {
-    idleTracker_.setIdle(idle);
-    emitWatermarkStatus(idle);
+  if (idleTracker_.isIdle() == idle) {
+    return;
   }
+  if (!idle && idleTracker_.isEnabled()) {
+    // Start a fresh idle timeout when the upstream input becomes active.
+    idleTracker_.onRecord(TimeWindowUtil::getCurrentProcessingTime());
+  } else {
+    idleTracker_.setIdle(idle);
+  }
+  emitWatermarkStatus(idle);
 }
 
 void WatermarkAssigner::processWatermarkStatus(bool idle, int32_t index) {

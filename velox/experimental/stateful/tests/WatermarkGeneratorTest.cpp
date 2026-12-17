@@ -23,6 +23,7 @@
 #include "velox/experimental/stateful/WatermarkSource.h"
 #include "velox/experimental/stateful/window/TimeWindowUtil.h"
 
+#include <folly/ScopeGuard.h>
 #include <folly/init/Init.h>
 #include <folly/synchronization/Baton.h>
 #include <gtest/gtest.h>
@@ -1133,6 +1134,33 @@ TEST_F(WatermarkGeneratorTest, upstreamIdleIsClearedBeforeTerminalWatermark) {
   assigner.close();
 }
 
+TEST_F(WatermarkGeneratorTest, upstreamActiveRestartsIdleTimeout) {
+  auto spy = std::make_unique<SpyStatefulOperator>(driverCtx_.get());
+  auto* capture = spy.get();
+  std::vector<StatefulOperatorPtr> targets;
+  targets.push_back(std::move(spy));
+  constexpr int64_t idleTimeout = 100;
+  WatermarkAssigner assigner(
+      std::make_unique<TimestampProjectionOperator>(driverCtx_.get()),
+      std::move(targets),
+      idleTimeout,
+      0,
+      1'000);
+  assigner.initialize();
+
+  const auto now = TimeWindowUtil::getCurrentProcessingTime();
+  assigner.checkWatermarkStatus(now - idleTimeout - 1);
+  assigner.checkWatermarkStatus(now);
+  assigner.processWatermarkStatus(false, 0);
+  assigner.checkWatermarkStatus(now);
+  EXPECT_EQ((std::vector<bool>{true, false}), capture->watermarkStatuses());
+  assigner.checkWatermarkStatus(
+      TimeWindowUtil::getCurrentProcessingTime() + idleTimeout + 1);
+  EXPECT_EQ(
+      (std::vector<bool>{true, false, true}), capture->watermarkStatuses());
+  assigner.close();
+}
+
 TEST_F(WatermarkGeneratorTest, periodicWatermarkWhileTaskProducesRecords) {
   class Bridge : public NativeCallbackBridge {
    public:
@@ -1172,6 +1200,7 @@ TEST_F(WatermarkGeneratorTest, terminalWatermarkRequiresEndOfInput) {
     SCOPED_TRACE(exhaustInput);
     auto task = makeWatermarkTask(2, 50, 100);
     task->init();
+    auto closeTask = folly::makeGuard([&] { task->finish(); });
 
     int32_t code;
     auto output = task->next(code);
@@ -1191,6 +1220,27 @@ TEST_F(WatermarkGeneratorTest, terminalWatermarkRequiresEndOfInput) {
     EXPECT_EQ(nullptr, task->next(code));
     EXPECT_EQ(1, code);
   }
+}
+
+TEST_F(WatermarkGeneratorTest, checkpointCallbacksAfterEndOfInput) {
+  auto task = makeWatermarkTask(1, 50, 100);
+  task->init();
+  auto closeTask = folly::makeGuard([&] { task->finish(); });
+
+  int32_t code;
+  auto output = task->next(code);
+  ASSERT_TRUE(output && output->isRecord());
+  output = task->next(code);
+  ASSERT_TRUE(output && output->isWatermark());
+  EXPECT_EQ(nullptr, task->next(code));
+  EXPECT_EQ(1, code);
+
+  EXPECT_TRUE(task->snapshotState(1).empty());
+  EXPECT_TRUE(task->notifyCheckpointComplete(1).empty());
+  EXPECT_NO_THROW(task->notifyCheckpointAborted(2));
+  EXPECT_FALSE(task->statefulTaskStats().pipelineStats.empty());
+  EXPECT_EQ(nullptr, task->next(code));
+  EXPECT_EQ(1, code);
 }
 
 TEST_F(WatermarkGeneratorTest, watermarkSourceInterleavesBatchWatermarks) {
