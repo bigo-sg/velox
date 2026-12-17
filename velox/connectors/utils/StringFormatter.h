@@ -272,9 +272,13 @@ struct DefaultFormatter : public StringFormatter {
 
  protected:
   inline const void toString(const T& t, std::stringstream& ss) {
-    if constexpr (
-        std::is_same_v<T, int8_t> || std::is_same_v<T, int16_t> ||
-        std::is_same_v<T, int32_t> || std::is_same_v<T, int64_t>) {
+    if constexpr (std::is_same_v<T, int8_t>) {
+      // Flink prints a TINYINT as a number; streaming an int8_t prints a
+      // character.
+      ss << static_cast<int32_t>(t);
+    } else if constexpr (
+        std::is_same_v<T, int16_t> || std::is_same_v<T, int32_t> ||
+        std::is_same_v<T, int64_t>) {
       ss << t;
     } else if constexpr (
         std::is_same_v<T, float> || std::is_same_v<T, double>) {

@@ -119,6 +119,27 @@ TEST_F(StringFormatterTest, testRowFormatterToString) {
   ASSERT_TRUE(ssPrefix.str() == "-U[99, +I[1, 2], null]");
 }
 
+TEST_F(StringFormatterTest, testTinyintPrintsAsNumber) {
+  auto rowType = ROW({{"b", TINYINT()}});
+  auto formatter = createFormatter(rowType, tz::locateZone("UTC"));
+  auto column =
+      BaseVector::create<FlatVector<int8_t>>(TINYINT(), 2, memoryPool.get());
+  column->asFlatVector<int8_t>()->set(0, 7);
+  column->asFlatVector<int8_t>()->set(1, -1);
+  auto row = std::make_shared<RowVector>(
+      memoryPool.get(),
+      rowType,
+      /*nulls=*/nullptr,
+      2,
+      std::vector<VectorPtr>{column});
+  std::stringstream ss;
+  formatter->toString(row, rowType, 0, ss);
+  ASSERT_EQ("+I[7]", ss.str());
+  ss.str("");
+  formatter->toString(row, rowType, 1, ss);
+  ASSERT_EQ("+I[-1]", ss.str());
+}
+
 TEST_F(StringFormatterTest, testFlinkTimestampToString) {
   // A TIMESTAMP renders as java.time.LocalDateTime.toString(): seconds are
   // kept unless they and the fraction are zero, the fraction is as short as
