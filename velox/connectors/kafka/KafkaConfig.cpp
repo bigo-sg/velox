@@ -143,6 +143,7 @@ cppkafka::Configuration ConnectionConfig::getCppKafkaConfiguration() const {
   conf.set("auto.offset.reset", getAutoOffsetReset());
   conf.set("queued.min.messages", getQueuedMinMessages());
   conf.set("enable.auto.commit", getEnableAutoCommit());
+  conf.set("enable.auto.offset.store", false);
   conf.set("auto.commit.interval.ms", 2000);
   conf.set("enable.partition.eof", getEnablePartitionEof());
   return conf;

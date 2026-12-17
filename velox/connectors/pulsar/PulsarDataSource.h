@@ -62,6 +62,8 @@ class PulsarDataSource : public DataSource {
     return completedRows_;
   }
 
+  uint64_t getDeserializeFailed() const override;
+
   std::vector<std::string> snapshotState(int64_t checkpointId) override;
 
   void restoreState(const std::vector<std::string>& checkpointRecords) override;

@@ -24,7 +24,7 @@ add_test(
   NAME velox_kafka_connector_test
   COMMAND velox_kafka_connector_test --gtest_filter=-KafkaConnectorBrokerTest.*)
 
-velox_link_libraries(
+target_link_libraries(
   velox_kafka_connector_test
   velox_kafka_connector
   velox_connector_format

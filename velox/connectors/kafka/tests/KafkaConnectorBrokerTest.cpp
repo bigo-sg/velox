@@ -16,6 +16,8 @@
 
 #include <folly/json.h>
 #include <gtest/gtest.h>
+#include <thread>
+#include "velox/common/base/tests/GTestUtils.h"
 #include "velox/connectors/Connector.h"
 #include "velox/connectors/kafka/KafkaDataSource.h"
 #include "velox/connectors/kafka/tests/KafkaConnectorTestBase.h"
@@ -176,6 +178,7 @@ TEST_F(KafkaConnectorBrokerTest, testKafkaSourceSkipsMalformedJson) {
   const auto* auctions = bids->childAt(0)->asFlatVector<int64_t>();
   EXPECT_TRUE(auctions->isNullAt(1));
   EXPECT_EQ(auctions->valueAt(2), 10);
+  EXPECT_EQ(kafkaDataSource->getCompletedRows(), 4);
   ASSERT_EQ(
       kafkaDataSource->runtimeStats().at("deserializeFailed").value, 1);
 }
@@ -201,8 +204,87 @@ TEST_F(KafkaConnectorBrokerTest, testKafkaSourceAllMalformedJsonReturnsEmpty) {
   ASSERT_TRUE(result.has_value());
   ASSERT_NE(result.value(), nullptr);
   ASSERT_EQ(result.value()->size(), 0);
+  EXPECT_EQ(kafkaDataSource->getCompletedRows(), 2);
   ASSERT_EQ(
       kafkaDataSource->runtimeStats().at("deserializeFailed").value, 2);
+}
+
+TEST_F(KafkaConnectorBrokerTest, testStrictJsonFailureDoesNotStoreOffsets) {
+  using namespace std::chrono_literals;
+
+  cppkafka::Consumer observer(
+      {{"metadata.broker.list", kafkaInstance},
+       {"group.id", kafkaConsumeGroupId},
+       {"enable.auto.commit", false}});
+  const cppkafka::TopicPartition partition(kafkaTopic, 0);
+  const auto startOffset = std::get<1>(observer.query_offsets(partition));
+  const auto committedOffset = [&] {
+    return observer.get_offsets_committed({partition}, 5s)[0].get_offset();
+  };
+
+  auto tableHandle = createKafkaTableHandle();
+  auto& params = tableHandle->getTableParameters();
+  params[ConnectionConfig::kEnableAutoCommit] = "true";
+  const auto queryCtx = createQueryCtx();
+  const auto openSource = [&](int64_t offset) {
+    auto source =
+        getConnector(kKafkaConnectorId)
+            ->createDataSource(outputType, tableHandle, {}, queryCtx.get());
+    std::unordered_map<std::string, std::vector<std::pair<uint32_t, int64_t>>>
+        partitions{{kafkaTopic, {{0, offset}}}};
+    source->addSplit(std::make_shared<KafkaConnectorSplit>(
+        kKafkaConnectorId,
+        kafkaInstance,
+        kafkaConsumeGroupId,
+        kafkaDataFormat,
+        true,
+        "earliest",
+        partitions));
+    return source;
+  };
+
+  auto source = openSource(startOffset);
+  sendMessageToKafka(R"({"event_type":21})");
+  ContinueFuture future{folly::Unit{}};
+  auto result = source->next(0, future);
+  ASSERT_TRUE(result.has_value());
+  ASSERT_NE(result.value(), nullptr);
+  ASSERT_EQ(result.value()->size(), 1);
+
+  // Verify that auto-commit still publishes an offset after a successful read.
+  const auto expectedOffset = startOffset + 1;
+  for (auto deadline = std::chrono::steady_clock::now() + 6s;
+       committedOffset() != expectedOffset &&
+       std::chrono::steady_clock::now() < deadline;) {
+    std::this_thread::sleep_for(100ms);
+  }
+  ASSERT_EQ(committedOffset(), expectedOffset);
+
+  sendMessageToKafka(R"({"event_type":22})");
+  sendMessageToKafka(R"({"event_type":truX})");
+  VELOX_ASSERT_THROW(source->next(0, future), "Failed to deserialize JSON");
+  EXPECT_EQ(source->getCompletedRows(), 1);
+  const auto state = source->snapshotState(1);
+  ASSERT_EQ(state.size(), 1);
+  EXPECT_EQ(
+      folly::parseJson(state[0])["topicPartitions"][0]["offset"].asInt(),
+      expectedOffset);
+
+  // Keep the failed consumer alive for longer than the auto-commit interval.
+  std::this_thread::sleep_for(3s);
+  const auto restartOffset = committedOffset();
+  ASSERT_EQ(restartOffset, expectedOffset);
+  source.reset();
+
+  params[ConnectionConfig::kIgnoreParseErrors] = "true";
+  auto restarted = openSource(restartOffset);
+  result = restarted->next(0, future);
+  ASSERT_TRUE(result.has_value());
+  ASSERT_NE(result.value(), nullptr);
+  ASSERT_EQ(result.value()->size(), 1);
+  EXPECT_EQ(
+      result.value()->childAt(0)->asFlatVector<int32_t>()->valueAt(0), 22);
+  EXPECT_EQ(restarted->getDeserializeFailed(), 1);
 }
 
 TEST_F(KafkaConnectorBrokerTest, testSnapshotStateRecordsSplitOffset) {

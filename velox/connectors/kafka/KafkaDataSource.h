@@ -72,6 +72,8 @@ class KafkaDataSource : public DataSource {
     return completedRows_;
   }
 
+  uint64_t getDeserializeFailed() const override;
+
   std::unordered_map<std::string, RuntimeCounter> runtimeStats() override;
 
   /// For test.

@@ -41,8 +41,14 @@ class TestTableHandle : public connector::ConnectorTableHandle {
 
 class TestSplit : public connector::ConnectorSplit {
  public:
-  explicit TestSplit(uint32_t delayMs)
-      : connector::ConnectorSplit(kTestConnectorId), delayMs_{delayMs} {
+  explicit TestSplit(
+      uint32_t delayMs,
+      uint64_t deserializeFailures = 0,
+      bool emitRows = true)
+      : connector::ConnectorSplit(kTestConnectorId),
+        deserializeFailures{deserializeFailures},
+        emitRows{emitRows},
+        delayMs_{delayMs} {
     scheduler_.start();
   }
 
@@ -64,6 +70,9 @@ class TestSplit : public connector::ConnectorSplit {
     return std::move(future);
   }
 
+  const uint64_t deserializeFailures;
+  const bool emitRows;
+
  private:
   const uint32_t delayMs_;
   folly::FunctionScheduler scheduler_;
@@ -78,6 +87,8 @@ class TestDataSource : public connector::DataSource {
     auto testSplit = std::dynamic_pointer_cast<TestSplit>(split);
     VELOX_CHECK_NOT_NULL(testSplit);
     future_ = testSplit->touch();
+    splitDeserializeFailures_ = testSplit->deserializeFailures;
+    emitRows_ = testSplit->emitRows;
     needSplit_ = false;
   }
 
@@ -93,6 +104,10 @@ class TestDataSource : public connector::DataSource {
     }
 
     needSplit_ = true;
+    deserializeFailures_ += splitDeserializeFailures_;
+    if (!emitRows_) {
+      return RowVector::createEmpty(ROW({"a"}, {BIGINT()}), pool_);
+    }
     auto data =
         BaseVector::create<FlatVector<int64_t>>({BIGINT()}, size, pool_);
     for (auto i = 0; i < size; i++) {
@@ -121,13 +136,20 @@ class TestDataSource : public connector::DataSource {
     return 0;
   }
 
+  uint64_t getDeserializeFailed() const override {
+    return deserializeFailures_;
+  }
+
   std::unordered_map<std::string, RuntimeCounter> runtimeStats() override {
-    return {};
+    return {{kDeserializeFailed, RuntimeCounter(getDeserializeFailed())}};
   }
 
  private:
   memory::MemoryPool* pool_;
   bool needSplit_{true};
+  bool emitRows_{true};
+  uint64_t splitDeserializeFailures_{0};
+  uint64_t deserializeFailures_{0};
   ContinueFuture future_{ContinueFuture::makeEmpty()};
 };
 
@@ -189,6 +211,8 @@ class AsyncConnectorTest : public OperatorTestBase {
 
   void TearDown() override {
     connector::unregisterConnector(kTestConnectorId);
+    connector::unregisterConnectorFactory(
+        TestConnectorFactory::kTestConnectorName);
     OperatorTestBase::TearDown();
   }
 };
@@ -221,6 +245,42 @@ TEST_F(AsyncConnectorTest, basic) {
     const auto& scanStats = stats.at(scanId);
     ASSERT_GT(scanStats.blockedWallNanos, 0);
   }
+}
+
+TEST_F(AsyncConnectorTest, reportsDeserializeFailuresDuringScan) {
+  core::PlanNodeId scanId;
+  auto plan = PlanBuilder()
+                  .startTableScan()
+                  .outputType(ROW({"a"}, {BIGINT()}))
+                  .tableHandle(std::make_shared<TestTableHandle>())
+                  .endTableScan()
+                  .capturePlanNodeId(scanId)
+                  .planFragment();
+  auto task = Task::create(
+      "deserialize-failures",
+      std::move(plan),
+      0,
+      core::QueryCtx::create(),
+      Task::ExecutionMode::kSerial);
+
+  const auto failedRows = [&] {
+    return toPlanStats(task->taskStats())
+        .at(scanId)
+        .customStats.at(DataSource::kDeserializeFailed)
+        .sum;
+  };
+
+  task->addSplit(scanId, Split(std::make_shared<TestSplit>(0, 2)));
+  task->addSplit(scanId, Split(std::make_shared<TestSplit>(0, 3, false)));
+  task->addSplit(scanId, Split(std::make_shared<TestSplit>(0)));
+  task->noMoreSplits(scanId);
+
+  ASSERT_NE(task->next(), nullptr);
+  EXPECT_EQ(failedRows(), 2);
+  ASSERT_NE(task->next(), nullptr);
+  EXPECT_EQ(failedRows(), 5);
+  ASSERT_EQ(task->next(), nullptr);
+  EXPECT_EQ(failedRows(), 5);
 }
 
 } // namespace facebook::velox::exec::test

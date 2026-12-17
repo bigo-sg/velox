@@ -108,6 +108,10 @@ const void KafkaConsumer::consumeBatch(
   }
 }
 
+void KafkaConsumer::storeOffsets(const cppkafka::TopicPartitionList& tps) {
+  consumer_->store_offsets(tps);
+}
+
 void KafkaConsumer::commit(const cppkafka::TopicPartitionList& tps) {
   consumer_->commit(tps);
 }

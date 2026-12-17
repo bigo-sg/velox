@@ -133,11 +133,23 @@ TEST_F(StreamJSONRecordDeserializerTest, testDeserializeFlinkHiveTypes) {
   ASSERT_EQ(elements->childAt(1)->asFlatVector<StringView>()->valueAt(2).str(), "y");
 }
 
-TEST_F(StreamJSONRecordDeserializerTest, testHugeIntUnsupported) {
-  auto type = ROW({"huge"}, {HUGEINT()});
-  EXPECT_THROW(
-      StreamJSONRecordDeserializer(type, pool_.get()),
-      std::exception);
+TEST_F(StreamJSONRecordDeserializerTest, testHugeInt) {
+  const auto type = ROW({"huge"}, {HUGEINT()});
+  StreamJSONRecordDeserializer deserializer(type, pool_.get());
+  VectorPtr vector = RowVector::createEmpty(type, pool_.get());
+  vector->resize(3);
+
+  ASSERT_TRUE(
+      deserializer.deserialize(R"({"huge":9223372036854775807})", 0, vector));
+  ASSERT_TRUE(
+      deserializer.deserialize(R"({"huge":-9223372036854775808})", 1, vector));
+  ASSERT_TRUE(deserializer.deserialize(R"({"huge":null})", 2, vector));
+
+  const auto* values =
+      vector->as<RowVector>()->childAt(0)->asFlatVector<int128_t>();
+  EXPECT_EQ(values->valueAt(0), std::numeric_limits<int64_t>::max());
+  EXPECT_EQ(values->valueAt(1), std::numeric_limits<int64_t>::min());
+  EXPECT_TRUE(values->isNullAt(2));
 }
 
 TEST_F(StreamJSONRecordDeserializerTest, testDecimalWithJsonWhitespace) {
@@ -426,6 +438,21 @@ TEST_F(StreamJSONRecordDeserializerTest, coercesJsonTokensToFlinkBoolean) {
   expectBool(R"({"v":" TrUE\t"})", true);
   expectBool(R"({"v":"trueA"})", false);
   expectBool(R"({"v":"bad"})", false);
+  expectBool(R"({"v":[true,{"nested":1}],"tail":7})", false);
+  expectBool(R"({"v":{"nested":[false,null]},"tail":7})", false);
+
+  const char* malformedContainers[] = {
+      R"({"v":[truX],"tail":7})",
+      R"({"v":{"nested":[false,truX]},"tail":7})",
+      R"({"v":{"bad" 1},"tail":7})"};
+  for (const auto* json : malformedContainers) {
+    SCOPED_TRACE(json);
+    VELOX_ASSERT_THROW(
+        strict.deserialize(json, 0, vector), "Failed to deserialize JSON");
+    const auto failures = ignoring.getDeserializeFailed();
+    EXPECT_FALSE(ignoring.deserialize(json, 0, vector));
+    EXPECT_EQ(ignoring.getDeserializeFailed(), failures + 1);
+  }
 }
 
 TEST_F(StreamJSONRecordDeserializerTest, coercesJsonValuesToFlinkVarchar) {
@@ -451,17 +478,55 @@ TEST_F(StreamJSONRecordDeserializerTest, coercesJsonValuesToFlinkVarchar) {
   expectVarchar(R"({"v":123.234})", "123.234");
   expectVarchar(R"({"v":1234567})", "1234567");
   expectVarchar(R"({"v":"string field"})", "string field");
+  expectVarchar(R"({"v":"[truX]","tail":7})", "[truX]");
   expectVarchar(
       R"({"v":["array data1","array data2",123,234.345]})",
       R"(["array data1","array data2",123,234.345])");
   expectVarchar(
       R"({"v":{"k1":123,"k2":234.234,"k3":"string data"}})",
       R"({"k1":123,"k2":234.234,"k3":"string data"})");
+  expectVarchar(
+      R"({"v":[ 1, { "s": "]}" }, 2 ], "tail":7})",
+      R"([ 1, { "s": "]}" }, 2 ])");
+  expectVarchar(
+      R"({"v":{ "items" : [0, 1], "x" : "}" }  })",
+      R"({ "items" : [0, 1], "x" : "}" }  )");
+
+  const char* malformedContainers[] = {
+      R"({"v":[truX],"tail":7})",
+      R"({"v":{"nested":[false,truX]},"tail":7})",
+      R"({"v":{"bad" 1},"tail":7})"};
+  for (const auto* json : malformedContainers) {
+    SCOPED_TRACE(json);
+    VELOX_ASSERT_THROW(
+        strict.deserialize(json, 0, vector), "Failed to deserialize JSON");
+    const auto failures = ignoring.getDeserializeFailed();
+    EXPECT_FALSE(ignoring.deserialize(json, 0, vector));
+    EXPECT_EQ(ignoring.getDeserializeFailed(), failures + 1);
+  }
 
   for (auto* deserializer : {&strict, &ignoring}) {
     ASSERT_TRUE(deserializer->deserialize(R"({"v":null})", 0, vector));
     EXPECT_TRUE(vector->as<RowVector>()->childAt(0)->isNullAt(0));
   }
+}
+
+TEST_F(StreamJSONRecordDeserializerTest, preservesContainerTextInVarcharArray) {
+  const auto type = ROW({"v"}, {ARRAY(VARCHAR())});
+  StreamJSONRecordDeserializer deserializer(type, pool_.get());
+  VectorPtr vector = RowVector::createEmpty(type, pool_.get());
+  vector->resize(1);
+
+  ASSERT_TRUE(deserializer.deserialize(
+      R"({"v":[{ "x": 1 },[ 2, 3 ],"text",[ 4 ]]})", 0, vector));
+  const auto* array = vector->as<RowVector>()->childAt(0)->as<ArrayVector>();
+  const auto* values = array->elements()->asFlatVector<StringView>();
+  const auto offset = array->offsetAt(0);
+  ASSERT_EQ(array->sizeAt(0), 4);
+  EXPECT_EQ(values->valueAt(offset).str(), R"({ "x": 1 })");
+  EXPECT_EQ(values->valueAt(offset + 1).str(), "[ 2, 3 ]");
+  EXPECT_EQ(values->valueAt(offset + 2).str(), "text");
+  EXPECT_EQ(values->valueAt(offset + 3).str(), "[ 4 ]");
 }
 
 TEST_F(StreamJSONRecordDeserializerTest, narrowsJsonFractionalNumbersToIntegral) {
@@ -502,6 +567,60 @@ TEST_F(StreamJSONRecordDeserializerTest, narrowsJsonFractionalNumbersToIntegral)
   const auto* values = items->elements()->asFlatVector<int32_t>();
   EXPECT_EQ(values->valueAt(offset), 1);
   EXPECT_EQ(values->valueAt(offset + 1), -2);
+}
+
+TEST_F(StreamJSONRecordDeserializerTest, checksJsonBigIntBoundariesExactly) {
+  const auto type = ROW({"v", "tail"}, {BIGINT(), INTEGER()});
+  StreamJSONRecordDeserializer strict(type, pool_.get());
+  StreamJSONRecordDeserializer ignoring(type, pool_.get(), true);
+  VectorPtr vector = RowVector::createEmpty(type, pool_.get());
+  vector->resize(1);
+  const auto* row = vector->as<RowVector>();
+  const auto* values = row->childAt(0)->asFlatVector<int64_t>();
+  const auto* tail = row->childAt(1)->asFlatVector<int32_t>();
+
+  using Limits = std::numeric_limits<int64_t>;
+  const std::pair<const char*, int64_t> validNumbers[] = {
+      {"9223372036854775807", Limits::max()},
+      {"-9223372036854775808", Limits::min()},
+      {"9223372036854775807.000", Limits::max()},
+      {"-9.223372036854775808e18", Limits::min()},
+      {"9007199254740993.9", 9007199254740993LL},
+      {"-1.234e+2", -123},
+      {"-1e-400", 0},
+      {"0e99999999999999999999999", 0}};
+  for (const auto& [number, expected] : validNumbers) {
+    SCOPED_TRACE(number);
+    const auto message = fmt::format(R"({{"v":{},"tail":7}})", number);
+    for (auto* deserializer : {&strict, &ignoring}) {
+      ASSERT_TRUE(deserializer->deserialize(message, 0, vector));
+      ASSERT_FALSE(values->isNullAt(0));
+      EXPECT_EQ(values->valueAt(0), expected);
+      EXPECT_EQ(tail->valueAt(0), 7);
+    }
+  }
+
+  const char* outOfRangeNumbers[] = {
+      "9223372036854775808",
+      "-9223372036854775809",
+      "1e400",
+      "9223372036854775807.1",
+      "-9223372036854775808.1",
+      "9.223372036854775808e18",
+      "1e99999999999999999999999"};
+  for (const auto* number : outOfRangeNumbers) {
+    SCOPED_TRACE(number);
+    const auto message = fmt::format(R"({{"v":{},"tail":7}})", number);
+    VELOX_ASSERT_THROW(
+        strict.deserialize(message, 0, vector), "Failed to deserialize JSON");
+    ASSERT_TRUE(ignoring.deserialize(message, 0, vector));
+    EXPECT_TRUE(values->isNullAt(0));
+    EXPECT_EQ(tail->valueAt(0), 7);
+  }
+  EXPECT_EQ(ignoring.getDeserializeFailed(), 0);
+
+  EXPECT_FALSE(ignoring.deserialize(R"({"v":1e+,"tail":7})", 0, vector));
+  EXPECT_EQ(ignoring.getDeserializeFailed(), 1);
 }
 
 TEST_F(StreamJSONRecordDeserializerTest, keepsValidValuesOnConversionErrors) {

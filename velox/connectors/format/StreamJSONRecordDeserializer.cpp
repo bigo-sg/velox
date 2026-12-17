@@ -16,12 +16,40 @@
 
 #include "velox/connectors/format/StreamJSONRecordDeserializer.h"
 
+#include <folly/String.h>
 #include <cstring>
 
 #include "velox/buffer/Buffer.h"
 #include "velox/common/base/Exceptions.h"
 
 namespace facebook::velox::connector::format {
+namespace {
+
+struct StreamHugeIntDeserializer : StreamJSONDeserializer {
+  bool deserialize(
+      JSONValue& e,
+      size_t index,
+      VectorPtr& vec,
+      ParseError& error) override {
+    int64_t value;
+    if (!detail::takeFieldValue(e.get_int64(), e, value, error)) {
+      return false;
+    }
+    vec->asFlatVector<int128_t>()->set(index, static_cast<int128_t>(value));
+    return true;
+  }
+};
+
+std::string logPreview(std::string_view text) {
+  constexpr size_t kMaxPreviewBytes = 256;
+  auto preview = folly::cEscape<std::string>(text.substr(0, kMaxPreviewBytes));
+  if (text.size() > kMaxPreviewBytes) {
+    preview.append("...");
+  }
+  return preview;
+}
+
+} // namespace
 
 const std::shared_ptr<StreamJSONDeserializer> StreamJSONDeserializer::create(
     const TypePtr& type) {
@@ -52,7 +80,7 @@ const std::shared_ptr<StreamJSONDeserializer> StreamJSONDeserializer::create(
     if (type->isLongDecimal()) {
       return std::make_shared<StreamDecimalDeserializer<int128_t>>(type);
     }
-    VELOX_FAIL("The type is not supported: {}", type);
+    return std::make_shared<StreamHugeIntDeserializer>();
   } else if (kind == TypeKind::VARCHAR) {
     return std::make_shared<StreamStringDeserializer>();
   } else if (kind == TypeKind::TIMESTAMP) {
@@ -137,8 +165,9 @@ bool StreamJSONRecordDeserializer::deserializeImpl(
     return true;
   }
 
-  LOG(WARNING) << "Failed to deserialize record: " << message
-               << " , error: " << parseError_.toString();
+  LOG(WARNING) << "Failed to deserialize record (" << message.size()
+               << " bytes): " << logPreview(message)
+               << ", error: " << logPreview(parseError_.toString());
   if (ignoreParseErrors_) {
     ++deserializeFailed_;
   }

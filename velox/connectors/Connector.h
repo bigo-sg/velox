@@ -260,6 +260,7 @@ class DataSink {
 class DataSource {
  public:
   static constexpr int64_t kUnknownRowSize = -1;
+  static constexpr const char* kDeserializeFailed = "deserializeFailed";
   virtual ~DataSource() = default;
 
   /// Add split to process, then call next multiple times to process the split.
@@ -290,6 +291,13 @@ class DataSource {
 
   /// Returns the number of input rows processed so far.
   virtual uint64_t getCompletedRows() = 0;
+
+  /// Returns the cumulative number of records skipped due to deserialization
+  /// failures. Sources reporting this live counter expose the same value in
+  /// runtimeStats() under kDeserializeFailed.
+  virtual uint64_t getDeserializeFailed() const {
+    return 0;
+  }
 
   virtual std::unordered_map<std::string, RuntimeCounter> runtimeStats() = 0;
 

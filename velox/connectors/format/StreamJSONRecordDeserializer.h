@@ -106,7 +106,7 @@ struct ParseError {
     return false;
   }
 
-  std::string toString() const {
+  std::string_view toString() const {
     if (!message.empty()) {
       return message;
     }
@@ -189,6 +189,78 @@ inline bool readJsonNumber(
     }
   }
   return remaining.empty() || error.fail(simdjson::NUMBER_ERROR);
+}
+
+// The caller has already validated the JSON number grammar.
+inline bool parseJsonBigInt(std::string_view text, int64_t& out) {
+  const bool negative = text.front() == '-';
+  if (negative) {
+    text.remove_prefix(1);
+  }
+  const auto exponentStart = text.find_first_of("eE");
+  const auto significand = text.substr(0, exponentStart);
+  const auto firstNonZero = significand.find_first_not_of("0.");
+  if (firstNonZero == std::string_view::npos) {
+    out = 0;
+    return true;
+  }
+
+  int64_t exponent = 0;
+  if (exponentStart != std::string_view::npos) {
+    auto exponentText = text.substr(exponentStart + 1);
+    if (exponentText.front() == '+') {
+      exponentText.remove_prefix(1);
+    }
+    const auto result = std::from_chars(
+        exponentText.data(),
+        exponentText.data() + exponentText.size(),
+        exponent);
+    if (result.ec == std::errc::result_out_of_range) {
+      out = 0;
+      return exponentText.front() == '-';
+    }
+  }
+
+  const auto decimalPoint = significand.find('.');
+  const int64_t wholeSize = significand.substr(0, decimalPoint).size();
+  const int64_t leadingZeros = firstNonZero - (decimalPoint < firstNonZero);
+  const auto wholeDigits = wholeSize - leadingZeros;
+  // Check the exponent before shifting the decimal point. Accumulate at most
+  // the 19 significant integer digits that can fit in a BIGINT.
+  using Limits = std::numeric_limits<int64_t>;
+  if (exponent <= -wholeDigits) {
+    out = 0;
+    return true;
+  }
+  if (exponent > Limits::digits10 + 1 - wholeDigits) {
+    return false;
+  }
+  const auto integerDigits = wholeDigits + exponent;
+  auto position = firstNonZero;
+  int128_t integral = 0;
+  for (int64_t i = 0; i < integerDigits; ++i, ++position) {
+    if (position == decimalPoint) {
+      ++position;
+    }
+    integral = integral * 10 +
+        (position < significand.size() ? significand[position] - '0' : 0);
+  }
+  if (negative) {
+    integral = -integral;
+  }
+  if (integral < Limits::min() || integral > Limits::max()) {
+    return false;
+  }
+  // Check the original value at either boundary before discarding fractions.
+  if (integral == Limits::min() || integral == Limits::max()) {
+    const auto lastNonZero = significand.find_last_not_of("0.");
+    const int64_t lastDigit = lastNonZero - (decimalPoint < lastNonZero);
+    if (lastDigit >= leadingZeros + integerDigits) {
+      return false;
+    }
+  }
+  out = static_cast<int64_t>(integral);
+  return true;
 }
 
 inline bool validateSkippedValue(JSONValue& value, ParseError& error) {
@@ -371,18 +443,12 @@ FOLLY_NOINLINE bool writeNumberFallback(
           index, functions::flinksql::castStringToBoolean(text));
       return true;
     }
-    if (type == simdjson::ondemand::json_type::array) {
-      JSONArray array;
-      VELOX_SJ_ASSIGN(array, value.get_array(), error);
-      static_cast<void>(array.raw_json());
+    if (type == simdjson::ondemand::json_type::array ||
+        type == simdjson::ondemand::json_type::object) {
+      if (!validateSkippedValue(value, error)) {
+        return false;
+      }
       // Jackson JsonNode.asText() is empty for container nodes.
-      vec->asFlatVector<bool>()->set(index, false);
-      return true;
-    }
-    if (type == simdjson::ondemand::json_type::object) {
-      JSONRow object;
-      VELOX_SJ_ASSIGN(object, value.get_object(), error);
-      static_cast<void>(object.raw_json());
       vec->asFlatVector<bool>()->set(index, false);
       return true;
     }
@@ -391,6 +457,18 @@ FOLLY_NOINLINE bool writeNumberFallback(
     if (type == simdjson::ondemand::json_type::number) {
       // Flink JsonToRowDataConverters: fractional JSON numbers truncate toward
       // zero when coerced to integral types (e.g. 112.013 -> 112).
+      if constexpr (std::is_same_v<T, int64_t>) {
+        std::string_view text;
+        if (!readJsonNumber(value, text, error)) {
+          return false;
+        }
+        int64_t converted;
+        if (!parseJsonBigInt(text, converted)) {
+          return error.failConversion(simdjson::NUMBER_OUT_OF_RANGE);
+        }
+        vec->asFlatVector<T>()->set(index, converted);
+        return true;
+      }
       double number = 0;
       VELOX_SJ_ASSIGN(number, value.get_double(), error);
       if (!std::isfinite(number)) {
@@ -455,8 +533,7 @@ FOLLY_ALWAYS_INLINE bool writeNumber(
   return true;
 }
 
-/// Flink {@code JsonToRowDataConverters.convertToString}: scalars via asText(),
-/// containers via JsonNode.toString() (raw JSON substring in simdjson).
+/// Use Flink-style scalar coercion and preserve the original container text.
 inline bool writeVarchar(
     JSONValue& value,
     size_t index,
@@ -489,16 +566,17 @@ inline bool writeVarchar(
         return false;
       }
       break;
-    case simdjson::ondemand::json_type::array: {
-      JSONArray array;
-      VELOX_SJ_ASSIGN(array, value.get_array(), error);
-      text = array.raw_json();
-      break;
-    }
+    case simdjson::ondemand::json_type::array:
     case simdjson::ondemand::json_type::object: {
-      JSONRow object;
-      VELOX_SJ_ASSIGN(object, value.get_object(), error);
-      text = object.raw_json();
+      const auto* start = value.raw_json_token().data();
+      if (!validateSkippedValue(value, error)) {
+        return false;
+      }
+      // Validation leaves the cursor at the enclosing delimiter. Use that
+      // boundary to preserve the original spelling and whitespace.
+      const char* end;
+      VELOX_SJ_ASSIGN(end, value.current_location(), error);
+      text = std::string_view(start, end - start);
       break;
     }
   }

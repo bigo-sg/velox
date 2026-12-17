@@ -598,12 +598,19 @@ std::optional<RowVectorPtr> PulsarDataSource::next(
     if (deserializer_->deserialize(message.payload, writtenRows, outRow_)) {
       ++writtenRows;
     }
-    // Always advance progress, including rows skipped by
-    // json.ignore-parse-errors: ack (or checkpoint offsets) so poison
-    // messages are not redelivered.
+  }
+
+  const auto output = std::static_pointer_cast<RowVector>(
+      writtenRows == processDataSize ? outRow_
+                                     : outRow_->slice(0, writtenRows));
+  // Acknowledge messages and advance offsets only after the full batch is
+  // ready to return. Include rows skipped with json.ignore-parse-errors.
+  const bool acknowledge = !config_->getCheckpointEnabled();
+  for (size_t pos = 0; pos < processDataSize; ++pos) {
+    const auto& message = queue_[pos + consumePos_];
     const auto consumedTopicPartitionOffset =
         consumer_->topicPartitionOffset(message.message);
-    if (!config_->getCheckpointEnabled()) {
+    if (acknowledge) {
       consumer_->acknowledge(message.message, false);
     }
     topicPartitionOffsets_.insert_or_assign(
@@ -611,16 +618,13 @@ std::optional<RowVectorPtr> PulsarDataSource::next(
         consumedTopicPartitionOffset);
     completedBytes_ += message.payload.size();
   }
-  completedRows_ += writtenRows;
+  completedRows_ += processDataSize;
   consumePos_ += processDataSize;
   if (consumePos_ >= queue_.size()) {
     queue_.clear();
     consumePos_ = 0;
   }
-  // A consumed batch can have zero valid rows. Return its prefix without
-  // copying column data, even when the prefix is empty.
-  return std::static_pointer_cast<RowVector>(
-      writtenRows == processDataSize ? outRow_ : outRow_->slice(0, writtenRows));
+  return output;
 }
 
 std::vector<std::string> PulsarDataSource::snapshotState(int64_t checkpointId) {
@@ -746,6 +750,10 @@ PulsarDataSource::offsetsFromCheckpointRecords(
   return selectedOffsets;
 }
 
+uint64_t PulsarDataSource::getDeserializeFailed() const {
+  return deserializer_ ? deserializer_->getDeserializeFailed() : 0;
+}
+
 std::unordered_map<std::string, RuntimeCounter>
 PulsarDataSource::runtimeStats() {
   return {
@@ -753,8 +761,7 @@ PulsarDataSource::runtimeStats() {
       {"completedBytes",
        RuntimeCounter(completedBytes_, RuntimeCounter::Unit::kBytes)},
       {"committedMessages", RuntimeCounter(acknowledgedMessages_)},
-      {"deserializeFailed",
-       RuntimeCounter(deserializer_ ? deserializer_->getDeserializeFailed() : 0)},
+      {kDeserializeFailed, RuntimeCounter(getDeserializeFailed())},
   };
 }
 

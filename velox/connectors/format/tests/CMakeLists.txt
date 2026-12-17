@@ -15,7 +15,7 @@
 add_executable(velox_connector_format_test StreamJSONRecordDeserializerTest.cpp)
 add_test(velox_connector_format_test velox_connector_format_test)
 
-velox_link_libraries(
+target_link_libraries(
   velox_connector_format_test
   velox_connector_format
   velox_vector
