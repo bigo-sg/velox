@@ -26,15 +26,6 @@ on:
       - "scripts/setup-helper-functions.sh"
       - ".github/workflows/breeze.yml"
 
-  pull_request:
-    paths:
-      - "velox/experimental/breeze/**"
-      - "velox/external/perfetto/**"
-      - "CMake/**"
-      - "scripts/setup-ubuntu.sh"
-      - "scripts/setup-helper-functions.sh"
-      - ".github/workflows/breeze.yml"
-
 permissions:
   contents: read
 

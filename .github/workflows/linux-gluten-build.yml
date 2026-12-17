@@ -26,19 +26,6 @@ on:
       - "third_party/**"
       - ".github/workflows/linux-gluten-build.yml"
 
-  pull_request:
-    types:
-      - opened
-      - reopened
-      - synchronize
-    paths:
-      - "velox/**"
-      - "!velox/docs/**"
-      - "CMakeLists.txt"
-      - "CMake/**"
-      - "third_party/**"
-      - ".github/workflows/linux-gluten-build.yml"
-
 permissions:
   contents: read
 
