@@ -175,6 +175,7 @@ jobs:
     timeout-minutes: 360
     permissions:
       contents: read
+      actions: write
     steps:
       - uses: actions/checkout@v4
         with:
@@ -197,23 +198,27 @@ jobs:
           TARGET: ${{ needs.authorize.outputs.target }}
           BUILD_SHA: ${{ needs.authorize.outputs.merge }}
           BASE_SHA: ${{ needs.authorize.outputs.base }}
-          PR_NUMBER: ${{ github.event.issue.number }}
         run: |
           mkdir -p "$RUNNER_TEMP/velox-ccache"
           base_prefix="${CACHE_PREFIX}-base-${TARGET}-"
           if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
             cache_prefix="$base_prefix"
+            {
+              printf 'key=%s%s\n' "$cache_prefix" "$BUILD_SHA"
+              printf 'restore<<EOF\n%s\n' "$cache_prefix"
+              printf 'EOF\n'
+            } >> "$GITHUB_OUTPUT"
           else
-            cache_prefix="${CACHE_PREFIX}-pr-${PR_NUMBER}-${TARGET}-"
-          fi
-          {
-            printf 'key=%s%s\n' "$cache_prefix" "$BUILD_SHA"
-            printf 'restore<<EOF\n%s\n' "$cache_prefix"
-            if [[ "$GITHUB_EVENT_NAME" == issue_comment ]]; then
+            # Shared across PRs on the same Gluten target (not scoped by PR number).
+            merge_prefix="${CACHE_PREFIX}-merge-${TARGET}-"
+            cache_prefix="$merge_prefix"
+            {
+              printf 'key=%s%s\n' "$cache_prefix" "$BUILD_SHA"
+              printf 'restore<<EOF\n%s%s\n%s\n' "$cache_prefix" "$BUILD_SHA" "$merge_prefix"
               printf '%s%s\n%s\n' "$base_prefix" "$BASE_SHA" "$base_prefix"
-            fi
-            printf 'EOF\n'
-          } >> "$GITHUB_OUTPUT"
+              printf 'EOF\n'
+            } >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Restore ccache
         id: restore-ccache
