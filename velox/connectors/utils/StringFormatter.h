@@ -22,6 +22,9 @@
 #include <folly/Try.h>
 #include <charconv>
 #include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <ctime>
 #include <memory>
 #include <string>
@@ -80,6 +83,57 @@ inline std::string javaFloatingPointToString(T t) {
   }
   const int exp = std::stoi(s.substr(epos + 1));
   return mantissa + "E" + std::to_string(exp);
+}
+
+/// Renders a timestamp the way Flink's print sink does: a TIMESTAMP as
+/// java.time.LocalDateTime.toString() (seconds kept unless they and the
+/// fraction are zero, the fraction as 3, 6 or 9 digits), a TIMESTAMP WITH
+/// LOCAL TIME ZONE as java.time.Instant.toString() (UTC, seconds always, a
+/// trailing 'Z').
+inline void flinkTimestampToString(
+    const Timestamp& timestamp,
+    bool localZoned,
+    std::stringstream& ss) {
+  std::tm dateTime{};
+  VELOX_CHECK(Timestamp::epochToCalendarUtc(timestamp.getSeconds(), dateTime));
+  const int32_t year = dateTime.tm_year + 1900;
+  char buffer[40];
+  size_t n = 0;
+  if (year >= 0 && year <= 9999) {
+    n += snprintf(buffer, sizeof(buffer), "%04d", year);
+  } else {
+    n += snprintf(
+        buffer, sizeof(buffer), "%c%04d", year < 0 ? '-' : '+', std::abs(year));
+  }
+  n += snprintf(
+      buffer + n,
+      sizeof(buffer) - n,
+      "-%02d-%02dT%02d:%02d",
+      dateTime.tm_mon + 1,
+      dateTime.tm_mday,
+      dateTime.tm_hour,
+      dateTime.tm_min);
+  const uint64_t nanos = timestamp.getNanos();
+  if (localZoned || dateTime.tm_sec != 0 || nanos != 0) {
+    n += snprintf(buffer + n, sizeof(buffer) - n, ":%02d", dateTime.tm_sec);
+  }
+  if (nanos != 0) {
+    const int digits = nanos % 1'000'000 == 0 ? 3 : nanos % 1'000 == 0 ? 6 : 9;
+    const uint64_t fraction = nanos /
+        (digits == 3       ? 1'000'000
+             : digits == 6 ? 1'000
+                           : 1);
+    n += snprintf(
+        buffer + n,
+        sizeof(buffer) - n,
+        ".%0*llu",
+        digits,
+        (unsigned long long)fraction);
+  }
+  if (localZoned) {
+    buffer[n++] = 'Z';
+  }
+  ss.write(buffer, n);
 }
 
 struct StringFormatter {
@@ -164,6 +218,11 @@ struct DefaultFormatter : public StringFormatter {
         } else if (std::is_same_v<T, int64_t>) {
           ss << static_cast<int64_t>(val);
         }
+      } else if constexpr (std::is_same_v<T, Timestamp>) {
+        const auto flinkType =
+            std::dynamic_pointer_cast<const FlinkTimestampType>(type);
+        flinkTimestampToString(
+            val, flinkType != nullptr && flinkType->localZoned(), ss);
       } else {
         toString(val, ss);
       }
@@ -213,9 +272,13 @@ struct DefaultFormatter : public StringFormatter {
 
  protected:
   inline const void toString(const T& t, std::stringstream& ss) {
-    if constexpr (
-        std::is_same_v<T, int8_t> || std::is_same_v<T, int16_t> ||
-        std::is_same_v<T, int32_t> || std::is_same_v<T, int64_t>) {
+    if constexpr (std::is_same_v<T, int8_t>) {
+      // Flink prints a TINYINT as a number; streaming an int8_t prints a
+      // character.
+      ss << static_cast<int32_t>(t);
+    } else if constexpr (
+        std::is_same_v<T, int16_t> || std::is_same_v<T, int32_t> ||
+        std::is_same_v<T, int64_t>) {
       ss << t;
     } else if constexpr (
         std::is_same_v<T, float> || std::is_same_v<T, double>) {

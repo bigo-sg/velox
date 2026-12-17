@@ -15,6 +15,7 @@
  */
 #include <cstdint>
 #include "velox/core/Expressions.h"
+#include "velox/core/QueryConfig.h"
 #include "velox/experimental/stateful/udf/Register.h"
 #include "velox/functions/prestosql/tests/utils/FunctionBaseTest.h"
 #include "velox/parse/TypeResolver.h"
@@ -36,23 +37,25 @@ class UDFTest : public functions::test::FunctionBaseTest {
   // and cannot be parsed by DuckDB as a function call.
   core::TypedExprPtr makeExtractExpr(
       const std::string& field,
-      const TypePtr& timestampType) {
+      const TypePtr& timestampType,
+      const std::string& functionName = "extract") {
     return std::make_shared<core::CallTypedExpr>(
         BIGINT(),
         std::vector<core::TypedExprPtr>{
             std::make_shared<core::ConstantTypedExpr>(
                 VARCHAR(), variant(field)),
             std::make_shared<core::FieldAccessTypedExpr>(timestampType, "c0")},
-        "extract");
+        functionName);
   }
 
   std::optional<int64_t> extractField(
       const std::string& field,
-      std::optional<Timestamp> timestamp) {
+      std::optional<Timestamp> timestamp,
+      const std::string& functionName = "extract") {
     auto rowVector = makeRowVector({
         makeNullableFlatVector<Timestamp>({timestamp}, TIMESTAMP()),
     });
-    auto expr = makeExtractExpr(field, TIMESTAMP());
+    auto expr = makeExtractExpr(field, TIMESTAMP(), functionName);
     auto result = evaluate(expr, rowVector);
     auto* flatResult = result->asFlatVector<int64_t>();
     if (flatResult->isNullAt(0)) {
@@ -114,6 +117,27 @@ TEST_F(UDFTest, extractAllFields) {
   for (const auto& name : {"isodow", "ISODOW", "IsoDow"}) {
     EXPECT_EQ(7, extractField(name, sunday).value()) << "field: " << name;
   }
+}
+
+TEST_F(UDFTest, extractSubSecondFields) {
+  stateful::udf::registerFunctions("");
+  auto ts = Timestamp(kMondayTs, 123'456'789);
+
+  EXPECT_EQ(123, extractField("millisecond", ts).value());
+  EXPECT_EQ(123456, extractField("MICROSECOND", ts).value());
+  EXPECT_EQ(123456789, extractField("Nanosecond", ts).value());
+  EXPECT_EQ(0, extractField("microsecond", Timestamp(kMondayTs, 0)).value());
+}
+
+TEST_F(UDFTest, extractLtzUsesSessionTimezone) {
+  stateful::udf::registerFunctions("");
+  queryCtx_->testingOverrideConfigUnsafe(
+      {{core::QueryConfig::kSessionTimezone, "Asia/Shanghai"}});
+  auto ts = Timestamp(kMondayTs, 0);
+
+  // 2026-06-08 09:40:30 UTC is 17:40:30 in Asia/Shanghai.
+  EXPECT_EQ(17, extractField("hour", ts, "extract_ltz").value());
+  EXPECT_EQ(9, extractField("hour", ts).value());
 }
 
 TEST_F(UDFTest, extractUnknownFieldReturnsNull) {

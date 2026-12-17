@@ -174,6 +174,19 @@ TypePtr Type::create(const folly::dynamic& obj) {
   if (isDecimalName(typeName)) {
     return DECIMAL(obj["precision"].asInt(), obj["scale"].asInt());
   }
+  if (typeName == "FLINK_TIMESTAMP") {
+    return FLINK_TIMESTAMP(obj["precision"].asInt());
+  }
+  if (typeName == "FLINK_TIMESTAMP_LTZ") {
+    return FLINK_TIMESTAMP_LTZ(obj["precision"].asInt());
+  }
+  if (typeName == "TIMESTAMP" && obj.find("precision") != obj.items().end()) {
+    const auto localZoned = obj.find("localZoned");
+    return localZoned != obj.items().end() && localZoned->second.asBool()
+        ? FLINK_TIMESTAMP_LTZ(obj["precision"].asInt())
+        : FLINK_TIMESTAMP(obj["precision"].asInt());
+  }
+
   // Checks if 'typeName' specifies a custom type.
   if (customTypeExists(typeName)) {
     std::vector<TypeParameter> params;
@@ -918,6 +931,33 @@ VELOX_DEFINE_SCALAR_ACCESSOR(DOUBLE);
 VELOX_DEFINE_SCALAR_ACCESSOR(TIMESTAMP);
 VELOX_DEFINE_SCALAR_ACCESSOR(VARCHAR);
 VELOX_DEFINE_SCALAR_ACCESSOR(VARBINARY);
+
+FlinkTimestampType::FlinkTimestampType(int precision, bool localZoned)
+    : TimestampType(), precision_(precision), localZoned_(localZoned) {
+  VELOX_CHECK_GE(precision, 0, "Timestamp precision must be at least 0");
+  VELOX_CHECK_LE(precision, 9, "Timestamp precision must not exceed 9");
+}
+
+bool FlinkTimestampType::equivalent(const Type& other) const {
+  return other.kind() == TypeKind::TIMESTAMP;
+}
+
+folly::dynamic FlinkTimestampType::serialize() const {
+  auto obj = TimestampType::serialize();
+  obj["precision"] = precision();
+  obj["localZoned"] = localZoned();
+  return obj;
+}
+
+std::shared_ptr<const FlinkTimestampType> FLINK_TIMESTAMP(int precision) {
+  return std::make_shared<const FlinkTimestampType>(
+      precision, false /* localZoned */);
+}
+
+std::shared_ptr<const FlinkTimestampType> FLINK_TIMESTAMP_LTZ(int precision) {
+  return std::make_shared<const FlinkTimestampType>(
+      precision, true /* localZoned */);
+}
 
 #undef VELOX_DEFINE_SCALAR_ACCESSOR
 

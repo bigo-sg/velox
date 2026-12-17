@@ -1254,6 +1254,46 @@ using TimestampType = ScalarType<TypeKind::TIMESTAMP>;
 using VarcharType = ScalarType<TypeKind::VARCHAR>;
 using VarbinaryType = ScalarType<TypeKind::VARBINARY>;
 
+/// The Flink TIMESTAMP(p) / TIMESTAMP(p) WITH LOCAL TIME ZONE types: the velox
+/// TIMESTAMP storage (and, hence, functions) plus the Flink precision and
+/// time-zone kind as metadata that travels with the type through serde. The
+/// metadata takes part in neither the type name (so every function signature
+/// over TIMESTAMP accepts them) nor type equivalence.
+template <>
+inline bool ScalarType<TypeKind::TIMESTAMP>::equivalent(
+    const Type& other) const {
+  return other.kind() == TypeKind::TIMESTAMP;
+}
+
+class FlinkTimestampType : public TimestampType {
+ public:
+  explicit FlinkTimestampType(int precision, bool localZoned = false);
+
+  int precision() const {
+    return precision_;
+  }
+
+  bool localZoned() const {
+    return localZoned_;
+  }
+
+  std::string toString() const override {
+    return (localZoned_ ? "TIMESTAMP_LTZ(" : "TIMESTAMP(") +
+        std::to_string(precision_) + ")";
+  }
+
+  bool equivalent(const Type& other) const override;
+
+  folly::dynamic serialize() const override;
+
+ private:
+  const int precision_;
+  const bool localZoned_;
+};
+
+std::shared_ptr<const FlinkTimestampType> FLINK_TIMESTAMP(int precision);
+std::shared_ptr<const FlinkTimestampType> FLINK_TIMESTAMP_LTZ(int precision);
+
 constexpr long kMillisInSecond = 1000;
 constexpr long kMillisInMinute = 60 * kMillisInSecond;
 constexpr long kMillisInHour = 60 * kMillisInMinute;
