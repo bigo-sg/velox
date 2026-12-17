@@ -51,6 +51,37 @@ std::string logPreview(std::string_view text) {
 
 } // namespace
 
+bool detail::writeCompactJson(
+    std::string_view text,
+    vector_size_t index,
+    FlatVector<StringView>& vector,
+    ParseError& error) {
+  char inlineBytes[StringView::kInlineSize];
+  char* output = inlineBytes;
+  Buffer* buffer = nullptr;
+  size_t offset = 0;
+  if (text.size() > sizeof(inlineBytes)) {
+    buffer = vector.getBufferWithSpace(text.size());
+    offset = buffer->size();
+    output = buffer->asMutable<char>() + offset;
+  }
+
+  // The caller has validated the subtree. Only strip whitespace outside
+  // strings, preserving the spelling of keys and values.
+  size_t size;
+  if (const auto code =
+          simdjson::minify(text.data(), text.size(), output, size);
+      FOLLY_UNLIKELY(code)) {
+    return error.fail(code);
+  }
+  const StringView compact(output, size);
+  if (!compact.isInline()) {
+    buffer->setSize(offset + size);
+  }
+  vector.setNoCopy(index, compact);
+  return true;
+}
+
 const std::shared_ptr<StreamJSONDeserializer> StreamJSONDeserializer::create(
     const TypePtr& type) {
   const TypeKind kind = type->kind();

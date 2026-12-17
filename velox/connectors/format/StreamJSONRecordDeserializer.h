@@ -533,7 +533,13 @@ FOLLY_ALWAYS_INLINE bool writeNumber(
   return true;
 }
 
-/// Use Flink-style scalar coercion and preserve the original container text.
+bool writeCompactJson(
+    std::string_view text,
+    vector_size_t index,
+    FlatVector<StringView>& vector,
+    ParseError& error);
+
+/// Use Flink-style scalar coercion and compact JSON text for containers.
 inline bool writeVarchar(
     JSONValue& value,
     size_t index,
@@ -572,12 +578,14 @@ inline bool writeVarchar(
       if (!validateSkippedValue(value, error)) {
         return false;
       }
-      // Validation leaves the cursor at the enclosing delimiter. Use that
-      // boundary to preserve the original spelling and whitespace.
+      // The cursor points to the enclosing delimiter after validation.
       const char* end;
       VELOX_SJ_ASSIGN(end, value.current_location(), error);
-      text = std::string_view(start, end - start);
-      break;
+      return writeCompactJson(
+          std::string_view(start, end - start),
+          index,
+          *vec->asFlatVector<StringView>(),
+          error);
     }
   }
   vec->asFlatVector<StringView>()->set(

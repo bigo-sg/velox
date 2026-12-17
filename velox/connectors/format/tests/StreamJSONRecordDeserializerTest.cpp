@@ -486,11 +486,15 @@ TEST_F(StreamJSONRecordDeserializerTest, coercesJsonValuesToFlinkVarchar) {
       R"({"v":{"k1":123,"k2":234.234,"k3":"string data"}})",
       R"({"k1":123,"k2":234.234,"k3":"string data"})");
   expectVarchar(
-      R"({"v":[ 1, { "s": "]}" }, 2 ], "tail":7})",
-      R"([ 1, { "s": "]}" }, 2 ])");
+      R"({"v":[ 1, { "s": "]}" }, 2 ], "tail":7})", R"([1,{"s":"]}"},2])");
   expectVarchar(
       R"({"v":{ "items" : [0, 1], "x" : "}" }  })",
-      R"({ "items" : [0, 1], "x" : "}" }  )");
+      R"({"items":[0,1],"x":"}"})");
+  expectVarchar(
+      R"({"v":{ "key\u0031" : "\u0061  b\t\"\\", "key1" : -0,
+                "key1" : 1.20e+8, "nested" : [ [ ], {"x": true} ] }})",
+      R"({"key\u0031":"\u0061  b\t\"\\","key1":-0,"key1":1.20e+8,"nested":[[],{"x":true}]})");
+  expectVarchar("{\"v\": [ \t\r\n  ]}", "[]");
 
   const char* malformedContainers[] = {
       R"({"v":[truX],"tail":7})",
@@ -511,22 +515,25 @@ TEST_F(StreamJSONRecordDeserializerTest, coercesJsonValuesToFlinkVarchar) {
   }
 }
 
-TEST_F(StreamJSONRecordDeserializerTest, preservesContainerTextInVarcharArray) {
+TEST_F(StreamJSONRecordDeserializerTest, compactsContainerTextInVarcharArray) {
   const auto type = ROW({"v"}, {ARRAY(VARCHAR())});
   StreamJSONRecordDeserializer deserializer(type, pool_.get());
   VectorPtr vector = RowVector::createEmpty(type, pool_.get());
   vector->resize(1);
 
   ASSERT_TRUE(deserializer.deserialize(
-      R"({"v":[{ "x": 1 },[ 2, 3 ],"text",[ 4 ]]})", 0, vector));
+      R"({"v":[{ "x": "first long value" },[ 2, 3 ],"text",[ 4 ],{ "y": "second long value" }]})",
+      0,
+      vector));
   const auto* array = vector->as<RowVector>()->childAt(0)->as<ArrayVector>();
   const auto* values = array->elements()->asFlatVector<StringView>();
   const auto offset = array->offsetAt(0);
-  ASSERT_EQ(array->sizeAt(0), 4);
-  EXPECT_EQ(values->valueAt(offset).str(), R"({ "x": 1 })");
-  EXPECT_EQ(values->valueAt(offset + 1).str(), "[ 2, 3 ]");
+  ASSERT_EQ(array->sizeAt(0), 5);
+  EXPECT_EQ(values->valueAt(offset).str(), R"({"x":"first long value"})");
+  EXPECT_EQ(values->valueAt(offset + 1).str(), "[2,3]");
   EXPECT_EQ(values->valueAt(offset + 2).str(), "text");
-  EXPECT_EQ(values->valueAt(offset + 3).str(), "[ 4 ]");
+  EXPECT_EQ(values->valueAt(offset + 3).str(), "[4]");
+  EXPECT_EQ(values->valueAt(offset + 4).str(), R"({"y":"second long value"})");
 }
 
 TEST_F(StreamJSONRecordDeserializerTest, narrowsJsonFractionalNumbersToIntegral) {
