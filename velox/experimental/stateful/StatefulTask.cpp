@@ -51,7 +51,10 @@ StatefulTask::StatefulTask(
           exec::Task::ExecutionMode::kSerial,
           nullptr,
           0,
-          nullptr) {}
+          nullptr),
+      yieldAfterSourceBatch_(this->queryCtx()->queryConfig().get<bool>(
+          kYieldAfterSourceBatch,
+          false)) {}
 
 StatefulTask::~StatefulTask() {
   // Release any remaining operator chain while the keyed backend and driver
@@ -141,6 +144,10 @@ StreamElementPtr StatefulTask::next(ContinueFuture* future, int32_t& retCode) {
     retCode = 1;
     return nullptr;
   }
+  if (sourceBatchPendingYield_) {
+    sourceBatchPendingYield_ = false;
+    return nullptr;
+  }
 
   // Run operators one by one. If an operator has output, run its downstream
   // operators. If the last operator has output, return the output. If source
@@ -158,6 +165,7 @@ StreamElementPtr StatefulTask::next(ContinueFuture* future, int32_t& retCode) {
   // producing output. Any new watermark follows the output already queued.
   checkWatermarkStatus(TimeWindowUtil::getCurrentProcessingTime());
   if (!pendings_.empty()) {
+    sourceBatchPendingYield_ = yieldAfterSourceBatch_;
     return popOutput();
   }
   if (future != nullptr && future->valid()) {

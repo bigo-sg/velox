@@ -31,8 +31,7 @@ RowVectorPtr getTimestampVector(exec::Operator* op, const RowVectorPtr& input) {
   return timestampVector;
 }
 
-DecodedVector decodeBigintWatermarkProjection(
-    const RowVectorPtr& timestampVector) {
+DecodedVector decodeWatermarkProjection(const RowVectorPtr& timestampVector) {
   VELOX_CHECK_NOT_NULL(timestampVector);
   VELOX_CHECK_GT(
       timestampVector->childrenSize(),
@@ -40,10 +39,10 @@ DecodedVector decodeBigintWatermarkProjection(
       "Watermark projection returned no columns");
   const auto& timestampColumn = timestampVector->childAt(0);
   VELOX_CHECK_NOT_NULL(timestampColumn, "Watermark timestamp column is null");
-  VELOX_CHECK_EQ(
-      timestampColumn->typeKind(),
-      TypeKind::BIGINT,
-      "Watermark timestamp column must be BIGINT (epoch millis), got {}",
+  const auto type = timestampColumn->typeKind();
+  VELOX_CHECK(
+      type == TypeKind::BIGINT || type == TypeKind::TIMESTAMP,
+      "Watermark projection must produce BIGINT (epoch millis) or TIMESTAMP, got {}",
       timestampColumn->type()->toString());
   return DecodedVector(*timestampColumn);
 }
@@ -74,13 +73,20 @@ int64_t extractWatermark(
     const std::function<void(int64_t watermark, vector_size_t index)>& emitFn) {
   // Match Flink: emit eagerly when current - last > interval.
   int64_t lastEmitted = lastWatermark;
+  if (timestamps.size() == 0) {
+    return currentWatermark;
+  }
+  const bool legacyTimestamp =
+      timestamps.base()->typeKind() == TypeKind::TIMESTAMP;
 
   for (vector_size_t i = 0; i < timestamps.size(); ++i) {
     // Flink WatermarkGenerator.currentWatermark(row) returned null -> skip.
     if (timestamps.isNullAt(i)) {
       continue;
     }
-    const auto timestamp = timestamps.valueAt<int64_t>(i);
+    const auto timestamp = legacyTimestamp
+        ? timestamps.valueAt<Timestamp>(i).toMillis()
+        : timestamps.valueAt<int64_t>(i);
     if (timestamp > currentWatermark) {
       currentWatermark = timestamp;
       if (currentWatermark - lastEmitted > watermarkInterval) {
@@ -121,8 +127,7 @@ void WatermarkGenerator::generate(
   op_->addInput(input);
   RowVectorPtr timestampVector =
       watermark::getTimestampVector(op_.get(), input);
-  const auto projection =
-      watermark::decodeBigintWatermarkProjection(timestampVector);
+  const auto projection = watermark::decodeWatermarkProjection(timestampVector);
   currentWatermark_ = watermark::extractWatermark(
       projection,
       currentWatermark_,

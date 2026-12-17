@@ -59,8 +59,7 @@ void WatermarkAssigner::advance() {
   watermark::validateRowtimeNoNulls(input_, rowtimeFieldIndex_);
   RowVectorPtr timestampVector =
       watermark::getTimestampVector(op().get(), input_);
-  const auto projection =
-      watermark::decodeBigintWatermarkProjection(timestampVector);
+  const auto projection = watermark::decodeWatermarkProjection(timestampVector);
   const vector_size_t timestampSize = projection.size();
   vector_size_t lastIndex = 0;
 

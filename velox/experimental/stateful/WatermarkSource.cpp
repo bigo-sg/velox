@@ -113,7 +113,10 @@ void WatermarkSource::notifyProcessingTime(int64_t now) {
 void WatermarkSource::checkWatermarkStatus(int64_t now) {
   ensurePeriodicTimerStarted();
 
-  if (periodicAdvancePending_.exchange(false)) {
+  // A Flink source context reactivates on watermark emission. Leave pending
+  // progress in the generator until data arrives or the source finishes.
+  if (periodicAdvancePending_.exchange(false) &&
+      !watermarkGenerator_->isIdle()) {
     auto watermark = watermarkGenerator_->advancePending();
     if (watermark.has_value()) {
       emitDownstreamWatermark(watermark.value());

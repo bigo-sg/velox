@@ -34,6 +34,11 @@ class StatefulTask : public exec::Task {
   // TODO: Temporally based on Task since we want to reuse context releated
   // classes
  public:
+  // Return control to the caller between source batches so it can release the
+  // checkpoint lock after draining all output from a read.
+  static constexpr const char* kYieldAfterSourceBatch =
+      "streaming_yield_after_source_batch";
+
   /// Creates a stateful task to execute a plan fragment, but doesn't start
   /// execution until StatefulTask::next() method is called.
   /// @param taskId Unique task identifier.
@@ -117,7 +122,9 @@ class StatefulTask : public exec::Task {
   StreamElementPtr popOutput();
 
   std::unique_ptr<StatefulOperator> operatorChain_;
+  const bool yieldAfterSourceBatch_;
   bool inputFinished_{false};
+  bool sourceBatchPendingYield_{false};
 
   // A task may have multi outputs once run,
   // store them and return one by one.

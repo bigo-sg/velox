@@ -38,10 +38,9 @@ constexpr int64_t kMaxWatermark = std::numeric_limits<int64_t>::max();
 
 RowVectorPtr getTimestampVector(exec::Operator* op, const RowVectorPtr& input);
 
-/// Planner must project BIGINT epoch millis (e.g. unix_millis). Shared by
-/// WatermarkGenerator and WatermarkAssigner.
-DecodedVector decodeBigintWatermarkProjection(
-    const RowVectorPtr& timestampVector);
+/// New plans project BIGINT epoch milliseconds. Older plans may project
+/// TIMESTAMP, which extractWatermark converts to milliseconds.
+DecodedVector decodeWatermarkProjection(const RowVectorPtr& timestampVector);
 
 /// Fail-fast when the rowtime column contains NULL, matching Flink
 /// WatermarkAssignerOperator.processElement.
