@@ -46,23 +46,35 @@ void WatermarkSource::advance() {
   }
 
   setSourceEmpty(false);
-  pushOutput(StreamRecord::create(getPlanNodeId(), intermediateResult));
-
   if (intermediateResult->size() == 0) {
+    pushOutput(StreamRecord::create(getPlanNodeId(), intermediateResult));
     return;
   }
 
   ensurePeriodicTimerStarted();
-
-  auto watermark = watermarkGenerator_->generate(intermediateResult);
-  if (watermarkGenerator_->isIdlenessEnabled()) {
-    int64_t now = TimeWindowUtil::getCurrentProcessingTime();
-    if (watermarkGenerator_->onRecord(now)) {
+  vector_size_t nextRow = 0;
+  const auto batchSize = intermediateResult->size();
+  const auto outputRows = [&](vector_size_t end) {
+    auto rows = nextRow == 0 && end == batchSize
+        ? intermediateResult
+        : std::static_pointer_cast<RowVector>(
+              intermediateResult->slice(nextRow, end - nextRow));
+    pushOutput(StreamRecord::create(getPlanNodeId(), std::move(rows)));
+    if (nextRow == 0 && watermarkGenerator_->isIdlenessEnabled() &&
+        watermarkGenerator_->onRecord(
+            TimeWindowUtil::getCurrentProcessingTime())) {
       emitWatermarkStatus(false);
     }
-  }
-  if (watermark.has_value()) {
-    emitDownstreamWatermark(watermark.value());
+    nextRow = end;
+  };
+
+  watermarkGenerator_->generate(
+      intermediateResult, [&](int64_t watermark, vector_size_t index) {
+        outputRows(index + 1);
+        emitDownstreamWatermark(watermark);
+      });
+  if (nextRow < batchSize) {
+    outputRows(batchSize);
   }
 }
 

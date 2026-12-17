@@ -107,24 +107,31 @@ WatermarkGenerator::WatermarkGenerator(
       idleTracker_(idleTimeout) {}
 
 std::optional<int64_t> WatermarkGenerator::generate(const RowVectorPtr& input) {
+  std::optional<int64_t> emittedWatermark;
+  generate(input, [&](int64_t watermark, vector_size_t) {
+    emittedWatermark = watermark;
+  });
+  return emittedWatermark;
+}
+
+void WatermarkGenerator::generate(
+    const RowVectorPtr& input,
+    const EmitCallback& emit) {
   watermark::validateRowtimeNoNulls(input, rowtimeFieldIndex_);
   op_->addInput(input);
   RowVectorPtr timestampVector =
       watermark::getTimestampVector(op_.get(), input);
   const auto projection =
       watermark::decodeBigintWatermarkProjection(timestampVector);
-  std::optional<int64_t> emittedWatermark;
-
   currentWatermark_ = watermark::extractWatermark(
       projection,
       currentWatermark_,
       lastWatermark_,
       watermarkInterval_,
-      [&](int64_t watermark, vector_size_t) {
+      [&](int64_t watermark, vector_size_t index) {
         lastWatermark_ = watermark;
-        emittedWatermark = watermark;
+        emit(watermark, index);
       });
-  return emittedWatermark;
 }
 
 std::optional<int64_t> WatermarkGenerator::advancePending() {

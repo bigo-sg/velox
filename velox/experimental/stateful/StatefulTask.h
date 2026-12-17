@@ -88,7 +88,7 @@ class StatefulTask : public exec::Task {
 
   void init();
 
-  // Finish and close the operator chain, then reset the driver.
+  // Release the task and discard pending output during cleanup.
   void finish();
 
   // get stats for stateful task.
@@ -111,6 +111,8 @@ class StatefulTask : public exec::Task {
 
   void initStateBackend(
       const std::shared_ptr<const KeyedStateBackendParameters> parameters);
+
+  void closeOperatorChain();
 
   StreamElementPtr popOutput();
 

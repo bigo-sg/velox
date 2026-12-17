@@ -54,12 +54,8 @@ StatefulTask::StatefulTask(
           nullptr) {}
 
 StatefulTask::~StatefulTask() {
-  // The operator chain is normally closed by finish(); a task that dies
-  // without it (a failed run, a cancelled task) is closed here, so every
-  // operator releases its keyed backend while its own members are still
-  // alive. close() is idempotent, so a chain finish() already closed finds
-  // nothing to do; an exception here would escape a destructor, so it is
-  // logged instead of thrown.
+  // Release any remaining operator chain while the keyed backend and driver
+  // are still alive. A successfully closed chain is already reset.
   try {
     if (operatorChain_) {
       operatorChain_->close();
@@ -159,34 +155,24 @@ StreamElementPtr StatefulTask::next(ContinueFuture* future, int32_t& retCode) {
       "Task has already finished processing.");
 
   operatorChain_->advanceWithFuture(future);
-  if (future != nullptr && future->valid()) {
-    // Source is blocked. Give operators a chance to detect idle input and
-    // emit WatermarkStatus events into pendings_ before returning.
-    checkWatermarkStatus(TimeWindowUtil::getCurrentProcessingTime());
-    if (pendings_.empty()) {
-      return nullptr;
-    }
-  } else {
-    if (pendings_.empty()) {
-      // No output produced. Give operators a chance to detect idle input.
-      checkWatermarkStatus(TimeWindowUtil::getCurrentProcessingTime());
-      if (pendings_.empty()) {
-        if (operatorChain_->isFinished()) {
-          finish();
-          // finish may trigger window flush and generate output.
-          if (pendings_.empty()) {
-            retCode = 1;
-            return nullptr;
-          }
-        } else if (operatorChain_->sourceEmpty()) {
-          return nullptr;
-        } else {
-          return nullptr;
-        }
-      }
-    }
+  // Apply timer callbacks on the driver thread even when input keeps
+  // producing output. Any new watermark follows the output already queued.
+  checkWatermarkStatus(TimeWindowUtil::getCurrentProcessingTime());
+  if (!pendings_.empty()) {
+    return popOutput();
   }
-  return popOutput();
+  if (future != nullptr && future->valid()) {
+    return nullptr;
+  }
+  if (operatorChain_->isFinished()) {
+    operatorChain_->finish();
+    closeOperatorChain();
+    if (!pendings_.empty()) {
+      return popOutput();
+    }
+    retCode = 1;
+  }
+  return nullptr;
 }
 
 void StatefulTask::addOutput(StreamElementPtr output) {
@@ -276,13 +262,14 @@ StreamElementPtr StatefulTask::popOutput() {
 }
 
 void StatefulTask::finish() {
-  VELOX_CHECK(
-      pendings_.empty(),
-      "Outputs have {} not been consumed before finishing the task. {}",
-      pendings_.size(),
-      operatorChain_ ? operatorChain_->detail() : "<null operator chain>");
+  // Native task destruction uses this entry point for failures and
+  // cancellation. Discard unpublished output before releasing the operators.
+  pendings_.clear();
+  closeOperatorChain();
+}
+
+void StatefulTask::closeOperatorChain() {
   if (operatorChain_) {
-    operatorChain_->finish();
     operatorChain_->close();
     // TODO: update operator stats
     // remove operators to release memory.

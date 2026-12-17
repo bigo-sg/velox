@@ -111,10 +111,7 @@ void WatermarkAssigner::emitMaxWatermarkIfNeeded() {
   if (maxWatermarkEmitted_) {
     return;
   }
-  if (idleTracker_.isEnabled() && idleTracker_.isIdle()) {
-    idleTracker_.setIdle(false);
-    emitWatermarkStatus(false);
-  }
+  processWatermarkStatus(false);
   maxWatermarkEmitted_ = true;
   currentWatermark = watermark::kMaxWatermark;
   lastWatermark = watermark::kMaxWatermark;
@@ -132,6 +129,18 @@ void WatermarkAssigner::processWatermark(int64_t timestamp) {
 void WatermarkAssigner::processWatermark(int64_t timestamp, int32_t index) {
   VELOX_CHECK_EQ(index, 0, "WatermarkAssigner has one input");
   processWatermark(timestamp);
+}
+
+void WatermarkAssigner::processWatermarkStatus(bool idle) {
+  if (idleTracker_.isIdle() != idle) {
+    idleTracker_.setIdle(idle);
+    emitWatermarkStatus(idle);
+  }
+}
+
+void WatermarkAssigner::processWatermarkStatus(bool idle, int32_t index) {
+  VELOX_CHECK_EQ(index, 0, "WatermarkAssigner has one input");
+  processWatermarkStatus(idle);
 }
 
 void WatermarkAssigner::ensurePeriodicTimerStarted() {

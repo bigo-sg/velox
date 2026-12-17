@@ -64,6 +64,8 @@ int64_t extractWatermark(
 
 class WatermarkGenerator {
  public:
+  using EmitCallback = std::function<void(int64_t, vector_size_t)>;
+
   WatermarkGenerator(
       std::unique_ptr<exec::Operator> op,
       const int64_t idleTimeout,
@@ -74,6 +76,9 @@ class WatermarkGenerator {
   /// Do not call addInput on the same operator before this; generate() does it.
   /// Returns a watermark only when the eager interval threshold is crossed.
   std::optional<int64_t> generate(const RowVectorPtr& input);
+
+  /// Validates the batch before reporting each watermark with its row index.
+  void generate(const RowVectorPtr& input, const EmitCallback& emit);
 
   /// Periodic path (Flink onProcessingTime): emit current if it advanced past
   /// lastWatermark, even when the interval threshold was not crossed on the

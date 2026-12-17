@@ -58,6 +58,9 @@ class WatermarkAssigner : public StatefulOperator {
   void processWatermark(int64_t timestamp) override;
   void processWatermark(int64_t timestamp, int32_t index) override;
 
+  void processWatermarkStatus(bool idle) override;
+  void processWatermarkStatus(bool idle, int32_t index) override;
+
   /// Invoked by the driver thread (via StatefulTask::next) after each drain
   /// attempt. Performs periodic watermark advance (when requested by the
   /// processing-time timer), idle detection, and timer re-arming.

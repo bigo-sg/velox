@@ -18,12 +18,16 @@
 #include "velox/experimental/stateful/StatefulOperator.h"
 #include "velox/experimental/stateful/StatefulPlanNode.h"
 #include "velox/experimental/stateful/StatefulPlanner.h"
+#include "velox/experimental/stateful/StatefulTask.h"
 #include "velox/experimental/stateful/WatermarkAssigner.h"
 #include "velox/experimental/stateful/WatermarkSource.h"
 #include "velox/experimental/stateful/window/TimeWindowUtil.h"
 
 #include <folly/init/Init.h>
+#include <folly/synchronization/Baton.h>
 #include <gtest/gtest.h>
+#include <atomic>
+#include <chrono>
 
 #include "velox/common/base/tests/GTestUtils.h"
 #include "velox/core/PlanFragment.h"
@@ -340,6 +344,32 @@ class WatermarkGeneratorTest : public exec::test::OperatorTestBase {
         0,
         0,
         watermarkInterval);
+  }
+
+  std::shared_ptr<StatefulTask> makeWatermarkTask(
+      size_t batchCount,
+      int64_t timestamp,
+      int64_t watermarkInterval) {
+    const auto rows = batch({timestamp});
+    auto values = std::make_shared<core::ValuesNode>(
+        "values", std::vector<RowVectorPtr>(batchCount, rows));
+    std::shared_ptr<const core::ProjectNode> project =
+        std::make_shared<core::ProjectNode>(
+            "projection",
+            std::vector<std::string>{"timestamp"},
+            std::vector<core::TypedExprPtr>{
+                std::make_shared<core::FieldAccessTypedExpr>(
+                    BIGINT(), rows->type()->asRow().nameOf(0))},
+            values);
+    auto assigner = std::make_shared<WatermarkAssignerNode>(
+        "assigner", project, 0, 0, watermarkInterval);
+    auto target = std::make_shared<StatefulPlanNode>(
+        assigner, std::vector<core::PlanNodePtr>{});
+    core::PlanFragment fragment;
+    fragment.planNode = std::make_shared<StatefulPlanNode>(
+        values, std::vector<core::PlanNodePtr>{target});
+    return StatefulTask::create(
+        "watermark-task", std::move(fragment), core::QueryCtx::create());
   }
 
   std::shared_ptr<folly::CPUThreadPoolExecutor> executor_;
@@ -1078,6 +1108,128 @@ TEST_F(WatermarkGeneratorTest, blockedSourceCheckEmitsIdleInSameDrainCycle) {
   // gives the operator a chance to emit WatermarkStatus.IDLE.
   watermarkSource.checkWatermarkStatus(recordTime + 101);
   EXPECT_EQ((std::vector<bool>{true}), spyPtr->watermarkStatuses());
+}
+
+TEST_F(WatermarkGeneratorTest, upstreamIdleIsClearedBeforeTerminalWatermark) {
+  auto spy = std::make_unique<SpyStatefulOperator>(driverCtx_.get());
+  auto* capture = spy.get();
+  std::vector<StatefulOperatorPtr> targets;
+  targets.push_back(std::move(spy));
+  WatermarkAssigner assigner(
+      std::make_unique<TimestampProjectionOperator>(driverCtx_.get()),
+      std::move(targets),
+      100,
+      0,
+      1'000);
+
+  assigner.initialize();
+  assigner.processWatermarkStatus(true, 0);
+  assigner.finish();
+  EXPECT_EQ(
+      (std::vector<std::string>{"idle", "active", "watermark"}),
+      capture->events());
+  EXPECT_EQ(
+      (std::vector<int64_t>{watermark::kMaxWatermark}), capture->watermarks());
+  assigner.close();
+}
+
+TEST_F(WatermarkGeneratorTest, periodicWatermarkWhileTaskProducesRecords) {
+  class Bridge : public NativeCallbackBridge {
+   public:
+    void onProcessingTime(int64_t) override {
+      if (!seen_.exchange(true)) {
+        fired.post();
+      }
+    }
+
+    folly::Baton<> fired;
+
+   private:
+    std::atomic<bool> seen_{false};
+  };
+
+  auto task = makeWatermarkTask(8, 50, 100);
+  const auto bridge = std::make_shared<Bridge>();
+  task->setNativeCallbackBridge(bridge);
+  task->init();
+
+  int32_t code;
+  auto output = task->next(code);
+  ASSERT_TRUE(output && output->isRecord());
+  EXPECT_TRUE(bridge->fired.try_wait_for(std::chrono::seconds(3)));
+  output = task->next(code);
+  EXPECT_TRUE(output && output->isRecord());
+  output = task->next(code);
+  EXPECT_TRUE(output && output->isWatermark());
+  if (output && output->isWatermark()) {
+    EXPECT_EQ(50, std::static_pointer_cast<Watermark>(output)->timestamp());
+  }
+  task->finish();
+}
+
+TEST_F(WatermarkGeneratorTest, terminalWatermarkRequiresEndOfInput) {
+  for (const bool exhaustInput : {false, true}) {
+    SCOPED_TRACE(exhaustInput);
+    auto task = makeWatermarkTask(2, 50, 100);
+    task->init();
+
+    int32_t code;
+    auto output = task->next(code);
+    ASSERT_TRUE(output && output->isRecord());
+    if (exhaustInput) {
+      output = task->next(code);
+      ASSERT_TRUE(output && output->isRecord());
+      output = task->next(code);
+      ASSERT_TRUE(output && output->isWatermark());
+      EXPECT_EQ(
+          watermark::kMaxWatermark,
+          std::static_pointer_cast<Watermark>(output)->timestamp());
+    } else {
+      task->addOutput(std::move(output));
+      task->finish();
+    }
+    EXPECT_EQ(nullptr, task->next(code));
+    EXPECT_EQ(1, code);
+  }
+}
+
+TEST_F(WatermarkGeneratorTest, watermarkSourceInterleavesBatchWatermarks) {
+  auto spy = std::make_unique<SpyStatefulOperator>(driverCtx_.get());
+  auto* capture = spy.get();
+  std::vector<StatefulOperatorPtr> targets;
+  targets.push_back(std::move(spy));
+  WatermarkSource source(
+      std::make_unique<QueuedOutputOperator>(
+          driverCtx_.get(),
+          std::vector<RowVectorPtr>{batch({1001, 2202, 900})}),
+      std::move(targets),
+      std::make_unique<WatermarkGenerator>(makeGenerator(1'000)));
+
+  source.advance();
+  EXPECT_EQ(
+      (std::vector<std::string>{
+          "record", "watermark", "record", "watermark", "record"}),
+      capture->events());
+  EXPECT_EQ((std::vector<vector_size_t>{1, 1, 1}), capture->recordSizes());
+  EXPECT_EQ((std::vector<int64_t>{1001, 2202}), capture->watermarks());
+  source.close();
+}
+
+TEST_F(WatermarkGeneratorTest, watermarkSourceValidatesBeforeForwarding) {
+  auto spy = std::make_unique<SpyStatefulOperator>(driverCtx_.get());
+  auto* capture = spy.get();
+  std::vector<StatefulOperatorPtr> targets;
+  targets.push_back(std::move(spy));
+  WatermarkSource source(
+      std::make_unique<QueuedOutputOperator>(
+          driverCtx_.get(),
+          std::vector<RowVectorPtr>{nullableBatch({100, std::nullopt, 200})}),
+      std::move(targets),
+      std::make_unique<WatermarkGenerator>(makeGenerator(1'000)));
+
+  VELOX_ASSERT_THROW(source.advance(), "RowTime field should not be null");
+  EXPECT_TRUE(capture->events().empty());
+  source.close();
 }
 
 } // namespace
