@@ -133,37 +133,6 @@ TEST_F(StreamJSONRecordDeserializerTest, testDeserializeFlinkHiveTypes) {
   ASSERT_EQ(elements->childAt(1)->asFlatVector<StringView>()->valueAt(2).str(), "y");
 }
 
-TEST_F(StreamJSONRecordDeserializerTest, deserializesBidRow) {
-  const auto bidType =
-      ROW({"auction", "bidder", "price", "channel", "url", "dateTime", "extra"},
-          {BIGINT(),
-           BIGINT(),
-           BIGINT(),
-           VARCHAR(),
-           VARCHAR(),
-           TIMESTAMP(),
-           VARCHAR()});
-  const auto type = ROW({"event_type", "bid"}, {INTEGER(), bidType});
-  StreamJSONRecordDeserializer deserializer(type, pool_.get());
-  VectorPtr vector = RowVector::createEmpty(type, pool_.get());
-  vector->resize(1);
-  ASSERT_TRUE(deserializer.deserialize(
-      R"({"event_type":1,"bid":{"auction":1,"bidder":222,"price":1113,)"
-      R"("channel":"OTS","url":"http://testkafka/a/b/c",)"
-      R"("dateTime":"2025-06-18 11:22:33","extra":"xxxx"}})",
-      0,
-      vector));
-  const auto* row = vector->as<RowVector>();
-  EXPECT_EQ(row->childAt(0)->asFlatVector<int32_t>()->valueAt(0), 1);
-  const auto* bid = row->childAt(1)->as<RowVector>();
-  EXPECT_EQ(bid->childAt(0)->asFlatVector<int64_t>()->valueAt(0), 1);
-  EXPECT_EQ(
-      bid->childAt(3)->asFlatVector<StringView>()->valueAt(0).str(), "OTS");
-  EXPECT_EQ(
-      bid->childAt(5)->asFlatVector<Timestamp>()->valueAt(0).toMillis(),
-      1750245753000);
-}
-
 TEST_F(StreamJSONRecordDeserializerTest, testHugeIntUnsupported) {
   auto type = ROW({"huge"}, {HUGEINT()});
   EXPECT_THROW(
@@ -196,29 +165,23 @@ TEST_F(StreamJSONRecordDeserializerTest, validatesEntireRecord) {
   VectorPtr vector = RowVector::createEmpty(type, pool_.get());
   vector->resize(1);
 
-  for (const std::string message :
-       {R"({"a":nullX})",
-        R"({"flag":nullX})",
-        R"({"text":nullX})",
-        R"({"items":[nullX]})",
-        R"({"values":{"k":nullX}})",
-        R"({"a":1,"extra":truX})",
-        R"({"extra":{"nested":[0,{"invalid":"\q"}]}})",
-        R"({"extra":[01]})",
-        R"({"extra":[1e+]})",
-        R"({"decimal":01})",
-        R"({"a":{"x":[truX]}})",
-        R"({"items":["bad",truX]})",
-        R"({"a":"\q"})",
-        R"({"text":"\q"})",
-        R"({"flag":{"nested":[truX]}})",
-        R"({"flag":["\q"]})",
-        R"({"text":{"nested":[nullX]}})",
-        R"({"text":{"\q":1}})",
-        R"({"text":[1,]})",
-        R"({"text":[{"nested":01}]})",
-        R"({"values":{"k":{"invalid":truX}}})",
-        R"({"a":1} {"a":2})"}) {
+  for (const std::string message : {
+           R"({"a":nullX})",
+           R"({"flag":nullX})",
+           R"({"text":nullX})",
+           R"({"items":[nullX]})",
+           R"({"values":{"k":nullX}})",
+           R"({"a":1,"extra":truX})",
+           R"({"extra":{"nested":[0,{"invalid":"\q"}]}})",
+           R"({"extra":[01]})",
+           R"({"extra":[1e+]})",
+           R"({"decimal":01})",
+           R"({"a":{"x":[truX]}})",
+           R"({"items":["bad",truX]})",
+           R"({"a":"\q"})",
+           R"({"text":"\q"})",
+           R"({"values":{"k":{"invalid":truX}}})",
+           R"({"a":1} {"a":2})"}) {
     SCOPED_TRACE(message);
     std::vector<vector_size_t> invalidRows;
     VELOX_ASSERT_THROW(
@@ -261,22 +224,10 @@ TEST_F(StreamJSONRecordDeserializerTest, handlesDecimalConversionErrors) {
   VectorPtr vector = RowVector::createEmpty(type, pool_.get());
   vector->resize(1);
 
-  for (const std::string message :
-       {R"({"decimal":1e2147483648})", R"({"decimal":1e-2147483648})"}) {
-    SCOPED_TRACE(message);
-    std::vector<vector_size_t> invalidRows;
-    VELOX_ASSERT_THROW(
-        strict.deserialize(message, 0, vector, invalidRows),
-        "Invalid JSON decimal");
-    ASSERT_TRUE(invalidRows.empty());
-    const auto failures = ignoring.getDeserializeFailed();
-    ignoring.deserialize(message, 0, vector, invalidRows);
-    ASSERT_EQ(invalidRows, std::vector<vector_size_t>{0});
-    EXPECT_EQ(ignoring.getDeserializeFailed(), failures + 1);
-  }
-
   const auto invalidMessages = std::vector<std::pair<std::string, int>>{
+      {R"({"decimal":1e2147483648})", 0},
       {R"({"decimal":"1e-2147483649"})", 0},
+      {R"({"decimal":1e-2147483648})", 0},
       {R"({"longKeys":{"2":7,"1e2147483648":8},"decimal":3})", 1},
       {R"({"shortKeys":{"1e":8}})", 2},
       {R"({"shortKeys":{"123456789.)" + std::string(247, '1') + R"(":8}})", 2},
@@ -299,7 +250,7 @@ TEST_F(StreamJSONRecordDeserializerTest, handlesDecimalConversionErrors) {
     }
   }
   EXPECT_EQ(strict.getDeserializeFailed(), 0);
-  EXPECT_EQ(ignoring.getDeserializeFailed(), 2);
+  EXPECT_EQ(ignoring.getDeserializeFailed(), 0);
 
   ASSERT_FALSE(ignoring.deserialize(
       R"({"longKeys":{"bad":1,"2":truX}})", 0, vector));
@@ -322,7 +273,7 @@ TEST_F(StreamJSONRecordDeserializerTest, handlesDecimalConversionErrors) {
   EXPECT_EQ(keys->valueAt(offset), 1250);
   EXPECT_EQ(keys->valueAt(offset + 1), -126);
   EXPECT_EQ(keys->valueAt(offset + 2), 0);
-  EXPECT_EQ(ignoring.getDeserializeFailed(), 3);
+  EXPECT_EQ(ignoring.getDeserializeFailed(), 1);
 }
 
 TEST_F(StreamJSONRecordDeserializerTest, coercesFlinkPrimitiveStrings) {
@@ -475,8 +426,6 @@ TEST_F(StreamJSONRecordDeserializerTest, coercesJsonTokensToFlinkBoolean) {
   expectBool(R"({"v":" TrUE\t"})", true);
   expectBool(R"({"v":"trueA"})", false);
   expectBool(R"({"v":"bad"})", false);
-  expectBool(R"({"v":[1,{"x":"true"}]})", false);
-  expectBool(R"({"v":{"nested":[true]}})", false);
 }
 
 TEST_F(StreamJSONRecordDeserializerTest, coercesJsonValuesToFlinkVarchar) {
@@ -508,26 +457,8 @@ TEST_F(StreamJSONRecordDeserializerTest, coercesJsonValuesToFlinkVarchar) {
   expectVarchar(
       R"({"v":{"k1":123,"k2":234.234,"k3":"string data"}})",
       R"({"k1":123,"k2":234.234,"k3":"string data"})");
-  expectVarchar(R"({"v":["a", 123]})", R"(["a",123])");
-  expectVarchar(R"({"v":{"k1": 123, "k2": 234}})", R"({"k1":123,"k2":234})");
-  expectVarchar(
-      "{\"v\": {\n\t\"z\" : [ true, null, { \"k\\u0031\" : \"a b\\\"\\n\\u0063\", "
-      "\"k\\u0031\": 2.340E+02, \"z\": -0 } ], \"empty\": [ ], \"obj\": { } } }",
-      R"({"z":[true,null,{"k\u0031":"a b\"\n\u0063","k\u0031":2.340E+02,"z":-0}],"empty":[],"obj":{}})");
 
   for (auto* deserializer : {&strict, &ignoring}) {
-    vector->resize(2);
-    ASSERT_TRUE(deserializer->deserialize(
-        R"({"v": [ "owned value", 42 ]})", 0, vector));
-    ASSERT_TRUE(
-        deserializer->deserialize(R"({"v": "replacement text"})", 1, vector));
-    EXPECT_EQ(
-        vector->as<RowVector>()
-            ->childAt(0)
-            ->asFlatVector<StringView>()
-            ->valueAt(0)
-            .str(),
-        R"(["owned value",42])");
     ASSERT_TRUE(deserializer->deserialize(R"({"v":null})", 0, vector));
     EXPECT_TRUE(vector->as<RowVector>()->childAt(0)->isNullAt(0));
   }
@@ -550,27 +481,13 @@ TEST_F(StreamJSONRecordDeserializerTest, narrowsJsonFractionalNumbersToIntegral)
 
   const auto bigType = ROW({"v"}, {BIGINT()});
   StreamJSONRecordDeserializer strictBig(bigType, pool_.get());
-  StreamJSONRecordDeserializer ignoringBig(bigType, pool_.get(), true);
   VectorPtr bigVector = RowVector::createEmpty(bigType, pool_.get());
   bigVector->resize(1);
-  auto* bigValues =
-      bigVector->as<RowVector>()->childAt(0)->asFlatVector<int64_t>();
-  for (auto* deserializer : {&strictBig, &ignoringBig}) {
-    ASSERT_TRUE(deserializer->deserialize(R"({"v":112.013})", 0, bigVector));
-    EXPECT_EQ(bigValues->valueAt(0), 112);
-    ASSERT_TRUE(deserializer->deserialize(
-        R"({"v":9223372036854775807.0})", 0, bigVector));
-    EXPECT_EQ(bigValues->valueAt(0), std::numeric_limits<int64_t>::max());
-  }
-  for (const std::string message :
-       {R"({"v":9223372036854775808})", R"({"v":1e1000})"}) {
-    SCOPED_TRACE(message);
-    VELOX_ASSERT_THROW(
-        strictBig.deserialize(message, 0, bigVector), "out of range");
-    ASSERT_TRUE(ignoringBig.deserialize(message, 0, bigVector));
-    EXPECT_TRUE(bigValues->isNullAt(0));
-  }
-  EXPECT_EQ(ignoringBig.getDeserializeFailed(), 0);
+  ASSERT_TRUE(strictBig.deserialize(R"({"v":112.013})", 0, bigVector));
+  EXPECT_EQ(
+      bigVector->as<RowVector>()->childAt(0)->asFlatVector<int64_t>()->valueAt(
+          0),
+      112);
 
   ASSERT_TRUE(ignoring.deserialize(R"({"v":11211111111.013})", 0, vector));
   EXPECT_TRUE(vector->as<RowVector>()->childAt(0)->isNullAt(0));

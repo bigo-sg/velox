@@ -23,13 +23,7 @@
 
 namespace facebook::velox::connector::kafka::test {
 
-class KafkaConnectorBrokerTest : public KafkaConnectorTestBase {
- protected:
-  void SetUp() override {
-    readBrokerConfig();
-    KafkaConnectorTestBase::SetUp();
-  }
-};
+class KafkaConnectorBrokerTest : public KafkaConnectorTestBase {};
 
 TEST_F(KafkaConnectorBrokerTest, testExplicitSplitAssignsWithoutSubscribe) {
   const std::unique_ptr<DataSource> dataSource = createDataSource();

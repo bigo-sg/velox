@@ -79,7 +79,7 @@ struct ParseError {
     return false;
   }
 
-  FOLLY_ALWAYS_INLINE bool fail(std::string_view msg) {
+  FOLLY_ALWAYS_INLINE bool fail(const char* msg) {
     if (FOLLY_LIKELY(!failed)) {
       failed = true;
       message = msg;
@@ -142,15 +142,17 @@ FOLLY_ALWAYS_INLINE bool take(
     (out) = std::move(_sj_result).value_unsafe();                 \
   } while (0)
 
-inline std::string_view trimJsonToken(std::string_view token) {
-  // npos + 1 is zero for a token consisting entirely of whitespace.
-  return token.substr(0, token.find_last_not_of(" \t\r\n") + 1);
-}
-
-inline bool
-readJsonNumber(JSONValue& value, std::string_view& text, ParseError& error) {
+inline bool readJsonNumber(
+    JSONValue& value,
+    std::string_view& text,
+    ParseError& error) {
   // Check the JSON grammar without narrowing to an integer or double.
-  text = trimJsonToken(value.raw_json_token());
+  text = value.raw_json_token();
+  const auto last = text.find_last_not_of(" \t\r\n");
+  if (last == std::string_view::npos) {
+    return error.fail(simdjson::NUMBER_ERROR);
+  }
+  text = text.substr(0, last + 1);
   auto remaining = text;
   const auto peek = [&]() {
     return remaining.empty() ? '\0' : remaining.front();
@@ -189,12 +191,7 @@ readJsonNumber(JSONValue& value, std::string_view& text, ParseError& error) {
   return remaining.empty() || error.fail(simdjson::NUMBER_ERROR);
 }
 
-// Walk containers explicitly to check every token. When requested, write a
-// compact copy using the original key, string, and number spellings.
-inline bool consumeJsonValue(
-    JSONValue& value,
-    ParseError& error,
-    std::string* compact = nullptr) {
+inline bool validateSkippedValue(JSONValue& value, ParseError& error) {
   // Bound our recursion even when On-Demand skips its depth checks.
   if (value.current_depth() >=
       static_cast<int32_t>(simdjson::DEFAULT_MAX_DEPTH)) {
@@ -208,102 +205,46 @@ inline bool consumeJsonValue(
     case JsonType::object: {
       JSONRow object;
       VELOX_SJ_ASSIGN(object, value.get_object(), error);
-      if (compact) {
-        compact->push_back('{');
-      }
-      bool first = true;
       for (auto field : object) {
-        std::string_view key;
-        if (compact) {
-          VELOX_SJ_ASSIGN(key, field.key_raw_json_token(), error);
-        }
         if (const auto code = field.unescaped_key(true).error(); code) {
           return error.fail(code);
         }
-        if (compact) {
-          if (!first) {
-            compact->push_back(',');
-          }
-          first = false;
-          compact->append(trimJsonToken(key));
-          compact->push_back(':');
-        }
         JSONValue child;
         VELOX_SJ_ASSIGN(child, field.value(), error);
-        if (!consumeJsonValue(child, error, compact)) {
+        if (!validateSkippedValue(child, error)) {
           return false;
         }
-      }
-      if (compact) {
-        compact->push_back('}');
       }
       return true;
     }
     case JsonType::array: {
       JSONArray array;
       VELOX_SJ_ASSIGN(array, value.get_array(), error);
-      if (compact) {
-        compact->push_back('[');
-      }
-      bool first = true;
       for (auto element : array) {
-        if (compact) {
-          if (!first) {
-            compact->push_back(',');
-          }
-          first = false;
-        }
         JSONValue child;
         VELOX_SJ_ASSIGN(child, std::move(element), error);
-        if (!consumeJsonValue(child, error, compact)) {
+        if (!validateSkippedValue(child, error)) {
           return false;
         }
-      }
-      if (compact) {
-        compact->push_back(']');
       }
       return true;
     }
     case JsonType::string: {
-      const auto raw =
-          compact ? trimJsonToken(value.raw_json_token()) : std::string_view{};
       std::string_view text;
-      if (!take(value.get_string(true), text, error)) {
-        return false;
-      }
-      if (compact) {
-        compact->append(raw);
-      }
-      return true;
+      return take(value.get_string(true), text, error);
     }
     case JsonType::number: {
       std::string_view text;
-      if (!readJsonNumber(value, text, error)) {
-        return false;
-      }
-      if (compact) {
-        compact->append(text);
-      }
-      return true;
+      return readJsonNumber(value, text, error);
     }
     case JsonType::boolean: {
       bool boolean;
-      VELOX_SJ_ASSIGN(boolean, value.get_bool(), error);
-      if (compact) {
-        compact->append(boolean ? "true" : "false");
-      }
-      return true;
+      return take(value.get_bool(), boolean, error);
     }
     case JsonType::null: {
       bool isNull;
-      VELOX_SJ_ASSIGN(isNull, value.is_null(), error);
-      if (!isNull) {
-        return error.fail(simdjson::TAPE_ERROR);
-      }
-      if (compact) {
-        compact->append("null");
-      }
-      return true;
+      return take(value.is_null(), isNull, error) &&
+          (isNull || error.fail(simdjson::TAPE_ERROR));
     }
   }
   return error.fail(simdjson::TAPE_ERROR);
@@ -321,7 +262,7 @@ inline bool failFieldRead(
       case simdjson::NUMBER_ERROR:
       case simdjson::NUMBER_OUT_OF_RANGE:
       case simdjson::BIGINT_ERROR:
-        return consumeJsonValue(value, error) && error.failConversion(code);
+        return validateSkippedValue(value, error) && error.failConversion(code);
       default:
         break;
     }
@@ -421,13 +362,27 @@ FOLLY_NOINLINE bool writeNumberFallback(
     return true;
   }
   if constexpr (std::is_same_v<T, bool>) {
-    if (type == simdjson::ondemand::json_type::number ||
-        type == simdjson::ondemand::json_type::array ||
-        type == simdjson::ondemand::json_type::object) {
-      if (!consumeJsonValue(value, error)) {
+    if (type == simdjson::ondemand::json_type::number) {
+      std::string_view text;
+      if (!readJsonNumber(value, text, error)) {
         return false;
       }
-      // Neither numeric text nor a container's empty text parses as true.
+      vec->asFlatVector<bool>()->set(
+          index, functions::flinksql::castStringToBoolean(text));
+      return true;
+    }
+    if (type == simdjson::ondemand::json_type::array) {
+      JSONArray array;
+      VELOX_SJ_ASSIGN(array, value.get_array(), error);
+      static_cast<void>(array.raw_json());
+      // Jackson JsonNode.asText() is empty for container nodes.
+      vec->asFlatVector<bool>()->set(index, false);
+      return true;
+    }
+    if (type == simdjson::ondemand::json_type::object) {
+      JSONRow object;
+      VELOX_SJ_ASSIGN(object, value.get_object(), error);
+      static_cast<void>(object.raw_json());
       vec->asFlatVector<bool>()->set(index, false);
       return true;
     }
@@ -436,25 +391,15 @@ FOLLY_NOINLINE bool writeNumberFallback(
     if (type == simdjson::ondemand::json_type::number) {
       // Flink JsonToRowDataConverters: fractional JSON numbers truncate toward
       // zero when coerced to integral types (e.g. 112.013 -> 112).
-      std::string_view text;
-      if (!readJsonNumber(value, text, error)) {
-        return false;
+      double number = 0;
+      VELOX_SJ_ASSIGN(number, value.get_double(), error);
+      if (!std::isfinite(number)) {
+        return error.failConversionFmt("Invalid JSON number");
       }
-      double number;
-      if (text.find_first_of(".eE") == std::string_view::npos ||
-          !functions::flinksql::castStringToFloatingPoint(text, number) ||
-          !(number >= static_cast<double>(std::numeric_limits<T>::min()) &&
-            number <= static_cast<double>(std::numeric_limits<T>::max()))) {
+      if (number > static_cast<double>(std::numeric_limits<T>::max()) ||
+          number < static_cast<double>(std::numeric_limits<T>::min())) {
         return error.failConversionFmt(
-            "JSON number '{}' is out of range", text);
-      }
-      if constexpr (std::is_same_v<T, int64_t>) {
-        // Java saturates at Long.MAX_VALUE when a floating token rounds up
-        // to 2^63. In C++ casting that double to int64_t is undefined.
-        if (number == static_cast<double>(std::numeric_limits<T>::max())) {
-          vec->asFlatVector<T>()->set(index, std::numeric_limits<T>::max());
-          return true;
-        }
+            "JSON number {} is out of range", number);
       }
       vec->asFlatVector<T>()->set(index, static_cast<T>(number));
       return true;
@@ -510,7 +455,8 @@ FOLLY_ALWAYS_INLINE bool writeNumber(
   return true;
 }
 
-/// Flink's convertToString returns scalar text or compact JSON for containers.
+/// Flink {@code JsonToRowDataConverters.convertToString}: scalars via asText(),
+/// containers via JsonNode.toString() (raw JSON substring in simdjson).
 inline bool writeVarchar(
     JSONValue& value,
     size_t index,
@@ -543,14 +489,17 @@ inline bool writeVarchar(
         return false;
       }
       break;
-    case simdjson::ondemand::json_type::array:
+    case simdjson::ondemand::json_type::array: {
+      JSONArray array;
+      VELOX_SJ_ASSIGN(array, value.get_array(), error);
+      text = array.raw_json();
+      break;
+    }
     case simdjson::ondemand::json_type::object: {
-      std::string compact;
-      if (!consumeJsonValue(value, error, &compact)) {
-        return false;
-      }
-      vec->asFlatVector<StringView>()->set(index, StringView(compact));
-      return true;
+      JSONRow object;
+      VELOX_SJ_ASSIGN(object, value.get_object(), error);
+      text = object.raw_json();
+      break;
     }
   }
   vec->asFlatVector<StringView>()->set(
@@ -720,7 +669,7 @@ struct StreamRowDeserializer : public StreamJSONDeserializer {
       VELOX_SJ_ASSIGN(v, field.value(), error);
       size_t i = 0;
       if (!findField(key, i)) {
-        if (FOLLY_UNLIKELY(!detail::consumeJsonValue(v, error))) {
+        if (FOLLY_UNLIKELY(!detail::validateSkippedValue(v, error))) {
           return false;
         }
         continue;
@@ -815,14 +764,8 @@ struct StreamDecimalDeserializer : StreamJSONDeserializer {
     const auto status = functions::flinksql::castStringToDecimal(
         text, precision_, scale_, unscaled);
     if (!status.ok()) {
-      if (type == simdjson::ondemand::json_type::string) {
-        return error.failConversionFmt(
-            "Invalid JSON decimal '{}': {}", text, status.message());
-      }
-      // Flink's JSON decoder rejects numeric decimals that cannot be
-      // represented as BigDecimal before it converts individual fields.
-      return error.fail(
-          fmt::format("Invalid JSON decimal '{}': {}", text, status.message()));
+      return error.failConversionFmt(
+          "Invalid JSON decimal '{}': {}", text, status.message());
     }
     if (unscaled.has_value()) {
       vec->asFlatVector<T>()->set(index, *unscaled);
@@ -1003,7 +946,7 @@ struct StreamMapDeserializer : StreamJSONDeserializer {
           invalidKey = true;
           error.clear();
         }
-        if (!detail::consumeJsonValue(value, error)) {
+        if (!detail::validateSkippedValue(value, error)) {
           return rollback();
         }
         continue;
