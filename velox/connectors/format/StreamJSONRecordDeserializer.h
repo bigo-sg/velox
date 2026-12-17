@@ -66,6 +66,7 @@ struct ParseError {
     size_t bufferSize{0};
   };
   folly::small_vector<VectorAppend, 8> appendedVectors;
+  std::string containerText;
 
   void recordAppend(BaseVector& vector) {
     if (!ignoreConversionErrors) {

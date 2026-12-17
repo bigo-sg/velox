@@ -50,6 +50,18 @@ std::string logPreview(std::string_view text) {
   return preview;
 }
 
+void appendJsonString(std::string_view text, std::string& out) {
+  for (const unsigned char byte : text) {
+    if (byte < 0x20 || byte == '"' || byte == '\\') {
+      folly::json::escapeString(text, out, {});
+      return;
+    }
+  }
+  out.push_back('"');
+  out.append(text);
+  out.push_back('"');
+}
+
 bool appendJsonValue(JSONValue& value, std::string& out, ParseError& error);
 
 bool appendJsonObject(JSONValue& value, std::string& out, ParseError& error) {
@@ -58,10 +70,19 @@ bool appendJsonObject(JSONValue& value, std::string& out, ParseError& error) {
     return false;
   }
 
-  // Jackson retains the first position of a key and the last value, comparing
-  // decoded keys so e.g. "a" and "\u0061" address the same entry.
-  folly::small_vector<std::pair<std::string_view, std::string>, 8> fields;
+  // Record offsets into the output, since recursive writes can reallocate it.
+  // Only objects with duplicate keys need to rebuild their serialized fields.
+  struct Field {
+    std::string_view key;
+    size_t begin;
+    size_t end;
+  };
+  constexpr size_t kLinearLookupLimit = 8;
+  folly::small_vector<Field, kLinearLookupLimit> fields;
   folly::F14FastMap<std::string_view, size_t> indices;
+  const auto objectStart = out.size();
+  out.push_back('{');
+  bool duplicate = false;
   for (auto field : object) {
     std::string_view key;
     JSONValue child;
@@ -69,25 +90,59 @@ bool appendJsonObject(JSONValue& value, std::string& out, ParseError& error) {
         !detail::take(field.value(), child, error)) {
       return false;
     }
-    const auto [it, inserted] = indices.try_emplace(key, fields.size());
-    if (inserted) {
-      fields.emplace_back(key, std::string{});
+
+    size_t index = fields.size();
+    if (fields.size() < kLinearLookupLimit) {
+      for (size_t i = 0; i < fields.size(); ++i) {
+        if (fields[i].key == key) {
+          index = i;
+          break;
+        }
+      }
+    } else {
+      if (indices.empty()) {
+        indices.reserve(kLinearLookupLimit * 2);
+        for (size_t i = 0; i < fields.size(); ++i) {
+          indices.emplace(fields[i].key, i);
+        }
+      }
+      index = indices.try_emplace(key, fields.size()).first->second;
     }
-    auto& text = fields[it->second].second;
-    text.clear();
-    if (!appendJsonValue(child, text, error)) {
-      return false;
-    }
-  }
-  out.push_back('{');
-  for (size_t i = 0; i < fields.size(); ++i) {
-    if (i != 0) {
+
+    const bool replacesLast =
+        index < fields.size() && fields[index].end == out.size();
+    if (replacesLast) {
+      out.resize(fields[index].begin);
+    } else if (!fields.empty()) {
       out.push_back(',');
     }
-    const auto& [key, text] = fields[i];
-    folly::json::escapeString(key, out, {});
+    const auto begin = out.size();
+    appendJsonString(key, out);
     out.push_back(':');
-    out.append(text);
+    if (!appendJsonValue(child, out, error)) {
+      return false;
+    }
+    if (index == fields.size()) {
+      fields.push_back({key, begin, out.size()});
+    } else {
+      // Keep the original field position and use the last value, as Jackson
+      // does.
+      duplicate |= !replacesLast;
+      fields[index] = {key, begin, out.size()};
+    }
+  }
+
+  if (duplicate) {
+    std::string uniqueFields;
+    for (size_t i = 0; i < fields.size(); ++i) {
+      if (i != 0) {
+        uniqueFields.push_back(',');
+      }
+      const auto& field = fields[i];
+      uniqueFields.append(out, field.begin, field.end - field.begin);
+    }
+    out.resize(objectStart + 1);
+    out.append(uniqueFields);
   }
   out.push_back('}');
   return true;
@@ -135,7 +190,7 @@ bool appendJsonValue(JSONValue& value, std::string& out, ParseError& error) {
       if (!detail::take(value.get_string(), text, error)) {
         return false;
       }
-      folly::json::escapeString(text, out, {});
+      appendJsonString(text, out);
       return true;
     }
     case JsonType::number: {
@@ -147,14 +202,15 @@ bool appendJsonValue(JSONValue& value, std::string& out, ParseError& error) {
         out.append(text == "-0" ? "0" : text);
       } else {
         double number;
-        if (!functions::flinksql::castStringToFloatingPoint(text, number)) {
+        if (value.get_double().get(number) != simdjson::SUCCESS &&
+            !functions::flinksql::castStringToFloatingPoint(text, number)) {
           return error.failConversion(simdjson::NUMBER_OUT_OF_RANGE);
         }
         const auto numberText = functions::flinksql::javaDoubleToString(number);
         if (std::isfinite(number)) {
           out.append(numberText);
         } else {
-          folly::json::escapeString(numberText, out, {});
+          appendJsonString(numberText, out);
         }
       }
       return true;
@@ -186,7 +242,8 @@ bool detail::writeJsonContainer(
     vector_size_t index,
     FlatVector<StringView>& vector,
     ParseError& error) {
-  std::string text;
+  auto& text = error.containerText;
+  text.clear();
   if (!appendJsonValue(value, text, error)) {
     return false;
   }
@@ -297,8 +354,9 @@ bool StreamJSONRecordDeserializer::deserializeImpl(
       ec = doc.get_value().get(value);
       if (FOLLY_UNLIKELY(ec != simdjson::SUCCESS)) {
         parseError_.fail(ec);
-      } else if (deserializer_->deserialize(value, index, vec, parseError_) &&
-                 !doc.at_end()) {
+      } else if (
+          deserializer_->deserialize(value, index, vec, parseError_) &&
+          !doc.at_end()) {
         parseError_.fail(simdjson::TRAILING_CONTENT);
       }
     }

@@ -519,6 +519,20 @@ TEST_F(StreamJSONRecordDeserializerTest, coercesJsonValuesToFlinkVarchar) {
   }
 }
 
+TEST_F(StreamJSONRecordDeserializerTest, preservesDuplicateKeyOrderInWideObjects) {
+  const auto type = ROW({"v", "tail"}, {VARCHAR(), INTEGER()});
+  StreamJSONRecordDeserializer deserializer(type, pool_.get());
+  auto output = BaseVector::create(type, 1, pool_.get());
+  const auto message =
+      R"({"v":[{"a":0,"b":1,"c":2,"d":3,"e":4,"f":5,"g":6,"h":7,"i":8,"j":9,"\u0061":{"x":0,"x":1},"i":null},{"x":0,"x":1,"y":2}],"tail":7})";
+  ASSERT_TRUE(deserializer.deserialize(message, 0, output));
+  const auto* row = output->as<RowVector>();
+  EXPECT_EQ(
+      row->childAt(0)->asFlatVector<StringView>()->valueAt(0).str(),
+      R"([{"a":{"x":1},"b":1,"c":2,"d":3,"e":4,"f":5,"g":6,"h":7,"i":null,"j":9},{"x":1,"y":2}])");
+  EXPECT_EQ(row->childAt(1)->asFlatVector<int32_t>()->valueAt(0), 7);
+}
+
 TEST_F(StreamJSONRecordDeserializerTest, compactsContainerTextInVarcharArray) {
   const auto type = ROW({"v"}, {ARRAY(VARCHAR())});
   StreamJSONRecordDeserializer deserializer(type, pool_.get());
