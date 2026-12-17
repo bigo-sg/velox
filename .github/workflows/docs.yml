@@ -20,11 +20,6 @@ on:
       - "velox/docs/**"
       - ".github/workflows/docs.yml"
 
-  pull_request:
-    paths:
-      - "velox/docs/**"
-      - ".github/workflows/docs.yml"
-
 permissions:
   contents: write
 
