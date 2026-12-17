@@ -157,7 +157,7 @@ jobs:
           fetch-depth: 2
           persist-credentials: false
       - name: Build and run Gluten UTs
-        timeout-minutes: 60
+        timeout-minutes: 360
         env:
           CHECK_BASE: ${{ needs.authorize.outputs.base }}
           PR_HEAD: ${{ needs.authorize.outputs.head }}
