@@ -12,19 +12,32 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 name: PR CI
-run-name: 'CI for PR #${{ github.event.issue.number }}'
+run-name: >-
+  ${{ github.event_name == 'workflow_dispatch' &&
+      format('Gluten cache for {0}', inputs.target) ||
+      format('CI for PR #{0}', github.event.issue.number) }}
 
 on:
   issue_comment:
     types: [created]
+  workflow_dispatch:
+    inputs:
+      target:
+        description: Target branch to build for the shared ccache
+        type: choice
+        required: true
+        options:
+          - gluten-20260829
+          - gluten-0530
 
 permissions: {}
 
 jobs:
   authorize:
     if: >-
-      github.event.issue.pull_request &&
-      github.event.comment.body == '/run-ci'
+      (github.event.issue.pull_request &&
+       github.event.comment.body == '/run-ci') ||
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
     runs-on: ubuntu-latest
     permissions:
       pull-requests: read
@@ -42,6 +55,17 @@ jobs:
         with:
           script: |
             const { owner, repo } = context.repo;
+            if (context.eventName === 'workflow_dispatch') {
+              const branch = context.payload.inputs.target;
+              if (!['gluten-20260829', 'gluten-0530'].includes(branch)) {
+                core.setFailed('Select a Gluten target branch to seed its cache.');
+                return;
+              }
+              const { data } = await github.rest.repos.getBranch({ owner, repo, branch });
+              core.setOutput('merge', data.commit.sha);
+              core.setOutput('target', branch);
+              return;
+            }
             const actorId = context.payload.comment.user.id;
             const actorLogin = context.payload.comment.user.login;
             if (context.payload.comment.body !== '/run-ci') return;
@@ -101,7 +125,7 @@ jobs:
   checks:
     name: License, format and title
     needs: authorize
-    if: needs.authorize.outputs.merge != ''
+    if: github.event_name == 'issue_comment' && needs.authorize.outputs.merge != ''
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -148,6 +172,7 @@ jobs:
       (needs.authorize.outputs.target == 'gluten-20260829' ||
        needs.authorize.outputs.target == 'gluten-0530')
     runs-on: ubuntu-latest
+    timeout-minutes: 360
     permissions:
       contents: read
     steps:
@@ -156,16 +181,55 @@ jobs:
           ref: ${{ needs.authorize.outputs.merge }}
           fetch-depth: 2
           persist-credentials: false
-      - name: Build and run Gluten UTs
-        timeout-minutes: 60
+      - name: Verify PR checkout
+        if: github.event_name == 'issue_comment'
         env:
           CHECK_BASE: ${{ needs.authorize.outputs.base }}
           PR_HEAD: ${{ needs.authorize.outputs.head }}
         run: |
           test "$(git rev-parse HEAD^1)" = "$CHECK_BASE"
           test "$(git rev-parse HEAD^2)" = "$PR_HEAD"
+
+      - name: Select ccache keys
+        id: ccache
+        env:
+          CACHE_PREFIX: ccache-linux-gluten-v3-${{ runner.os }}-${{ runner.arch }}-sse
+          TARGET: ${{ needs.authorize.outputs.target }}
+          BUILD_SHA: ${{ needs.authorize.outputs.merge }}
+          BASE_SHA: ${{ needs.authorize.outputs.base }}
+          PR_NUMBER: ${{ github.event.issue.number }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/velox-ccache"
+          base_prefix="${CACHE_PREFIX}-base-${TARGET}-"
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            cache_prefix="$base_prefix"
+          else
+            cache_prefix="${CACHE_PREFIX}-pr-${PR_NUMBER}-${TARGET}-"
+          fi
+          {
+            printf 'key=%s%s\n' "$cache_prefix" "$BUILD_SHA"
+            printf 'restore<<EOF\n%s\n' "$cache_prefix"
+            if [[ "$GITHUB_EVENT_NAME" == issue_comment ]]; then
+              printf '%s%s\n%s\n' "$base_prefix" "$BASE_SHA" "$base_prefix"
+            fi
+            printf 'EOF\n'
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Restore ccache
+        id: restore-ccache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/velox-ccache
+          key: ${{ steps.ccache.outputs.key }}
+          restore-keys: ${{ steps.ccache.outputs.restore }}
+
+      - name: Build Velox and Gluten UTs
+        if: github.event_name == 'issue_comment' || steps.restore-ccache.outputs.cache-hit != 'true'
+        run: |
           docker run --rm --security-opt=no-new-privileges \
             -v "$GITHUB_WORKSPACE:/workspace" -w /workspace \
+            -v "$RUNNER_TEMP/velox-ccache:/ccache" \
+            -e CCACHE_DIR=/ccache -e CCACHE_MAXSIZE=2G \
             -e VELOX_DEPENDENCY_SOURCE=SYSTEM -e CPU_TARGET=sse \
             -e GTest_SOURCE=BUNDLED -e simdjson_SOURCE=BUNDLED \
             -e xsimd_SOURCE=BUNDLED -e folly_SOURCE=BUNDLED \
@@ -173,6 +237,7 @@ jobs:
             -e gRPC_SOURCE=BUNDLED -e PulsarClient_SOURCE=BUNDLED \
             -e USE_CLANG=false ghcr.io/lgbo-ustc/velox4j:sse-v1 bash -euc '
               git config --global --add safe.directory /workspace
+              ccache --zero-stats
               cmake -S . -B _build/velox4j-like -GNinja \
                 -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH=/usr/local \
                 -DBoost_DIR=/usr/local/lib/cmake/Boost-1.84.0 \
@@ -180,8 +245,26 @@ jobs:
                 -DVELOX_BUILD_STATIC=OFF -DVELOX_BUILD_TESTING=ON \
                 -DVELOX_ENABLE_ARROW=ON -DVELOX_ENABLE_KAFKA_CONNECTOR=ON \
                 -DVELOX_ENABLE_PULSAR_CONNECTOR=ON \
+                -DVELOX_ENABLE_CCACHE=ON \
                 -DVELOX_CPR_USE_SYSTEM_CURL=ON -Dc-ares_SOURCE=BUNDLED
               cmake --build _build/velox4j-like -j"$(nproc)"
+              ccache --show-stats
+            '
+
+      - name: Save ccache
+        if: steps.restore-ccache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/velox-ccache
+          key: ${{ steps.ccache.outputs.key }}
+
+      - name: Run Gluten UTs
+        if: github.event_name == 'issue_comment'
+        run: |
+          docker run --rm --security-opt=no-new-privileges \
+            -v "$GITHUB_WORKSPACE:/workspace" -w /workspace \
+            ghcr.io/lgbo-ustc/velox4j:sse-v1 bash -euc '
+              git config --global --add safe.directory /workspace
               ctest --test-dir _build/velox4j-like -j"$(nproc)" --output-on-failure --timeout 300
             '
 
