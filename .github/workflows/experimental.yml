@@ -15,11 +15,6 @@
 name: "Experimental Fuzzer Jobs"
 
 on:
-  pull_request:
-    paths:
-      - ".github/workflows/experimental.yml"
-
-
   workflow_dispatch:
     inputs:
       ref:

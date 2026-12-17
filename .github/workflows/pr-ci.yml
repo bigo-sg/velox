@@ -1,0 +1,178 @@
+# Copyright (c) Facebook, Inc. and its affiliates.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+name: PR CI
+run-name: 'CI for PR #${{ github.event.issue.number }}'
+
+on:
+  issue_comment:
+    types: [created]
+
+permissions: {}
+
+jobs:
+  authorize:
+    if: >-
+      github.event.issue.pull_request &&
+      github.event.comment.body == '/run-ci' &&
+      github.event.comment.user.id == github.event.issue.user.id
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: read
+      statuses: write
+    outputs:
+      head: ${{ steps.pr.outputs.head }}
+      merge: ${{ steps.pr.outputs.merge }}
+      base: ${{ steps.pr.outputs.base }}
+      target: ${{ steps.pr.outputs.target }}
+      title: ${{ steps.pr.outputs.title }}
+    steps:
+      - uses: actions/github-script@v7
+        id: pr
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const actor = context.payload.comment.user.id;
+            if (context.payload.comment.body !== '/run-ci') return;
+            const pull_number = context.issue.number;
+            let pr;
+            for (let i = 0; i < 5; ++i) {
+              ({ data: pr } = await github.rest.pulls.get({ owner, repo, pull_number }));
+              if (pr.state !== 'open' || pr.user.id !== actor) return;
+              if (pr.mergeable !== null) break;
+              await new Promise(resolve => setTimeout(resolve, 2000));
+            }
+            if (pr.mergeable !== true || !pr.merge_commit_sha) {
+              core.setFailed('GitHub could not prepare a merge commit for this pull request.');
+              return;
+            }
+            core.setOutput('head', pr.head.sha);
+            core.setOutput('merge', pr.merge_commit_sha);
+            core.setOutput('base', pr.base.sha);
+            core.setOutput('target', pr.base.ref);
+            core.setOutput('title', pr.title);
+            await github.rest.repos.createCommitStatus({
+              owner, repo, sha: pr.head.sha, state: 'pending', context: 'PR CI',
+              target_url: context.serverUrl + '/' + owner + '/' + repo + '/actions/runs/' + context.runId
+            });
+
+  checks:
+    name: License, format and title
+    needs: authorize
+    if: needs.authorize.outputs.merge != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.authorize.outputs.merge }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check title
+        env:
+          PR_TITLE: ${{ needs.authorize.outputs.title }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          import sys
+
+          pattern = r"^(feat|fix|build|test|docs|refactor|misc)(\(.+\))?!?: ([A-Z].+)[^.]$"
+          if not re.search(pattern, os.environ["PR_TITLE"]):
+              sys.exit("Use the Conventional Commit format in the PR title.")
+          PY
+      - name: Check license and format
+        env:
+          CHECK_BASE: ${{ needs.authorize.outputs.base }}
+          PR_HEAD: ${{ needs.authorize.outputs.head }}
+        run: |
+          test "$(git rev-parse HEAD^1)" = "$CHECK_BASE"
+          test "$(git rev-parse HEAD^2)" = "$PR_HEAD"
+          docker run --rm --security-opt=no-new-privileges --network none \
+            -v "$GITHUB_WORKSPACE:/workspace" -w /workspace \
+            ghcr.io/facebookincubator/velox-dev:check bash -euc '
+              git config --global --add safe.directory /workspace
+              scripts/check.py header commit --fix
+              scripts/check.py format commit --fix
+              git diff --exit-code
+            '
+
+  gluten:
+    name: Build Velox for Gluten
+    needs: authorize
+    if: >-
+      needs.authorize.outputs.merge != '' &&
+      (needs.authorize.outputs.target == 'gluten-20260829' ||
+       needs.authorize.outputs.target == 'gluten-0530')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.authorize.outputs.merge }}
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Build and run Gluten UTs
+        timeout-minutes: 60
+        env:
+          CHECK_BASE: ${{ needs.authorize.outputs.base }}
+          PR_HEAD: ${{ needs.authorize.outputs.head }}
+        run: |
+          test "$(git rev-parse HEAD^1)" = "$CHECK_BASE"
+          test "$(git rev-parse HEAD^2)" = "$PR_HEAD"
+          docker run --rm --security-opt=no-new-privileges \
+            -v "$GITHUB_WORKSPACE:/workspace" -w /workspace \
+            -e VELOX_DEPENDENCY_SOURCE=SYSTEM -e CPU_TARGET=sse \
+            -e GTest_SOURCE=BUNDLED -e simdjson_SOURCE=BUNDLED \
+            -e xsimd_SOURCE=BUNDLED -e folly_SOURCE=BUNDLED \
+            -e geos_SOURCE=BUNDLED -e absl_SOURCE=BUNDLED \
+            -e gRPC_SOURCE=BUNDLED -e PulsarClient_SOURCE=BUNDLED \
+            -e USE_CLANG=false ghcr.io/lgbo-ustc/velox4j:sse-v1 bash -euc '
+              git config --global --add safe.directory /workspace
+              cmake -S . -B _build/velox4j-like -GNinja \
+                -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH=/usr/local \
+                -DBoost_DIR=/usr/local/lib/cmake/Boost-1.84.0 \
+                -DVELOX_MONO_LIBRARY=ON -DVELOX_BUILD_SHARED=ON \
+                -DVELOX_BUILD_STATIC=OFF -DVELOX_BUILD_TESTING=ON \
+                -DVELOX_ENABLE_ARROW=ON -DVELOX_ENABLE_KAFKA_CONNECTOR=ON \
+                -DVELOX_ENABLE_PULSAR_CONNECTOR=ON \
+                -DVELOX_CPR_USE_SYSTEM_CURL=ON -Dc-ares_SOURCE=BUNDLED
+              cmake --build _build/velox4j-like -j"$(nproc)"
+              ctest --test-dir _build/velox4j-like -j"$(nproc)" --output-on-failure --timeout 300
+            '
+
+  report:
+    name: Report PR CI result
+    needs: [authorize, checks, gluten]
+    if: always() && needs.authorize.result == 'success' && needs.authorize.outputs.head != ''
+    runs-on: ubuntu-latest
+    permissions:
+      statuses: write
+    steps:
+      - uses: actions/github-script@v7
+        env:
+          PR_HEAD: ${{ needs.authorize.outputs.head }}
+          CHECKS_RESULT: ${{ needs.checks.result }}
+          GLUTEN_RESULT: ${{ needs.gluten.result }}
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const success = process.env.CHECKS_RESULT === 'success' &&
+              ['success', 'skipped'].includes(process.env.GLUTEN_RESULT);
+            await github.rest.repos.createCommitStatus({
+              owner, repo, sha: process.env.PR_HEAD,
+              state: success ? 'success' : 'failure', context: 'PR CI',
+              target_url: context.serverUrl + '/' + owner + '/' + repo + '/actions/runs/' + context.runId
+            });
