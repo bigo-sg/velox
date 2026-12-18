@@ -28,6 +28,7 @@
 #include <vector>
 
 #include <folly/Range.h>
+#include <folly/ScopeGuard.h>
 
 #include "velox/common/base/Exceptions.h"
 #include "velox/common/memory/ByteStream.h"
@@ -753,6 +754,65 @@ class ByteAggregatingState : public AggregatingState {
       operatorColumnNullMasks_.push_back(column.nullMask());
     }
     setMeta(std::move(meta));
+  }
+
+  bool get(
+      const StateKeyHandle& key,
+      const Namespace& ns,
+      const RowCallback& read) override {
+    checkNamespace(ns);
+    const auto id = ByteEntries::idOf(nsSerializer_->serialize(ns), key);
+    if (auto it = staged_.find(id); it != staged_.end()) {
+      read(it->second.row);
+      return true;
+    }
+    const auto* entry = entries_.findById(id);
+    if (!entry) {
+      return false;
+    }
+    char* row = newOperatorRow();
+    SCOPE_EXIT {
+      staging_->eraseRows({&row, 1});
+    };
+    materialize(row, entry->payload);
+    read(row);
+    return true;
+  }
+
+  void add(
+      const StateKeyHandle& key,
+      const Namespace& ns,
+      const RowCallback& update) override {
+    checkNamespace(ns);
+    const auto id = ByteEntries::idOf(nsSerializer_->serialize(ns), key);
+    char* row = newOperatorRow();
+    SCOPE_EXIT {
+      staging_->eraseRows({&row, 1});
+    };
+    if (auto it = staged_.find(id); it != staged_.end()) {
+      materialize(row, serializeRow(it->second.row));
+    } else if (const auto* entry = entries_.findById(id)) {
+      materialize(row, entry->payload);
+    } else {
+      initializeRows_(&row, 1);
+    }
+    update(row);
+    entries_.put(ns, key, serializeRow(row));
+    dropStaged(id);
+  }
+
+  void mergeNamespaces(
+      const StateKeyHandle& /*key*/,
+      const Namespace& target,
+      folly::Range<const Namespace* const*> sources,
+      const MergeOperatorColumn& /*mergeOperatorColumn*/) override {
+    // Every valid source is the same void namespace as the target.
+    checkNamespace(target);
+    for (const auto* source : sources) {
+      if (source) {
+        checkNamespace(*source);
+      }
+    }
   }
 
   void rows(

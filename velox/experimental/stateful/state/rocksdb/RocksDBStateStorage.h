@@ -25,6 +25,7 @@
 #include <utility>
 #include <vector>
 
+#include <folly/ScopeGuard.h>
 #include <rocksdb/db.h>
 #include <rocksdb/merge_operator.h>
 #include <rocksdb/write_batch.h>
@@ -128,6 +129,10 @@ class RocksDBEntries {
       std::string_view id,
       std::string_view payload) {
     checkStatus(batch.Put(&columnFamily_, slice(id), slice(payload)));
+  }
+
+  void deleteFromBatch(rocksdb::WriteBatch& batch, std::string_view id) {
+    checkStatus(batch.Delete(&columnFamily_, slice(id)));
   }
 
   void writeBatch(rocksdb::WriteBatch& batch) {
@@ -542,6 +547,106 @@ class RocksDBAggregatingState
     setMeta(std::move(meta));
   }
 
+  bool get(
+      const StateKeyHandle& key,
+      const Namespace& ns,
+      const RowCallback& read) override {
+    checkNamespace(ns);
+    const auto id = entries_.id(ns, key);
+    if (auto it = staged_.find(id); it != staged_.end()) {
+      read(it->second);
+      return true;
+    }
+    const auto payload = entries_.findById(id);
+    if (!payload) {
+      return false;
+    }
+    char* row = newOperatorRow();
+    SCOPE_EXIT {
+      eraseRow(row);
+    };
+    materialize(row, *payload);
+    read(row);
+    return true;
+  }
+
+  void add(
+      const StateKeyHandle& key,
+      const Namespace& ns,
+      const RowCallback& update) override {
+    checkNamespace(ns);
+    const auto id = entries_.id(ns, key);
+    const auto payload = latestPayload(id);
+    char* row = newOperatorRow();
+    SCOPE_EXIT {
+      eraseRow(row);
+    };
+    if (payload) {
+      materialize(row, *payload);
+    } else {
+      initializeRows_(&row, 1);
+    }
+    update(row);
+    entries_.putById(id, serializeRow(row));
+    dropStaged(id);
+  }
+
+  void mergeNamespaces(
+      const StateKeyHandle& key,
+      const Namespace& target,
+      folly::Range<const Namespace* const*> sources,
+      const MergeOperatorColumn& mergeOperatorColumn) override {
+    checkNamespace(target);
+    const auto distinctSources = distinctMergeSources(sources);
+    if (distinctSources.empty()) {
+      return;
+    }
+    const auto targetId = entries_.id(target, key);
+    char* result = newOperatorRow();
+    SCOPE_EXIT {
+      eraseRow(result);
+    };
+    bool foundSource = false;
+    bool targetIsSource = false;
+    std::vector<std::string> removedIds;
+    for (const auto* source : distinctSources) {
+      auto id = entries_.id(*source, key);
+      targetIsSource |= id == targetId;
+      const auto payload = latestPayload(id);
+      if (!payload) {
+        continue;
+      }
+      if (foundSource) {
+        mergePayload(result, *payload, mergeOperatorColumn);
+      } else {
+        materialize(result, *payload);
+        foundSource = true;
+      }
+      if (id != targetId) {
+        removedIds.push_back(std::move(id));
+      }
+    }
+    if (removedIds.empty()) {
+      return;
+    }
+    if (!targetIsSource) {
+      if (const auto payload = latestPayload(targetId)) {
+        mergePayload(result, *payload, mergeOperatorColumn);
+      }
+    }
+
+    rocksdb::WriteBatch batch;
+    entries_.addToBatch(batch, targetId, serializeRow(result));
+    for (const auto& id : removedIds) {
+      entries_.deleteFromBatch(batch, id);
+    }
+    entries_.writeBatch(batch);
+    dropStaged(targetId);
+    for (const auto& id : removedIds) {
+      dropStaged(id);
+    }
+  }
+
   void rows(
       folly::Range<const StateKeyHandle*> keys,
       const Namespace& ns,
@@ -627,6 +732,13 @@ class RocksDBAggregatingState
   }
 
  private:
+  std::optional<std::string> latestPayload(const std::string& id) {
+    if (auto it = staged_.find(id); it != staged_.end()) {
+      return serializeRow(it->second);
+    }
+    return entries_.findById(id);
+  }
+
   void checkOperatorColumn(int32_t column) const {
     VELOX_CHECK(
         column >= 0 &&
@@ -666,61 +778,76 @@ class RocksDBAggregatingState
   /// Returns staging row 'id' to the container; a miss is a no-op.
   void dropStaged(const std::string& id) {
     if (auto it = staged_.find(id); it != staged_.end()) {
-      char* row = it->second;
-      staging_->eraseRows(folly::Range<char**>(&row, 1));
+      eraseRow(it->second);
       staged_.erase(it);
     }
+  }
+
+  void eraseRow(char* row) {
+    staging_->eraseRows(folly::Range<char**>(&row, 1));
+  }
+
+  struct AccumulatorPayload {
+    std::vector<VectorPtr> columns;
+    std::vector<int64_t> operatorColumns;
+  };
+
+  AccumulatorPayload decodeRow(std::string_view payload) {
+    AccumulatorPayload decoded;
+    CheckpointReader reader(payload.data(), payload.size());
+    decoded.columns.reserve(staging_->accumulators().size());
+    for (const auto& accumulator : staging_->accumulators()) {
+      const auto data = reader.readBytes();
+      ByteRange range{
+          reinterpret_cast<uint8_t*>(const_cast<char*>(data.data())),
+          static_cast<int64_t>(data.size()),
+          0};
+      BufferInputStream stream(std::vector<ByteRange>{{range}});
+      VectorPtr column;
+      serde_.deserializeSingleColumn(
+          &stream, pool_, accumulator.spillType(), &column, nullptr);
+      decoded.columns.push_back(std::move(column));
+    }
+
+    // Operator columns are fixed-width int64 values after the framed columns.
+    decoded.operatorColumns.resize(operatorColumnOffsets_.size());
+    for (auto& value : decoded.operatorColumns) {
+      value = reader.readInt64();
+    }
+    VELOX_CHECK(
+        reader.atEnd(),
+        "Corrupt checkpoint: trailing bytes in an accumulator payload");
+    return decoded;
   }
 
   /// Rebuilds a committed entry into 'row' the way the heap state restores
   /// one: fresh accumulators through the init callback, then the
   /// intermediate columns merged in, then the operator columns
   /// backfilled; trailing bytes are refused.
-  void materialize(char* row, const std::string& payload) {
-    std::vector<VectorPtr> columns;
-    size_t offset = 0;
-    for (const auto& accumulator : staging_->accumulators()) {
-      VELOX_CHECK_LE(
-          offset + sizeof(uint32_t),
-          payload.size(),
-          "Corrupt checkpoint: truncated accumulator column frame");
-      const auto size =
-          littleEndianValue<uint32_t>(payload.substr(offset, sizeof(uint32_t)));
-      offset += sizeof(uint32_t);
-      VELOX_CHECK_LE(
-          offset + size,
-          payload.size(),
-          "Corrupt checkpoint: truncated accumulator column frame");
-      const auto data = std::string_view(payload).substr(offset, size);
-      offset += size;
-      ByteRange range{
-          reinterpret_cast<uint8_t*>(const_cast<char*>(data.data())),
-          static_cast<int64_t>(size),
-          0};
-      BufferInputStream stream(std::vector<ByteRange>{{range}});
-      VectorPtr column;
-      serde_.deserializeSingleColumn(
-          &stream, pool_, accumulator.spillType(), &column, nullptr);
-      columns.push_back(std::move(column));
-    }
-    std::vector<int64_t> operatorColumns(operatorColumnOffsets_.size());
-    for (auto& value : operatorColumns) {
-      VELOX_CHECK_LE(
-          offset + sizeof(int64_t),
-          payload.size(),
-          "Corrupt checkpoint: truncated operator column frame");
-      value =
-          littleEndianValue<int64_t>(payload.substr(offset, sizeof(int64_t)));
-      offset += sizeof(int64_t);
-    }
-    VELOX_CHECK_EQ(
-        offset,
-        payload.size(),
-        "Corrupt checkpoint: trailing bytes in an accumulator payload");
+  void materialize(char* row, std::string_view payload) {
+    const auto decoded = decodeRow(payload);
     initializeRows_(&row, 1);
-    mergeRow_(row, columns);
-    for (size_t i = 0; i < operatorColumns.size(); ++i) {
-      writeOperatorColumn(row, static_cast<int32_t>(i), operatorColumns[i]);
+    mergeRow_(row, decoded.columns);
+    for (int32_t i = 0; i < numOperatorColumns(); ++i) {
+      writeOperatorColumn(row, i, decoded.operatorColumns[i]);
+    }
+  }
+
+  void mergePayload(
+      char* row,
+      std::string_view payload,
+      const MergeOperatorColumn& mergeOperatorColumn) {
+    const auto decoded = decodeRow(payload);
+    VELOX_CHECK(
+        decoded.operatorColumns.empty() || mergeOperatorColumn,
+        "Merging aggregating state with operator columns requires a column merge function");
+    mergeRow_(row, decoded.columns);
+    for (int32_t i = 0; i < numOperatorColumns(); ++i) {
+      writeOperatorColumn(
+          row,
+          i,
+          mergeOperatorColumn(
+              i, readOperatorColumn(row, i), decoded.operatorColumns[i]));
     }
   }
 

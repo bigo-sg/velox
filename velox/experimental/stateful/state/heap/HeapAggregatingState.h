@@ -16,6 +16,7 @@
 #pragma once
 
 #include <folly/Range.h>
+#include <folly/ScopeGuard.h>
 
 #include <cstdint>
 #include <memory>
@@ -121,6 +122,77 @@ class HeapAggregatingState : public AggregatingState {
     setMeta(StateMeta::aggregating(descriptor, *nsSerializer_));
   }
 
+  bool get(
+      const StateKeyHandle& key,
+      const Namespace& ns,
+      const RowCallback& read) override {
+    checkNamespace(ns);
+    if (auto* value = stateTable_->get(key, ns)) {
+      read(value);
+      return true;
+    }
+    return false;
+  }
+
+  void add(
+      const StateKeyHandle& key,
+      const Namespace& ns,
+      const RowCallback& update) override {
+    checkNamespace(ns);
+    char* result = newOperatorRow();
+    auto cleanup = folly::makeGuard([&] { eraseRow(result); });
+    initializeRows_(&result, 1);
+    if (auto* current = stateTable_->get(key, ns)) {
+      mergeFromRow(result, current);
+    }
+    update(result);
+    replaceRow(key, ns, result);
+    cleanup.dismiss();
+  }
+
+  void mergeNamespaces(
+      const StateKeyHandle& key,
+      const Namespace& target,
+      folly::Range<const Namespace* const*> sources,
+      const MergeOperatorColumn& mergeOperatorColumn) override {
+    checkNamespace(target);
+    const auto distinctSources = distinctMergeSources(sources);
+    if (distinctSources.empty()) {
+      return;
+    }
+    char* result = newOperatorRow();
+    auto cleanup = folly::makeGuard([&] { eraseRow(result); });
+    initializeRows_(&result, 1);
+    bool foundSource = false;
+    bool targetIsSource = false;
+    std::vector<const Namespace*> removedSources;
+    for (const auto* source : distinctSources) {
+      const bool isTarget = source->equals(target);
+      targetIsSource |= isTarget;
+      if (auto* sourceRow = stateTable_->get(key, *source)) {
+        mergeFromRow(
+            result, sourceRow, foundSource ? &mergeOperatorColumn : nullptr);
+        foundSource = true;
+        if (!isTarget) {
+          removedSources.push_back(source);
+        }
+      }
+    }
+    if (removedSources.empty()) {
+      return;
+    }
+    if (!targetIsSource) {
+      if (auto* targetRow = stateTable_->get(key, target)) {
+        mergeFromRow(result, targetRow, &mergeOperatorColumn);
+      }
+    }
+    replaceRow(key, target, result);
+    cleanup.dismiss();
+    for (const auto* source : removedSources) {
+      remove(key, *source);
+    }
+  }
+
   void rows(
       folly::Range<const StateKeyHandle*> keys,
       const Namespace& ns,
@@ -175,7 +247,7 @@ class HeapAggregatingState : public AggregatingState {
     // The accumulator row lives in the value container, not in the state
     // table: return it before dropping the entry (a miss removes nothing).
     if (char* valueRow = stateTable_->get(key, ns)) {
-      valueRows_->eraseRows(folly::Range<char**>(&valueRow, 1));
+      eraseRow(valueRow);
     }
     stateTable_->remove(key, ns);
   }
@@ -309,6 +381,46 @@ class HeapAggregatingState : public AggregatingState {
   }
 
  private:
+  void eraseRow(char* row) {
+    valueRows_->eraseRows(folly::Range<char**>(&row, 1));
+  }
+
+  void replaceRow(
+      const StateKeyHandle& key,
+      const Namespace& ns,
+      char* replacement) {
+    auto* old = stateTable_->get(key, ns);
+    stateTable_->put(key, nsCache_.shared(ns), replacement);
+    if (old) {
+      eraseRow(old);
+    }
+  }
+
+  void mergeFromRow(
+      char* target,
+      char* source,
+      const MergeOperatorColumn* mergeOperatorColumn = nullptr) {
+    VELOX_CHECK(
+        !mergeOperatorColumn || numOperatorColumns() == 0 ||
+            *mergeOperatorColumn,
+        "Merging aggregating state with operator columns requires a column merge function");
+    std::vector<VectorPtr> columns;
+    columns.reserve(valueRows_->accumulators().size());
+    for (const auto& accumulator : valueRows_->accumulators()) {
+      auto intermediate = BaseVector::create(accumulator.spillType(), 1, pool_);
+      accumulator.extractForSpill({&source, 1}, intermediate);
+      columns.push_back(std::move(intermediate));
+    }
+    mergeRow_(target, columns);
+    for (int32_t i = 0; i < numOperatorColumns(); ++i) {
+      const auto sourceValue = readOperatorColumn(source, i);
+      const auto value = mergeOperatorColumn
+          ? (*mergeOperatorColumn)(i, readOperatorColumn(target, i), sourceValue)
+          : sourceValue;
+      writeOperatorColumn(target, i, value);
+    }
+  }
+
   void checkOperatorColumn(int32_t column) const {
     VELOX_CHECK(
         column >= 0 &&

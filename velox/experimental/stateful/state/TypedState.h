@@ -313,6 +313,34 @@ class TypedAggregatingState : public State {
     checkStorageNamespace<N>(meta, name);
   }
 
+  bool get(
+      const StateKeyHandle& key,
+      const N& ns,
+      const AggregatingState::RowCallback& read) {
+    return storage_->get(key, ns, read);
+  }
+
+  void add(
+      const StateKeyHandle& key,
+      const N& ns,
+      const AggregatingState::RowCallback& update) {
+    storage_->add(key, ns, update);
+  }
+
+  void mergeNamespaces(
+      const StateKeyHandle& key,
+      const N& target,
+      const std::vector<N>& sources,
+      const AggregatingState::MergeOperatorColumn& mergeOperatorColumn = {}) {
+    std::vector<const Namespace*> namespaces;
+    namespaces.reserve(sources.size());
+    for (const auto& source : sources) {
+      namespaces.push_back(&source);
+    }
+    storage_->mergeNamespaces(
+        key, target, {namespaces.data(), namespaces.size()}, mergeOperatorColumn);
+  }
+
   /// Batch lookup of value row handles under namespace 'ns' (see
   /// AggregatingState::rows for the miss and created semantics).
   void rows(

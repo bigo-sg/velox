@@ -244,6 +244,10 @@ class CheckpointReader {
     return static_cast<int32_t>(readUInt32());
   }
 
+  int64_t readInt64() {
+    return littleEndianValue<int64_t>(view(sizeof(int64_t)));
+  }
+
   /// Reads a length-prefixed byte component as a zero-copy view into the
   /// underlying buffer; the buffer must outlive the view (restore() holds
   /// the checkpoint bytes for the whole call).

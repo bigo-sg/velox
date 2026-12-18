@@ -432,6 +432,25 @@ class KeyedStateBackendContractTest : public ::testing::TestWithParam<B>,
 
 TYPED_TEST_SUITE(KeyedStateBackendContractTest, BackendTypes);
 
+TYPED_TEST(KeyedStateBackendContractTest, aggregatingPointOperations) {
+  SumAggregate sum;
+  auto backend = this->makeBackend();
+  KeySelector selector(backend->keySpace(), {0});
+  const auto keys = this->probeKeys(selector, {kCollisionKeyA});
+  auto state = this->aggState(*backend, sum.descriptor(this->pool()));
+  const auto& key = keys[0];
+  int64_t value = 0;
+  auto read = [&](char* row) { value = sum.valueOf(row, this->pool()); };
+  EXPECT_FALSE(state->get(key, this->ns, read));
+  EXPECT_EQ(0, sum.initCount);
+  state->add(key, this->ns, [&](char* row) { sum.add(row, this->one(7)); });
+  state->add(key, this->ns, [&](char* row) { sum.add(row, this->one(5)); });
+  ASSERT_TRUE(state->get(key, this->ns, read));
+  EXPECT_EQ(12, value);
+  state->remove(key, this->ns);
+  EXPECT_FALSE(state->get(key, this->ns, read));
+}
+
 // rows() hands out one handle per key - equal keys share it, the collision
 // pair does not - initialized through the descriptor's callback, with the
 // aggregate functions already wired by the state: the test adds through
@@ -1286,6 +1305,144 @@ TYPED_TEST(KeyedStateBackendContractTest, mapStateRoundTrips) {
 
 using RocksDBStateContractTest =
     KeyedStateBackendContractTest<RocksDBKeyedStateBackend>;
+
+using HeapAggregatingStateContractTest =
+    KeyedStateBackendContractTest<HeapKeyedStateBackend>;
+
+TEST_F(HeapAggregatingStateContractTest, mergesIntoMissingNamespace) {
+  SumAggregate sum;
+  auto backend = makeBackend();
+  KeySelector selector(backend->keySpace(), {0});
+  const auto keys = probeKeys(selector, {kCollisionKeyA});
+  const auto& key = keys[0];
+  const TagNamespace first(1);
+  const TagNamespace second(2);
+  const TagNamespace target(3);
+  auto state = backend->getOrCreateAggregatingState<TagNamespace>(
+      sum.descriptor(pool()));
+  state->add(key, first, [&](char* row) { sum.add(row, one(7)); });
+  state->add(key, second, [&](char* row) { sum.add(row, one(5)); });
+  state->mergeNamespaces(key, target, {first, second, target, second});
+  auto read = [&](char* row) { EXPECT_EQ(12, sum.valueOf(row, pool())); };
+  EXPECT_FALSE(state->get(key, first, read));
+  EXPECT_FALSE(state->get(key, second, read));
+  EXPECT_TRUE(state->get(key, target, read));
+  state->mergeNamespaces(key, target, {first, second});
+  EXPECT_TRUE(state->get(key, target, read));
+}
+
+TEST_F(RocksDBStateContractTest, aggregatingPointAddWritesBeforeCommit) {
+  auto& db = openRocksDB();
+  SumAggregate sum;
+  auto backend = makeRocksDBBackend(db, "op");
+  KeySelector selector(backend->keySpace(), {0});
+  const auto keys = probeKeys(selector, {kCollisionKeyA});
+  auto state = aggState(*backend, sum.descriptor(pool()));
+
+  SumAggregate readerSum;
+  auto reader = makeRocksDBBackend(db, "op");
+  KeySelector readerSelector(reader->keySpace(), {0});
+  const auto readerKeys = probeKeys(readerSelector, {kCollisionKeyA});
+  auto readState = aggState(*reader, readerSum.descriptor(pool()));
+  int64_t result = 0;
+  auto read = [&](char* row) { result = readerSum.valueOf(row, pool()); };
+  EXPECT_FALSE(readState->get(readerKeys[0], ns, read));
+  EXPECT_EQ(0, readerSum.initCount);
+
+  state->add(keys[0], ns, [&](char* row) { sum.add(row, one(7)); });
+  ASSERT_TRUE(readState->get(readerKeys[0], ns, read));
+  EXPECT_EQ(7, result);
+  sum.add(state->row(keys[0], ns), one(5));
+  VELOX_ASSERT_THROW(
+      state->add(
+          keys[0],
+          ns,
+          [&](char* row) {
+            sum.add(row, one(99));
+            VELOX_FAIL("update failed");
+          }),
+      "update failed");
+  EXPECT_EQ(12, sum.valueOf(state->row(keys[0], ns), pool()));
+  ASSERT_TRUE(readState->get(readerKeys[0], ns, read));
+  EXPECT_EQ(7, result);
+
+  state->add(keys[0], ns, [&](char* row) { sum.add(row, one(6)); });
+  ASSERT_TRUE(readState->get(readerKeys[0], ns, read));
+  EXPECT_EQ(18, result);
+  backend->commit();
+  ASSERT_TRUE(readState->get(readerKeys[0], ns, read));
+  EXPECT_EQ(18, result);
+}
+
+TEST_F(RocksDBStateContractTest, aggregatingMergeNamespacesWritesAndDeletes) {
+  auto& db = openRocksDB();
+  SumAggregate sum;
+  auto backend = makeRocksDBBackend(db, "op");
+  KeySelector selector(backend->keySpace(), {0});
+  const auto keys = probeKeys(selector, {kCollisionKeyA, kCollisionKeyB});
+  const auto& key = keys[0];
+  auto state = backend->getOrCreateAggregatingState<TagNamespace>(
+      sum.descriptor(pool(), true));
+  const TagNamespace first(1);
+  const TagNamespace second(2);
+  const TagNamespace target(3);
+  const TagNamespace missing(4);
+  char* staged = state->row(key, first);
+  sum.add(staged, one(10));
+  state->writeOperatorColumn(staged, 0, -1);
+  state->add(key, second, [&](char* row) {
+    sum.add(row, one(20));
+    state->writeOperatorColumn(row, 0, 2);
+  });
+  state->add(key, target, [&](char* row) {
+    sum.add(row, one(30));
+    state->writeOperatorColumn(row, 0, 3);
+  });
+  state->add(keys[1], second, [&](char* row) { sum.add(row, one(40)); });
+
+  const std::vector<TagNamespace> sources{first, missing, second, first};
+  VELOX_ASSERT_THROW(
+      state->mergeNamespaces(key, target, sources), "column merge function");
+  EXPECT_TRUE(state->get(
+      key, first, [&](char* row) { EXPECT_EQ(10, sum.valueOf(row, pool())); }));
+  EXPECT_TRUE(state->get(
+      key, second, [&](char* row) { EXPECT_EQ(20, sum.valueOf(row, pool())); }));
+  EXPECT_TRUE(state->get(
+      key, target, [&](char* row) { EXPECT_EQ(30, sum.valueOf(row, pool())); }));
+  state->mergeNamespaces(
+      key, target, sources, [](int32_t, int64_t left, int64_t right) {
+        return left * 10 + right;
+      });
+
+  SumAggregate readerSum;
+  auto reader = makeRocksDBBackend(db, "op");
+  KeySelector readerSelector(reader->keySpace(), {0});
+  const auto readerKeys =
+      probeKeys(readerSelector, {kCollisionKeyA, kCollisionKeyB});
+  auto readState = reader->getOrCreateAggregatingState<TagNamespace>(
+      readerSum.descriptor(pool(), true));
+  int64_t result = 0;
+  auto read = [&](char* row) { result = readerSum.valueOf(row, pool()); };
+  ASSERT_TRUE(readState->get(readerKeys[0], target, [&](char* row) {
+    read(row);
+    EXPECT_EQ(-77, readState->readOperatorColumn(row, 0));
+  }));
+  EXPECT_EQ(60, result);
+  EXPECT_FALSE(readState->get(readerKeys[0], first, read));
+  EXPECT_FALSE(readState->get(readerKeys[0], second, read));
+  EXPECT_FALSE(readState->get(readerKeys[0], missing, read));
+  ASSERT_TRUE(readState->get(readerKeys[1], second, read));
+  EXPECT_EQ(40, result);
+  backend->commit();
+  EXPECT_FALSE(readState->get(readerKeys[0], first, read));
+  EXPECT_FALSE(readState->get(readerKeys[0], second, read));
+  state->mergeNamespaces(key, missing, {target});
+  EXPECT_FALSE(readState->get(readerKeys[0], target, read));
+  EXPECT_TRUE(readState->get(readerKeys[0], missing, [&](char* row) {
+    EXPECT_EQ(60, readerSum.valueOf(row, pool()));
+    EXPECT_EQ(-77, readState->readOperatorColumn(row, 0));
+  }));
+}
 
 TEST_F(RocksDBStateContractTest, mapPointOperationsTouchOnlyOneEntry) {
   class CountingSerializer : public ValueSerializer<int64_t> {
