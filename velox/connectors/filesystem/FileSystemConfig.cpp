@@ -91,8 +91,7 @@ template <typename T, bool throwException>
 const T FileSystemWriteConfig::checkAndGetConfigValue(
     const std::string& configKey,
     const T& defaultValue) const {
-  std::optional<T> configValue =
-      static_cast<std::optional<T>>(config_->get<T>(configKey));
+  const auto configValue = config_->get<T>(configKey);
   if constexpr (throwException) {
     VELOX_CHECK_EQ(
         configValue.has_value(),
@@ -159,30 +158,23 @@ const bool FileSystemWriteConfig::flushOnWrite() {
   return checkAndGetConfigValue<bool, false>(kFlushOnWrite, false);
 }
 
-namespace {
-
-bool isHiveCompatibleParquetSink(
-    const std::string& connector,
-    const std::string& format) {
-  if (format != "parquet") {
-    return false;
-  }
-  // Gluten-Flink passes connector=filesystem on the Velox filesystem sink;
-  // Hive catalog tables still need INT96 for ParquetHiveSerDe.
-  return connector == "hive" || connector == "filesystem";
+bool FileSystemWriteConfig::isHiveTable() const {
+  return config_->get<std::string>(kConnector, "") == "hive";
 }
 
-} // namespace
-
 const bool FileSystemWriteConfig::writeInt96AsTimestamp() {
-  if (exists(kWriteInt96Timestamp)) {
-    return checkAndGetConfigValue<bool, false>(kWriteInt96Timestamp, false);
+  if (auto writeInt96 = config_->get<bool>(kWriteInt96Timestamp)) {
+    return *writeInt96;
   }
-  const std::string connector =
-      checkAndGetConfigValue<std::string, false>(kConnector, "");
-  const std::string format =
-      checkAndGetConfigValue<std::string, false>(kFormat, "");
-  return isHiveCompatibleParquetSink(connector, format);
+  return isHiveTable() && config_->get<std::string>(kFormat, "") == "parquet";
+}
+
+std::string FileSystemWriteConfig::int96TimestampTimezone(
+    const std::string& sessionTimezone) const {
+  if (auto timezone = config_->get<std::string>(kWriteInt96TimestampTimezone)) {
+    return *timezone;
+  }
+  return isHiveTable() ? sessionTimezone : "";
 }
 
 const int32_t FileSystemWriteConfig::getZstdCompressionLevel() {

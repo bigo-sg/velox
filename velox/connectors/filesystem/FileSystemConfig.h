@@ -53,10 +53,12 @@ class FileSystemWriteConfig {
       "parquet.compression-codec";
   /// When true, write Parquet TIMESTAMP columns as legacy INT96 so Hive
   /// ParquetHiveSerDe can read them. When unset, defaults to true for
-  /// format=parquet and connector in {hive, filesystem} (see
-  /// FileSystemDataSink).
+  /// format=parquet and connector=hive.
   static constexpr const char* kWriteInt96Timestamp =
       "parquet.write.int96.timestamp";
+  /// Interpret INT96 input as wall time in this zone before encoding it in UTC.
+  static constexpr const char* kWriteInt96TimestampTimezone =
+      "parquet.write.int96.timestamp.time-zone";
   /// Write-table parameter (not the Velox connector id). Gluten-Flink sets
   /// ``filesystem`` on the offloaded filesystem sink.
   static constexpr const char* kConnector = "connector";
@@ -96,6 +98,7 @@ class FileSystemWriteConfig {
   /// Whether Parquet timestamps should be written as INT96 for Hive
   /// compatibility.
   const bool writeInt96AsTimestamp();
+  std::string int96TimestampTimezone(const std::string& sessionTimezone) const;
   const bool exists(const std::string& configKey) {
     return config_ && config_->valueExists(configKey);
   }
@@ -110,6 +113,12 @@ class FileSystemWriteConfig {
     std::unordered_map<std::string, std::string> rawConfigs =
         config_->rawConfigsCopy();
     rawConfigs.insert(configs.begin(), configs.end());
+    for (const auto* key :
+         {kConnector, kWriteInt96Timestamp, kWriteInt96TimestampTimezone}) {
+      if (auto it = configs.find(key); it != configs.end()) {
+        rawConfigs.insert_or_assign(key, it->second);
+      }
+    }
     ConfigPtr newConfig =
         std::make_shared<const config::ConfigBase>(std::move(rawConfigs));
     return std::make_shared<T>(newConfig);
@@ -117,6 +126,8 @@ class FileSystemWriteConfig {
 
  private:
   ConfigPtr config_;
+
+  bool isHiveTable() const;
 
   template <typename T, bool throwException>
   const T checkAndGetConfigValue(

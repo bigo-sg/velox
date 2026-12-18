@@ -12,8 +12,7 @@ Filesystem connector
    cd <velox-build-dir>
    cmake --build . --target velox_filesystem_connector_test
    ./velox/connectors/filesystem/tests/velox_filesystem_connector_test \
-     --gtest_filter='FileSystemConnectorTest.testWriteConfigInt96Timestamp:\
-   FileSystemConnectorTest.testParquetTimestamp*'
+     --gtest_filter='FileSystemConnectorTest.testWriteConfigInt96Timestamp:FileSystemConnectorTest.testParquetTimestamp*'
 
 Flink SQL session timezone
 --------------------------
@@ -41,9 +40,11 @@ Recorded run (maintainer)
 * **Note:** Full ``velox_filesystem_connector_test`` may require HDFS mini-cluster
   for some cases; Parquet INT96 tests use local ``file://`` only.
 
-Manual optional
----------------
+Hive read-back
+--------------
 
-Write a small Parquet file through a GFV pipeline with ``connector=filesystem``,
-``format=parquet``, and read from Hive ``ParquetHiveSerDe`` to confirm no
-``ClassCastException`` on timestamp columns.
+Write a Parquet file through a GFV Hive sink in a non-UTC session time zone.
+Read the file with Hive ``ParquetHiveSerDe`` using the same reader time zone
+and check that a timestamp with a fractional second preserves its wall time.
+When the Flink and Hive time zones differ, repeat with
+``parquet.write.int96.timestamp.time-zone`` set to the Hive reader's time zone.

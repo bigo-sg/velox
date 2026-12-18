@@ -29,6 +29,7 @@
 #include "velox/functions/flinksql/tests/FlinkFunctionBaseTest.h"
 #include "velox/parse/TypeResolver.h"
 #include "velox/type/Timestamp.h"
+#include "velox/type/tz/TimeZoneMap.h"
 
 namespace facebook::velox::functions::flinksql::test {
 namespace {
@@ -38,7 +39,6 @@ class SessionTimezoneCompatibilityTest : public FlinkFunctionBaseTest {
   static void SetUpTestCase() {
     FlinkFunctionBaseTest::SetUpTestCase();
     parse::registerTypeResolver();
-    registerTemporalFunctions("");
   }
 
   // Mirrors org.apache.gluten.table.runtime.config.VeloxQueryConfig for streaming.
@@ -50,15 +50,16 @@ class SessionTimezoneCompatibilityTest : public FlinkFunctionBaseTest {
   }
 
   std::optional<std::string> fromUnixtime(int64_t seconds) {
-    return evaluateOnce<std::string>("from_unixtime(c0)", seconds);
+    return evaluateOnce<std::string>(
+        "from_unixtime(c0)", std::optional{seconds});
   }
 
   std::optional<int64_t> unixTimestamp(const std::string& s) {
-    return evaluateOnce<int64_t>("unix_timestamp(c0)", s);
+    return evaluateOnce<int64_t>("unix_timestamp(c0)", std::optional{s});
   }
 
   std::optional<Timestamp> castStringToTimestamp(const std::string& s) {
-    return evaluateOnce<Timestamp>("cast(c0 as timestamp)", s);
+    return evaluateOnce<Timestamp>("cast(c0 as timestamp)", std::optional{s});
   }
 
   int32_t evaluateCurrentDate() {
@@ -104,7 +105,7 @@ TEST_F(SessionTimezoneCompatibilityTest, adjustFlagControlsVarcharToTimestampCas
   const std::string kLiteral = "1970-01-01 00:00:00";
 
   applyGlutenFlinkStreamingSession("America/Los_Angeles");
-  ASSERT_EQ(Timestamp(-28'800, 0), castStringToTimestamp(kLiteral));
+  ASSERT_EQ(Timestamp(28'800, 0), castStringToTimestamp(kLiteral));
 
   queryCtx_->testingOverrideConfigUnsafe({
       {core::QueryConfig::kSessionTimezone, "America/Los_Angeles"},

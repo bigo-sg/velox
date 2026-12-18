@@ -29,6 +29,7 @@
 #include "velox/dwio/parquet/thrift/ParquetThriftTypes.h"
 #endif
 
+#include <folly/ScopeGuard.h>
 #include <folly/init/Init.h>
 #include <gtest/gtest.h>
 #include <chrono>
@@ -92,6 +93,7 @@ void assertParquetTimestampRoundTrip(
     memory::MemoryPool* pool) {
   auto reader = openParquetReader(targetFilePath, pool);
   dwio::common::RowReaderOptions rowReaderOpts;
+  rowReaderOpts.setTimestampPrecision(TimestampPrecision::kNanoseconds);
   rowReaderOpts.select(std::make_shared<dwio::common::ColumnSelector>(
       schema, schema->names(), nullptr, false));
   auto scanSpec = std::make_shared<common::ScanSpec>("");
@@ -117,10 +119,17 @@ class FileSystemConnectorTest : public FileSystemConnectorTestBase {
   std::string writeParquetViaDataSink(
       const RowTypePtr& schema,
       const RowVectorPtr& input,
-      const std::unordered_map<std::string, std::string>& tableParams) {
-    std::shared_ptr<connector::Connector> fsConnector =
-        getConnector(fileSystemConnectorId);
-    auto queryCtx = createQueryCtx();
+      const std::unordered_map<std::string, std::string>& tableParams,
+      const std::string& sessionTimezone = "UTC") {
+    parquet::registerParquetWriterFactory();
+    const auto unregister =
+        folly::makeGuard([] { parquet::unregisterParquetWriterFactory(); });
+    // The shared fixture is configured for CSV at connector level.
+    auto fsConnector = FileSystemConnectorFactory().newConnector(
+        "test-parquet",
+        std::make_shared<const config::ConfigBase>(
+            std::unordered_map<std::string, std::string>{}));
+    auto queryCtx = createQueryCtx(sessionTimezone, true);
     auto tableHandle =
         std::make_shared<connector::filesystem::FileSystemInsertTableHandle>(
             "FilesystemWriter",
@@ -133,13 +142,11 @@ class FileSystemConnectorTest : public FileSystemConnectorTestBase {
         std::move(tableHandle),
         queryCtx.get(),
         connector::CommitStrategy::kNoCommit);
-    auto* fsDataSink = reinterpret_cast<FileSystemDataSink*>(dataSink.get());
+    auto* fsDataSink = static_cast<FileSystemDataSink*>(dataSink.get());
     fsDataSink->appendData(input);
     const std::vector<std::string> committed = snapshotAndCommit(fsDataSink, 0);
     VELOX_CHECK_EQ(committed.size(), 1);
-    const auto writerParams = fsDataSink->getWriteInfos()[0]->writerParameters;
-    return writerParams.targetDirectory() + "/" +
-        writerParams.targetFileName();
+    return committed.front();
   }
 #endif // VELOX_ENABLE_PARQUET
 
@@ -228,36 +235,46 @@ TEST_F(FileSystemConnectorTest, testWriteConfigInt96Timestamp) {
                   })
                   ->writeInt96AsTimestamp());
 
-  // Gluten-Flink Velox filesystem sink: connector=filesystem + parquet.
-  ASSERT_TRUE(makeWriteConfig(
-                  {
-                      {FileSystemWriteConfig::kConnector, "filesystem"},
-                      {FileSystemWriteConfig::kFormat, "parquet"},
-                  })
-                  ->writeInt96AsTimestamp());
+  // Ordinary filesystem tables keep the original INT64 format by default.
+  ASSERT_FALSE(
+      makeWriteConfig({
+                          {FileSystemWriteConfig::kConnector, "filesystem"},
+                          {FileSystemWriteConfig::kFormat, "parquet"},
+                      })
+          ->writeInt96AsTimestamp());
 
   // Explicit false wins over the default.
   ASSERT_FALSE(makeWriteConfig(
                    {
-                       {FileSystemWriteConfig::kConnector, "filesystem"},
+                       {FileSystemWriteConfig::kConnector, "hive"},
                        {FileSystemWriteConfig::kFormat, "parquet"},
                        {FileSystemWriteConfig::kWriteInt96Timestamp, "false"},
                    })
                    ->writeInt96AsTimestamp());
 
-  // Explicit true enables INT64 override paths when connector is omitted.
-  ASSERT_TRUE(makeWriteConfig(
-                  {
-                      {FileSystemWriteConfig::kFormat, "parquet"},
-                      {FileSystemWriteConfig::kWriteInt96Timestamp, "true"},
-                  })
-                  ->writeInt96AsTimestamp());
+  // A filesystem table can explicitly request Hive-compatible INT96.
+  ASSERT_TRUE(
+      makeWriteConfig({
+                          {FileSystemWriteConfig::kFormat, "parquet"},
+                          {FileSystemWriteConfig::kConnector, "filesystem"},
+                          {FileSystemWriteConfig::kWriteInt96Timestamp, "true"},
+                      })
+          ->writeInt96AsTimestamp());
+
+  const auto connectorDefaults = makeWriteConfig(
+      {{FileSystemWriteConfig::kWriteInt96Timestamp, "true"},
+       {FileSystemWriteConfig::kWriteInt96TimestampTimezone, "UTC"}});
+  const auto tableConfig =
+      connectorDefaults->updateAndGetAllConfigs<FileSystemWriteConfig>(
+          {{FileSystemWriteConfig::kWriteInt96Timestamp, "false"},
+           {FileSystemWriteConfig::kWriteInt96TimestampTimezone,
+            "Asia/Shanghai"}});
+  EXPECT_FALSE(tableConfig->writeInt96AsTimestamp());
+  EXPECT_EQ(tableConfig->int96TimestampTimezone("UTC"), "Asia/Shanghai");
 }
 
 #ifdef VELOX_ENABLE_PARQUET
 TEST_F(FileSystemConnectorTest, testParquetTimestampInt96WriteReadRoundTrip) {
-  parquet::registerParquetWriterFactory();
-
   const RowTypePtr schema = ROW({"event_time"}, {TIMESTAMP()});
   const Timestamp kTs(1'709'251'200, 123'000);
   const RowVectorPtr input =
@@ -266,7 +283,7 @@ TEST_F(FileSystemConnectorTest, testParquetTimestampInt96WriteReadRoundTrip) {
   std::unordered_map<std::string, std::string> tableParams;
   tableParams[FileSystemWriteConfig::kPath] = dataPath;
   tableParams[FileSystemWriteConfig::kFormat] = "parquet";
-  tableParams[FileSystemWriteConfig::kConnector] = "filesystem";
+  tableParams[FileSystemWriteConfig::kConnector] = "hive";
 
   const std::string targetFilePath =
       writeParquetViaDataSink(schema, input, tableParams);
@@ -276,17 +293,9 @@ TEST_F(FileSystemConnectorTest, testParquetTimestampInt96WriteReadRoundTrip) {
       parquet::thrift::Type::INT96);
   assertParquetTimestampRoundTrip(
       targetFilePath, schema, input, memoryPool.get());
-
-  auto fs =
-      filesystems::getFileSystem(dataPath, getConnector(fileSystemConnectorId)
-                                                 ->connectorConfig());
-  fs->remove(targetFilePath);
-  parquet::unregisterParquetWriterFactory();
 }
 
 TEST_F(FileSystemConnectorTest, testParquetTimestampInt64WhenInt96Disabled) {
-  parquet::registerParquetWriterFactory();
-
   const RowTypePtr schema = ROW({"event_time"}, {TIMESTAMP()});
   const RowVectorPtr input = makeRowVector(
       {makeFlatVector<Timestamp>({Timestamp(1'600'000'000, 0)})});
@@ -294,11 +303,11 @@ TEST_F(FileSystemConnectorTest, testParquetTimestampInt64WhenInt96Disabled) {
   std::unordered_map<std::string, std::string> tableParams;
   tableParams[FileSystemWriteConfig::kPath] = dataPath;
   tableParams[FileSystemWriteConfig::kFormat] = "parquet";
-  tableParams[FileSystemWriteConfig::kConnector] = "filesystem";
+  tableParams[FileSystemWriteConfig::kConnector] = "hive";
   tableParams[FileSystemWriteConfig::kWriteInt96Timestamp] = "false";
 
   const std::string targetFilePath =
-      writeParquetViaDataSink(schema, input, tableParams);
+      writeParquetViaDataSink(schema, input, tableParams, "Asia/Shanghai");
   auto reader = openParquetReader(targetFilePath, memoryPool.get());
   EXPECT_EQ(
       parquetLeafPhysicalType(*reader, "event_time"),
@@ -306,11 +315,56 @@ TEST_F(FileSystemConnectorTest, testParquetTimestampInt64WhenInt96Disabled) {
   assertParquetTimestampRoundTrip(
       targetFilePath, schema, input, memoryPool.get());
 
-  auto fs =
-      filesystems::getFileSystem(dataPath, getConnector(fileSystemConnectorId)
-                                                 ->connectorConfig());
-  fs->remove(targetFilePath);
-  parquet::unregisterParquetWriterFactory();
+  tableParams[FileSystemWriteConfig::kPath] = dataPath + "/filesystem";
+  tableParams[FileSystemWriteConfig::kConnector] = "filesystem";
+  tableParams.erase(FileSystemWriteConfig::kWriteInt96Timestamp);
+  const auto filesystemFile =
+      writeParquetViaDataSink(schema, input, tableParams);
+  EXPECT_EQ(
+      parquetLeafPhysicalType(
+          *openParquetReader(filesystemFile, memoryPool.get()), "event_time"),
+      parquet::thrift::Type::INT64);
+}
+
+TEST_F(FileSystemConnectorTest, testParquetTimestampInt96HiveTimezone) {
+  const RowTypePtr schema =
+      ROW({"event_time", "nested"}, {TIMESTAMP(), ARRAY(TIMESTAMP())});
+  const Timestamp local(1'709'251'200, 123'000);
+  const Timestamp utc(1'709'222'400, 123'000);
+  const auto makeInput = [&](Timestamp value) {
+    return makeRowVector({
+        makeFlatVector<Timestamp>({value}),
+        makeNullableArrayVector<Timestamp>(
+            std::vector<std::vector<std::optional<Timestamp>>>{
+                {value, std::nullopt}}),
+    });
+  };
+  const auto input = makeInput(local);
+  const auto expected = makeInput(utc);
+  std::unordered_map<std::string, std::string> tableParams{
+      {FileSystemWriteConfig::kPath, dataPath},
+      {FileSystemWriteConfig::kFormat, "parquet"},
+      {FileSystemWriteConfig::kConnector, "hive"},
+  };
+
+  const auto hiveFile =
+      writeParquetViaDataSink(schema, input, tableParams, "Asia/Shanghai");
+  assertParquetTimestampRoundTrip(hiveFile, schema, expected, memoryPool.get());
+
+  tableParams[FileSystemWriteConfig::kPath] = dataPath + "/filesystem";
+  tableParams[FileSystemWriteConfig::kConnector] = "filesystem";
+  tableParams[FileSystemWriteConfig::kWriteInt96Timestamp] = "true";
+  const auto filesystemFile =
+      writeParquetViaDataSink(schema, input, tableParams, "Asia/Shanghai");
+  assertParquetTimestampRoundTrip(
+      filesystemFile, schema, input, memoryPool.get());
+
+  tableParams[FileSystemWriteConfig::kPath] = dataPath + "/hive-compatible";
+  tableParams[FileSystemWriteConfig::kWriteInt96TimestampTimezone] =
+      "Asia/Shanghai";
+  const auto optInFile = writeParquetViaDataSink(schema, input, tableParams);
+  assertParquetTimestampRoundTrip(
+      optInFile, schema, expected, memoryPool.get());
 }
 #endif // VELOX_ENABLE_PARQUET
 
