@@ -2122,6 +2122,10 @@ class FakeListStorage : public ListStateStorage {
       const StateKeyHandle& /* key */,
       const Namespace& /* ns */,
       std::shared_ptr<const void> /* value */) override {}
+  void update(
+      const StateKeyHandle& /* key */,
+      const Namespace& /* ns */,
+      std::vector<std::shared_ptr<const void>> /* values */) override {}
   void remove(const StateKeyHandle& /* key */, const Namespace& /* ns */)
       override {}
   void clear() override {}

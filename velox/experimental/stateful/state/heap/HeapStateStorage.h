@@ -165,6 +165,17 @@ class HeapListStateStorage : public ListStateStorage {
     getOrCreate(key, ns)->push_back(std::move(value));
   }
 
+  void update(const StateKeyHandle& key, const Namespace& ns, List values)
+      override {
+    checkNamespace(ns);
+    if (values.empty()) {
+      stateTable_->remove(key, ns);
+      return;
+    }
+    stateTable_->put(
+        key, nsCache_.shared(ns), std::make_shared<List>(std::move(values)));
+  }
+
   void remove(const StateKeyHandle& key, const Namespace& ns) override {
     checkNamespace(ns);
     stateTable_->remove(key, ns);

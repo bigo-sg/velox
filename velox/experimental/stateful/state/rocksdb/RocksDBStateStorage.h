@@ -25,6 +25,7 @@
 #include <vector>
 
 #include <rocksdb/db.h>
+#include <rocksdb/merge_operator.h>
 #include <rocksdb/write_batch.h>
 
 #include "velox/common/memory/ByteStream.h"
@@ -99,6 +100,24 @@ class RocksDBEntries {
   void putById(std::string_view id, std::string_view payload) {
     checkStatus(
         db_.Put(writeOptions_, &columnFamily_, slice(id), slice(payload)));
+  }
+
+  void checkListMergeOperator() const {
+    const auto mergeOperator = db_.GetOptions(&columnFamily_).merge_operator;
+    VELOX_CHECK(
+        mergeOperator &&
+            std::string_view(mergeOperator->Name()) ==
+                "StringAppendTESTOperator",
+        "RocksDB ListState column family '{}' requires Flink's stringappendtest merge operator",
+        columnFamily_.GetName());
+  }
+
+  void merge(
+      const Namespace& ns,
+      const StateKeyHandle& key,
+      std::string_view operand) {
+    checkStatus(db_.Merge(
+        writeOptions_, &columnFamily_, slice(id(ns, key)), slice(operand)));
   }
 
   void addToBatch(
@@ -242,8 +261,9 @@ class RocksDBValueStateStorage
   RocksDBEntries entries_;
 };
 
-/// List storage: the payload is the heap list payload (count + framed
-/// elements).
+/// Each Put or Merge supplies an element count followed by framed elements.
+/// Flink's merge operator joins those segments with commas, allowing existing
+/// single-segment lists to receive new merge operands.
 class RocksDBListStateStorage
     : public FlinkManagedRocksDBStorage<ListStateStorage> {
  public:
@@ -257,6 +277,7 @@ class RocksDBListStateStorage
       : FlinkManagedRocksDBStorage<ListStateStorage>(std::move(nsSerializer)),
         elementSerializer_(std::move(elementSerializer)),
         entries_(std::move(entries)) {
+    entries_.checkListMergeOperator();
     setMeta(std::move(meta));
   }
 
@@ -271,10 +292,21 @@ class RocksDBListStateStorage
       const Namespace& ns,
       std::shared_ptr<const void> value) override {
     checkNamespace(ns);
-    const auto entry = entries_.find(ns, key);
-    List list = !entry.has_value() ? List{} : decode(*entry);
-    list.push_back(std::move(value));
-    entries_.put(ns, key, encode(list));
+    std::string operand;
+    CheckpointWriter writer(operand);
+    writer.writeInt32(1);
+    writer.writeBytes(elementSerializer_->serializeTypeErased(value));
+    entries_.merge(ns, key, operand);
+  }
+
+  void update(const StateKeyHandle& key, const Namespace& ns, List values)
+      override {
+    checkNamespace(ns);
+    if (values.empty()) {
+      entries_.erase(ns, key);
+      return;
+    }
+    entries_.put(ns, key, encode(values));
   }
 
   void remove(const StateKeyHandle& key, const Namespace& ns) override {
@@ -293,17 +325,23 @@ class RocksDBListStateStorage
       return list;
     }
     CheckpointReader reader(payload.data(), payload.size());
-    const auto size = reader.readInt32();
-    VELOX_CHECK_GE(size, 0, "Corrupt checkpoint: negative list size {}", size);
-    VELOX_CHECK_LE(size, payload.size() / sizeof(uint32_t));
-    list.reserve(size);
-    for (int32_t i = 0; i < size; ++i) {
-      list.push_back(
-          elementSerializer_->deserializeTypeErased(reader.readBytes()));
+    for (;;) {
+      const auto size = reader.readInt32();
+      VELOX_CHECK_GE(size, 0, "Corrupt RocksDB list: negative segment size");
+      for (int32_t i = 0; i < size; ++i) {
+        list.push_back(
+            elementSerializer_->deserializeTypeErased(reader.readBytes()));
+      }
+      if (reader.atEnd()) {
+        return list;
+      }
+      // The separator is only read between segments. Element bytes can
+      // contain arbitrary bytes, including commas.
+      VELOX_CHECK_EQ(
+          reader.readUInt8(),
+          static_cast<uint8_t>(','),
+          "Corrupt RocksDB list: invalid merge separator");
     }
-    VELOX_CHECK(
-        reader.atEnd(), "Corrupt checkpoint: trailing bytes in a list payload");
-    return list;
   }
 
   std::string encode(const List& list) const {

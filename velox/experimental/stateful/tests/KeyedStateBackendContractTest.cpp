@@ -69,6 +69,8 @@ using namespace facebook::velox;
 
 namespace facebook::velox::stateful {
 
+std::shared_ptr<rocksdb::MergeOperator> makeTestListMergeOperator();
+
 using BackendTypes =
     ::testing::Types<HeapKeyedStateBackend, ByteKeyedStateBackend>;
 
@@ -289,9 +291,8 @@ class KeyedStateBackendContractTest : public ::testing::TestWithParam<B>,
         pool());
   }
 
-  rocksdb::DB& openRocksDB() {
+  rocksdb::DB& openRocksDB(rocksdb::Options options = {}) {
     auto directory = exec::test::TempDirectoryPath::create();
-    rocksdb::Options options;
     options.create_if_missing = true;
     rocksdb::DB* db = nullptr;
     const auto status = rocksdb::DB::Open(options, directory->getPath(), &db);
@@ -1162,6 +1163,12 @@ TYPED_TEST(KeyedStateBackendContractTest, listStateRoundTrips) {
   EXPECT_EQ((std::vector<int64_t>{1, 2}), stateA->get(keysA[0], this->ns));
   stateA->remove(keysA[1], this->ns);
   EXPECT_EQ(std::vector<int64_t>{}, stateA->get(keysA[1], this->ns));
+  stateA->update(keysA[0], this->ns, {3, 4});
+  stateA->add(keysA[0], this->ns, 5);
+  EXPECT_EQ((std::vector<int64_t>{3, 4, 5}), stateA->get(keysA[0], this->ns));
+  stateA->update(keysA[1], this->ns, {9});
+  stateA->update(keysA[1], this->ns, {});
+  EXPECT_EQ(std::vector<int64_t>{}, stateA->get(keysA[1], this->ns));
   auto nullsA = backendA->template getOrCreateListState<
       VoidNamespace,
       std::shared_ptr<int64_t>>(ListStateDescriptor<std::shared_ptr<int64_t>>(
@@ -1183,7 +1190,7 @@ TYPED_TEST(KeyedStateBackendContractTest, listStateRoundTrips) {
   backendB->restoreBytes(bytes);
   const auto keysB =
       this->probeKeys(selectorB, {kCollisionKeyA, kCollisionKeyB});
-  EXPECT_EQ((std::vector<int64_t>{1, 2}), stateB->get(keysB[0], this->ns));
+  EXPECT_EQ((std::vector<int64_t>{3, 4, 5}), stateB->get(keysB[0], this->ns));
   EXPECT_EQ(std::vector<int64_t>{}, stateB->get(keysB[1], this->ns));
   const auto nullable = nullsB->get(keysB[0], this->ns);
   ASSERT_EQ(3, nullable.size());
@@ -1428,11 +1435,70 @@ TEST_F(RocksDBStateContractTest, encodesTwoByteFlinkKeyGroupPrefix) {
   EXPECT_EQ(group & 0xff, static_cast<uint8_t>(entries->key()[1]));
 }
 
+TEST_F(RocksDBStateContractTest, listAppendSerializesOnlyNewElements) {
+  class CountingSerializer : public ValueSerializer<int64_t> {
+   public:
+    std::string serialize(const int64_t& value) override {
+      ++serialized;
+      return ValueSerializer<int64_t>::serialize(value);
+    }
+
+    int64_t deserialize(std::string_view bytes) override {
+      ++deserialized;
+      return ValueSerializer<int64_t>::deserialize(bytes);
+    }
+
+    size_t serialized{0};
+    size_t deserialized{0};
+  };
+
+  rocksdb::Options options;
+  options.merge_operator = makeTestListMergeOperator();
+  auto backend = makeRocksDBBackend(openRocksDB(options), "op");
+  const auto serializer = std::make_shared<CountingSerializer>();
+  const ListStateDescriptor<int64_t> descriptor("list", serializer, pool());
+  auto state = backend->getOrCreateListState<TagNamespace, int64_t>(descriptor);
+  KeySelector selector(backend->keySpace(), {0});
+  const auto keys = probeKeys(selector, {kCollisionKeyA});
+  const auto& key = keys[0];
+  const TagNamespace first(1);
+  const TagNamespace second(2);
+  state->update(key, first, {1, 44, 3});
+  serializer->serialized = 0;
+  state->add(key, first, 4);
+  state->add(key, first, 5);
+  state->add(key, second, 6);
+  EXPECT_EQ(3, serializer->serialized);
+  EXPECT_EQ(0, serializer->deserialized);
+  EXPECT_EQ((std::vector<int64_t>{1, 44, 3, 4, 5}), state->get(key, first));
+  EXPECT_EQ((std::vector<int64_t>{6}), state->get(key, second));
+
+  state->add(key, first, 7);
+  state->update(key, first, {8, 9});
+  EXPECT_EQ((std::vector<int64_t>{8, 9}), state->get(key, first));
+  state->add(key, first, 10);
+  state->update(key, first, {});
+  EXPECT_TRUE(state->get(key, first).empty());
+  state->add(key, first, 11);
+  EXPECT_EQ((std::vector<int64_t>{11}), state->get(key, first));
+  EXPECT_EQ((std::vector<int64_t>{6}), state->get(key, second));
+}
+
+TEST_F(RocksDBStateContractTest, listRequiresFlinkMergeOperator) {
+  auto backend = makeRocksDBBackend(openRocksDB(), "op");
+  const auto descriptor =
+      ListStateDescriptor<int64_t>("list", int64Serializer(), pool());
+  VELOX_ASSERT_THROW(
+      (backend->getOrCreateListState<VoidNamespace, int64_t>(descriptor)),
+      "requires Flink's stringappendtest merge operator");
+}
+
 TEST_F(RocksDBStateContractTest, readsStateFromExternalRocksDBCheckpoint) {
   auto& db = openRocksDB();
   rocksdb::ColumnFamilyHandle* handle = nullptr;
-  auto status =
-      db.CreateColumnFamily(rocksdb::ColumnFamilyOptions{}, "managed", &handle);
+  rocksdb::ColumnFamilyOptions managedOptions;
+  managedOptions.merge_operator = makeTestListMergeOperator();
+  auto status = db.CreateColumnFamily(managedOptions, "managed", &handle);
   ASSERT_TRUE(status.ok()) << status.ToString();
   std::unique_ptr<rocksdb::ColumnFamilyHandle> managed(handle);
   const auto valueDescriptor =
@@ -1455,7 +1521,7 @@ TEST_F(RocksDBStateContractTest, readsStateFromExternalRocksDBCheckpoint) {
       mapDescriptor);
   auto agg = aggState(*backend, sum.descriptor(pool(), true));
   value->update(keys[0], TagNamespace(1), 7);
-  list->add(keys[0], ns, 11);
+  list->update(keys[0], ns, {11});
   list->add(keys[0], ns, 13);
   map->put(keys[0], ns, 17, 19);
   auto* row = agg->row(keys[0], ns);
@@ -1486,7 +1552,7 @@ TEST_F(RocksDBStateContractTest, readsStateFromExternalRocksDBCheckpoint) {
   status = rocksdb::DB::Open(
       rocksdb::DBOptions{},
       path,
-      {{rocksdb::kDefaultColumnFamilyName, {}}, {"managed", {}}},
+      {{rocksdb::kDefaultColumnFamilyName, {}}, {"managed", managedOptions}},
       &restoredHandles,
       &rawRestoredDB);
   ASSERT_TRUE(status.ok()) << status.ToString();

@@ -397,6 +397,12 @@ class ListStateStorage : public StateStorage {
       const Namespace& ns,
       std::shared_ptr<const void> value) = 0;
 
+  /// Replaces the whole list. An empty list removes the state entry.
+  virtual void update(
+      const StateKeyHandle& key,
+      const Namespace& ns,
+      std::vector<std::shared_ptr<const void>> values) = 0;
+
   virtual void remove(const StateKeyHandle& key, const Namespace& ns) = 0;
 };
 

@@ -204,6 +204,17 @@ class TypedListState : public State {
     storage_->add(key, ns, eraseType(value));
   }
 
+  /// Replaces all elements for the key and namespace. Empty clears the list.
+  void
+  update(const StateKeyHandle& key, const N& ns, const std::vector<T>& values) {
+    std::vector<std::shared_ptr<const void>> handles;
+    handles.reserve(values.size());
+    for (const auto& value : values) {
+      handles.push_back(eraseType<T>(value));
+    }
+    storage_->update(key, ns, std::move(handles));
+  }
+
   void remove(const StateKeyHandle& key, const N& ns) {
     storage_->remove(key, ns);
   }

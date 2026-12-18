@@ -488,6 +488,16 @@ class ByteListStateStorage : public ListStateStorage {
     entries_.put(ns, key, encode(list));
   }
 
+  void update(const StateKeyHandle& key, const Namespace& ns, List values)
+      override {
+    checkNamespace(ns);
+    if (values.empty()) {
+      entries_.erase(ns, key);
+      return;
+    }
+    entries_.put(ns, key, encode(values));
+  }
+
   void remove(const StateKeyHandle& key, const Namespace& ns) override {
     checkNamespace(ns);
     entries_.erase(ns, key);
