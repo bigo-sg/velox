@@ -59,6 +59,10 @@ class FileSystemWriteConfig {
   /// Interpret INT96 input as wall time in this zone before encoding it in UTC.
   static constexpr const char* kWriteInt96TimestampTimezone =
       "parquet.write.int96.timestamp.time-zone";
+  /// Hive catalog version passed by the Flink planner.
+  static constexpr const char* kHiveVersion = "hive-version";
+  /// Default JVM time zone passed by the Flink TaskManager.
+  static constexpr const char* kJvmTimezone = "jvm_timezone";
   /// Write-table parameter (not the Velox connector id). Gluten-Flink sets
   /// ``filesystem`` on the offloaded filesystem sink.
   static constexpr const char* kConnector = "connector";
@@ -98,7 +102,8 @@ class FileSystemWriteConfig {
   /// Whether Parquet timestamps should be written as INT96 for Hive
   /// compatibility.
   const bool writeInt96AsTimestamp();
-  std::string int96TimestampTimezone() const;
+  std::string int96TimestampTimezone(
+      const config::ConfigBase& sessionProperties) const;
   const bool exists(const std::string& configKey) {
     return config_ && config_->valueExists(configKey);
   }
@@ -114,7 +119,10 @@ class FileSystemWriteConfig {
         config_->rawConfigsCopy();
     rawConfigs.insert(configs.begin(), configs.end());
     for (const auto* key :
-         {kConnector, kWriteInt96Timestamp, kWriteInt96TimestampTimezone}) {
+         {kConnector,
+          kHiveVersion,
+          kWriteInt96Timestamp,
+          kWriteInt96TimestampTimezone}) {
       if (auto it = configs.find(key); it != configs.end()) {
         rawConfigs.insert_or_assign(key, it->second);
       }

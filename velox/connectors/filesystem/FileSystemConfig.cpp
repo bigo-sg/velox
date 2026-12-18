@@ -169,8 +169,24 @@ const bool FileSystemWriteConfig::writeInt96AsTimestamp() {
   return isHiveTable() && config_->get<std::string>(kFormat, "") == "parquet";
 }
 
-std::string FileSystemWriteConfig::int96TimestampTimezone() const {
-  return config_->get<std::string>(kWriteInt96TimestampTimezone, "");
+std::string FileSystemWriteConfig::int96TimestampTimezone(
+    const config::ConfigBase& sessionProperties) const {
+  if (auto timezone = config_->get<std::string>(kWriteInt96TimestampTimezone)) {
+    return *timezone;
+  }
+  const auto hiveVersion = config_->get<std::string>(kHiveVersion, "");
+  if (!isHiveTable() || hiveVersion.rfind("2.", 0) != 0) {
+    return "";
+  }
+  auto timezone = sessionProperties.get<std::string>(kJvmTimezone, "");
+  VELOX_USER_CHECK(
+      !timezone.empty(),
+      "Hive {} INT96 writes need the TaskManager JVM time zone. Set '{}' "
+      "explicitly when the connector session does not provide '{}'.",
+      hiveVersion,
+      kWriteInt96TimestampTimezone,
+      kJvmTimezone);
+  return timezone;
 }
 
 const int32_t FileSystemWriteConfig::getZstdCompressionLevel() {
