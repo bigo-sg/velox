@@ -91,8 +91,7 @@ template <typename T, bool throwException>
 const T FileSystemWriteConfig::checkAndGetConfigValue(
     const std::string& configKey,
     const T& defaultValue) const {
-  std::optional<T> configValue =
-      static_cast<std::optional<T>>(config_->get<T>(configKey));
+  const auto configValue = config_->get<T>(configKey);
   if constexpr (throwException) {
     VELOX_CHECK_EQ(
         configValue.has_value(),
@@ -157,6 +156,37 @@ const std::string FileSystemWriteConfig::getPartitionTimeExtractPattern() {
 
 const bool FileSystemWriteConfig::flushOnWrite() {
   return checkAndGetConfigValue<bool, false>(kFlushOnWrite, false);
+}
+
+bool FileSystemWriteConfig::isHiveTable() const {
+  return config_->get<std::string>(kConnector, "") == "hive";
+}
+
+const bool FileSystemWriteConfig::writeInt96AsTimestamp() {
+  if (auto writeInt96 = config_->get<bool>(kWriteInt96Timestamp)) {
+    return *writeInt96;
+  }
+  return isHiveTable() && config_->get<std::string>(kFormat, "") == "parquet";
+}
+
+std::string FileSystemWriteConfig::int96TimestampTimezone(
+    const config::ConfigBase& sessionProperties) const {
+  if (auto timezone = config_->get<std::string>(kWriteInt96TimestampTimezone)) {
+    return *timezone;
+  }
+  const auto hiveVersion = config_->get<std::string>(kHiveVersion, "");
+  if (!isHiveTable() || hiveVersion.rfind("2.", 0) != 0) {
+    return "";
+  }
+  auto timezone = sessionProperties.get<std::string>(kJvmTimezone, "");
+  VELOX_USER_CHECK(
+      !timezone.empty(),
+      "Hive {} INT96 writes need the TaskManager JVM time zone. Set '{}' "
+      "explicitly when the connector session does not provide '{}'.",
+      hiveVersion,
+      kWriteInt96TimestampTimezone,
+      kJvmTimezone);
+  return timezone;
 }
 
 const int32_t FileSystemWriteConfig::getZstdCompressionLevel() {

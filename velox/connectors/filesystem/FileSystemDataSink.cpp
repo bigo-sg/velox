@@ -27,6 +27,7 @@
 #include "velox/dwio/common/Options.h"
 #include "velox/dwio/parquet/writer/Writer.h"
 #include "velox/exec/OperatorUtils.h"
+#include "velox/type/tz/TimeZoneMap.h"
 
 namespace facebook::velox::connector::filesystem {
 #define WRITER_NON_RECLAIMABLE_SECTION_GUARD(index)       \
@@ -118,13 +119,26 @@ const std::unique_ptr<dwio::common::Writer> FileSystemDataSink::createWriter(
     options->compressionKind = writeConfig_->getFileCompressionType();
   }
 
-  if (options->compressionKind == common::CompressionKind_ZSTD) {
-    if (auto* parquetOptions =
-            dynamic_cast<parquet::WriterOptions*>(options.get())) {
-      if (!parquetOptions->codecOptions) {
-        parquetOptions->codecOptions = std::make_shared<parquet::CodecOptions>(
-            writeConfig_->getZstdCompressionLevel());
+  if (auto* parquetOptions =
+          dynamic_cast<parquet::WriterOptions*>(options.get())) {
+    // Hive ParquetHiveSerDe expects INT96 timestamps; INT64 logical timestamps
+    // surface as LongWritable and fail Hive reads with ClassCastException.
+    parquetOptions->writeInt96AsTimestamp =
+        writeConfig_->writeInt96AsTimestamp();
+    if (parquetOptions->writeInt96AsTimestamp) {
+      const auto timezone =
+          writeConfig_->int96TimestampTimezone(*connectorSessionProperties);
+      if (!timezone.empty()) {
+        const auto* zone = tz::locateZone(timezone);
+        if (zone->id() != 0) {
+          parquetOptions->int96TimestampInputTimezone = zone;
+        }
       }
+    }
+    if (options->compressionKind == common::CompressionKind_ZSTD &&
+        !parquetOptions->codecOptions) {
+      parquetOptions->codecOptions = std::make_shared<parquet::CodecOptions>(
+          writeConfig_->getZstdCompressionLevel());
     }
   }
 

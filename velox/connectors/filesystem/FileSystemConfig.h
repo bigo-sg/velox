@@ -51,6 +51,21 @@ class FileSystemWriteConfig {
   static constexpr const char* kFlushOnWrite = "sink.flush-on-write";
   static constexpr const char* kParquetCompressionCodec =
       "parquet.compression-codec";
+  /// When true, write Parquet TIMESTAMP columns as legacy INT96 so Hive
+  /// ParquetHiveSerDe can read them. When unset, defaults to true for
+  /// format=parquet and connector=hive.
+  static constexpr const char* kWriteInt96Timestamp =
+      "parquet.write.int96.timestamp";
+  /// Interpret INT96 input as wall time in this zone before encoding it in UTC.
+  static constexpr const char* kWriteInt96TimestampTimezone =
+      "parquet.write.int96.timestamp.time-zone";
+  /// Hive catalog version passed by the Flink planner.
+  static constexpr const char* kHiveVersion = "hive-version";
+  /// Default JVM time zone passed by the Flink TaskManager.
+  static constexpr const char* kJvmTimezone = "jvm_timezone";
+  /// Write-table parameter (not the Velox connector id). Gluten-Flink sets
+  /// ``filesystem`` on the offloaded filesystem sink.
+  static constexpr const char* kConnector = "connector";
   static constexpr const char* kZstdCompressionLevel =
       "sink.zstd-compression-level";
   /// The default value of max partitions per writer.
@@ -84,6 +99,11 @@ class FileSystemWriteConfig {
   const common::CompressionKind getFileCompressionType();
   const int32_t getZstdCompressionLevel();
   const bool flushOnWrite();
+  /// Whether Parquet timestamps should be written as INT96 for Hive
+  /// compatibility.
+  const bool writeInt96AsTimestamp();
+  std::string int96TimestampTimezone(
+      const config::ConfigBase& sessionProperties) const;
   const bool exists(const std::string& configKey) {
     return config_ && config_->valueExists(configKey);
   }
@@ -98,6 +118,15 @@ class FileSystemWriteConfig {
     std::unordered_map<std::string, std::string> rawConfigs =
         config_->rawConfigsCopy();
     rawConfigs.insert(configs.begin(), configs.end());
+    for (const auto* key :
+         {kConnector,
+          kHiveVersion,
+          kWriteInt96Timestamp,
+          kWriteInt96TimestampTimezone}) {
+      if (auto it = configs.find(key); it != configs.end()) {
+        rawConfigs.insert_or_assign(key, it->second);
+      }
+    }
     ConfigPtr newConfig =
         std::make_shared<const config::ConfigBase>(std::move(rawConfigs));
     return std::make_shared<T>(newConfig);
@@ -105,6 +134,8 @@ class FileSystemWriteConfig {
 
  private:
   ConfigPtr config_;
+
+  bool isHiveTable() const;
 
   template <typename T, bool throwException>
   const T checkAndGetConfigValue(

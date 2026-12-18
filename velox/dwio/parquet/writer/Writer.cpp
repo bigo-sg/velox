@@ -332,6 +332,9 @@ Writer::Writer(
       static_cast<TimestampUnit>(options.parquetWriteTimestampUnit.value_or(
           TimestampPrecision::kNanoseconds));
   options_.timestampTimeZone = options.parquetWriteTimestampTimeZone;
+  if (options.writeInt96AsTimestamp) {
+    options_.timestampInputTimezone = options.int96TimestampInputTimezone;
+  }
   common::testutil::TestValue::adjust(
       "facebook::velox::parquet::Writer::Writer", &options_);
   arrowContext_->properties =
