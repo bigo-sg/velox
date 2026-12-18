@@ -20,6 +20,7 @@
 
 #include "velox/common/memory/MemoryPool.h"
 #include "velox/experimental/stateful/TypeSerializer.h"
+#include "velox/experimental/stateful/state/rocksdb/RocksDBAggregatingState.h"
 #include "velox/experimental/stateful/state/rocksdb/RocksDBState.h"
 #include "velox/experimental/stateful/state/rocksdb/RocksDBStateBackend.h"
 #include "velox/experimental/stateful/state/rocksdb/RocksDBStateKeySpace.h"
