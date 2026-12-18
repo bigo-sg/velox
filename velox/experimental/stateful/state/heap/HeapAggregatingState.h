@@ -16,6 +16,7 @@
 #pragma once
 
 #include <folly/Range.h>
+#include <folly/ScopeGuard.h>
 
 #include <cstdint>
 #include <memory>
@@ -91,7 +92,6 @@ class HeapAggregatingState : public AggregatingState {
         mergeRow_(descriptor.mergeRow()),
         pool_(descriptor.memoryPool()),
         keySerializer_(std::move(keySerializer)),
-        valueSchemaId_(valueSchemaIdOf(descriptor)),
         operatorColumnInitialValues_(descriptor.operatorColumnInitialValues()) {
     // Wire each aggregate function to its accumulator column: the string
     // allocator and the row offsets are this container's, so addRawInput on
@@ -119,19 +119,78 @@ class HeapAggregatingState : public AggregatingState {
       operatorColumnNullBytes_.push_back(column.nullByte());
       operatorColumnNullMasks_.push_back(column.nullMask());
     }
-    setMeta(StateMeta::aggregating(descriptor, *nsSerializer_, valueSchemaId_));
+    setMeta(StateMeta::aggregating(descriptor, *nsSerializer_));
   }
 
-  /// The value schema id of an aggregating state: the accumulator spill
-  /// types, then the operator columns' layout, so a stream written with
-  /// another accumulator layout or without the operator columns is
-  /// rejected at restore rather than read into the wrong row layout.
-  /// Public: the backend registers the state's meta with the same id the
-  /// state computes.
-  static std::string valueSchemaIdOf(
-      const AggregatingStateDescriptor& descriptor) {
-    return "presto-agg:" + spillTypesSchema(descriptor.spillTypes()) +
-        descriptor.operatorColumnsSchemaId();
+  bool get(
+      const StateKeyHandle& key,
+      const Namespace& ns,
+      const RowCallback& read) override {
+    checkNamespace(ns);
+    if (auto* value = stateTable_->get(key, ns)) {
+      read(value);
+      return true;
+    }
+    return false;
+  }
+
+  void add(
+      const StateKeyHandle& key,
+      const Namespace& ns,
+      const RowCallback& update) override {
+    checkNamespace(ns);
+    char* result = newOperatorRow();
+    auto cleanup = folly::makeGuard([&] { eraseRow(result); });
+    initializeRows_(&result, 1);
+    if (auto* current = stateTable_->get(key, ns)) {
+      mergeFromRow(result, current);
+    }
+    update(result);
+    replaceRow(key, ns, result);
+    cleanup.dismiss();
+  }
+
+  void mergeNamespaces(
+      const StateKeyHandle& key,
+      const Namespace& target,
+      folly::Range<const Namespace* const*> sources,
+      const MergeOperatorColumn& mergeOperatorColumn) override {
+    checkNamespace(target);
+    const auto distinctSources = distinctMergeSources(sources);
+    if (distinctSources.empty()) {
+      return;
+    }
+    char* result = newOperatorRow();
+    auto cleanup = folly::makeGuard([&] { eraseRow(result); });
+    initializeRows_(&result, 1);
+    bool foundSource = false;
+    bool targetIsSource = false;
+    std::vector<const Namespace*> removedSources;
+    for (const auto* source : distinctSources) {
+      const bool isTarget = source->equals(target);
+      targetIsSource |= isTarget;
+      if (auto* sourceRow = stateTable_->get(key, *source)) {
+        mergeFromRow(
+            result, sourceRow, foundSource ? &mergeOperatorColumn : nullptr);
+        foundSource = true;
+        if (!isTarget) {
+          removedSources.push_back(source);
+        }
+      }
+    }
+    if (removedSources.empty()) {
+      return;
+    }
+    if (!targetIsSource) {
+      if (auto* targetRow = stateTable_->get(key, target)) {
+        mergeFromRow(result, targetRow, &mergeOperatorColumn);
+      }
+    }
+    replaceRow(key, target, result);
+    cleanup.dismiss();
+    for (const auto* source : removedSources) {
+      remove(key, *source);
+    }
   }
 
   void rows(
@@ -188,7 +247,7 @@ class HeapAggregatingState : public AggregatingState {
     // The accumulator row lives in the value container, not in the state
     // table: return it before dropping the entry (a miss removes nothing).
     if (char* valueRow = stateTable_->get(key, ns)) {
-      valueRows_->eraseRows(folly::Range<char**>(&valueRow, 1));
+      eraseRow(valueRow);
     }
     stateTable_->remove(key, ns);
   }
@@ -318,10 +377,50 @@ class HeapAggregatingState : public AggregatingState {
   }
 
   std::string valueSchemaId() const {
-    return valueSchemaId_;
+    return metadata().valueSchemaId;
   }
 
  private:
+  void eraseRow(char* row) {
+    valueRows_->eraseRows(folly::Range<char**>(&row, 1));
+  }
+
+  void replaceRow(
+      const StateKeyHandle& key,
+      const Namespace& ns,
+      char* replacement) {
+    auto* old = stateTable_->get(key, ns);
+    stateTable_->put(key, nsCache_.shared(ns), replacement);
+    if (old) {
+      eraseRow(old);
+    }
+  }
+
+  void mergeFromRow(
+      char* target,
+      char* source,
+      const MergeOperatorColumn* mergeOperatorColumn = nullptr) {
+    VELOX_CHECK(
+        !mergeOperatorColumn || numOperatorColumns() == 0 ||
+            *mergeOperatorColumn,
+        "Merging aggregating state with operator columns requires a column merge function");
+    std::vector<VectorPtr> columns;
+    columns.reserve(valueRows_->accumulators().size());
+    for (const auto& accumulator : valueRows_->accumulators()) {
+      auto intermediate = BaseVector::create(accumulator.spillType(), 1, pool_);
+      accumulator.extractForSpill({&source, 1}, intermediate);
+      columns.push_back(std::move(intermediate));
+    }
+    mergeRow_(target, columns);
+    for (int32_t i = 0; i < numOperatorColumns(); ++i) {
+      const auto sourceValue = readOperatorColumn(source, i);
+      const auto value = mergeOperatorColumn
+          ? (*mergeOperatorColumn)(i, readOperatorColumn(target, i), sourceValue)
+          : sourceValue;
+      writeOperatorColumn(target, i, value);
+    }
+  }
+
   void checkOperatorColumn(int32_t column) const {
     VELOX_CHECK(
         column >= 0 &&
@@ -372,17 +471,6 @@ class HeapAggregatingState : public AggregatingState {
     return payload;
   }
 
-  static std::string spillTypesSchema(const std::vector<TypePtr>& spillTypes) {
-    std::string schema;
-    for (const auto& spillType : spillTypes) {
-      if (!schema.empty()) {
-        schema += ",";
-      }
-      schema += spillType->toString();
-    }
-    return "(" + schema + ")";
-  }
-
   std::shared_ptr<StateTable<char*>> stateTable_;
   NamespaceCloneCache nsCache_;
   std::unique_ptr<exec::RowContainer> valueRows_;
@@ -391,7 +479,6 @@ class HeapAggregatingState : public AggregatingState {
   serializer::presto::PrestoVectorSerde serde_;
   memory::MemoryPool* pool_;
   std::shared_ptr<TypeSerializer<StateKeyHandle>> keySerializer_;
-  const std::string valueSchemaId_;
   // The operator columns: their declared initial values and, per column,
   // the byte offset and null flag inside a value row.
   const std::vector<int64_t> operatorColumnInitialValues_;

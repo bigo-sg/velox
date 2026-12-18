@@ -28,6 +28,7 @@
 #include <vector>
 
 #include <folly/Range.h>
+#include <folly/ScopeGuard.h>
 
 #include "velox/common/base/Exceptions.h"
 #include "velox/common/memory/ByteStream.h"
@@ -45,7 +46,6 @@
 #include "velox/experimental/stateful/state/StateKeyHandle.h"
 #include "velox/experimental/stateful/state/StateKeySpace.h"
 #include "velox/experimental/stateful/state/StateRegistry.h"
-#include "velox/experimental/stateful/state/heap/HeapAggregatingState.h"
 #include "velox/serializers/PrestoSerializer.h"
 #include "velox/type/Type.h"
 #include "velox/vector/BaseVector.h"
@@ -488,6 +488,16 @@ class ByteListStateStorage : public ListStateStorage {
     entries_.put(ns, key, encode(list));
   }
 
+  void update(const StateKeyHandle& key, const Namespace& ns, List values)
+      override {
+    checkNamespace(ns);
+    if (values.empty()) {
+      entries_.erase(ns, key);
+      return;
+    }
+    entries_.put(ns, key, encode(values));
+  }
+
   void remove(const StateKeyHandle& key, const Namespace& ns) override {
     checkNamespace(ns);
     entries_.erase(ns, key);
@@ -652,9 +662,13 @@ class ByteMapStateStorage : public MapStateStorage {
     const auto size = reader.readInt32();
     VELOX_CHECK_GE(size, 0, "Corrupt checkpoint: negative map size {}", size);
     for (int32_t i = 0; i < size; ++i) {
-      map.emplace(
-          userKeySerializer_->deserializeTypeErased(reader.readBytes()),
-          userValueSerializer_->deserializeTypeErased(reader.readBytes()));
+      // Decode sequentially. Function-argument evaluation order is
+      // unspecified, and both deserializers advance the same reader.
+      auto userKey =
+          userKeySerializer_->deserializeTypeErased(reader.readBytes());
+      auto userValue =
+          userValueSerializer_->deserializeTypeErased(reader.readBytes());
+      map.emplace(std::move(userKey), std::move(userValue));
     }
     VELOX_CHECK(
         reader.atEnd(), "Corrupt checkpoint: trailing bytes in a map payload");
@@ -740,6 +754,65 @@ class ByteAggregatingState : public AggregatingState {
       operatorColumnNullMasks_.push_back(column.nullMask());
     }
     setMeta(std::move(meta));
+  }
+
+  bool get(
+      const StateKeyHandle& key,
+      const Namespace& ns,
+      const RowCallback& read) override {
+    checkNamespace(ns);
+    const auto id = ByteEntries::idOf(nsSerializer_->serialize(ns), key);
+    if (auto it = staged_.find(id); it != staged_.end()) {
+      read(it->second.row);
+      return true;
+    }
+    const auto* entry = entries_.findById(id);
+    if (!entry) {
+      return false;
+    }
+    char* row = newOperatorRow();
+    SCOPE_EXIT {
+      staging_->eraseRows({&row, 1});
+    };
+    materialize(row, entry->payload);
+    read(row);
+    return true;
+  }
+
+  void add(
+      const StateKeyHandle& key,
+      const Namespace& ns,
+      const RowCallback& update) override {
+    checkNamespace(ns);
+    const auto id = ByteEntries::idOf(nsSerializer_->serialize(ns), key);
+    char* row = newOperatorRow();
+    SCOPE_EXIT {
+      staging_->eraseRows({&row, 1});
+    };
+    if (auto it = staged_.find(id); it != staged_.end()) {
+      materialize(row, serializeRow(it->second.row));
+    } else if (const auto* entry = entries_.findById(id)) {
+      materialize(row, entry->payload);
+    } else {
+      initializeRows_(&row, 1);
+    }
+    update(row);
+    entries_.put(ns, key, serializeRow(row));
+    dropStaged(id);
+  }
+
+  void mergeNamespaces(
+      const StateKeyHandle& /*key*/,
+      const Namespace& target,
+      folly::Range<const Namespace* const*> sources,
+      const MergeOperatorColumn& /*mergeOperatorColumn*/) override {
+    // Every valid source is the same void namespace as the target.
+    checkNamespace(target);
+    for (const auto* source : sources) {
+      if (source) {
+        checkNamespace(*source);
+      }
+    }
   }
 
   void rows(
@@ -1107,10 +1180,7 @@ class ByteKeyedStateBackend : public KeyedStateBackend {
       const AggregatingStateDescriptor& descriptor,
       std::shared_ptr<NamespaceSerializer> nsSerializer) override {
     return registry_.getOrCreate<AggregatingState>(
-        StateMeta::aggregating(
-            descriptor,
-            *nsSerializer,
-            HeapAggregatingState::valueSchemaIdOf(descriptor)),
+        StateMeta::aggregating(descriptor, *nsSerializer),
         [&](const StateMeta& meta) {
           return std::make_shared<ByteAggregatingState>(
               meta, index_, descriptor, nsSerializer);

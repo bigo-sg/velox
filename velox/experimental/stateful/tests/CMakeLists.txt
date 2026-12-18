@@ -240,7 +240,11 @@ target_link_libraries(
   GTest::gtest_main)
 
 add_executable(velox_stateful_keyed_state_backend_contract_test
-               KeyedStateBackendContractTest.cpp)
+               KeyedStateBackendContractTest.cpp RocksDBTestMergeOperator.cpp)
+
+# RocksDB release builds can omit RTTI for the merge operator's base class.
+set_source_files_properties(RocksDBTestMergeOperator.cpp
+                            PROPERTIES COMPILE_OPTIONS -fno-rtti)
 
 add_test(velox_stateful_keyed_state_backend_contract_test
          velox_stateful_keyed_state_backend_contract_test)

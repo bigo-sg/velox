@@ -15,18 +15,22 @@
  */
 #pragma once
 
+#include <cmath>
 #include <cstdint>
 #include <limits>
 #include <memory>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 #include "velox/common/base/Exceptions.h"
 #include "velox/common/memory/MemoryPool.h"
+#include "velox/exec/RowContainer.h"
 #include "velox/experimental/stateful/TypeSerializer.h"
 #include "velox/experimental/stateful/state/CheckpointStream.h"
 #include "velox/experimental/stateful/state/KeyTypeSupport.h"
 #include "velox/vector/BaseVector.h"
+#include "velox/vector/DecodedVector.h"
 #include "velox/vector/FlatVector.h"
 
 namespace facebook::velox::stateful {
@@ -71,43 +75,11 @@ class KeyColumnCodec {
     return "(" + schema + ")";
   }
 
-  /// Encodes key column 'column' of row 'row' of 'keyColumns' (one vector
-  /// per key column, the probe input's key view).
-  std::string encodeFromColumns(
+  std::string encodeDecodedColumn(
       size_t column,
-      const std::vector<VectorPtr>& keyColumns,
-      vector_size_t row,
-      size_t vectorIndex = std::numeric_limits<size_t>::max()) const {
-    // 'column' is the key column (its type); 'vectorIndex' is where its
-    // vector sits in 'keyColumns' - the same by default, except for the
-    // one-vector-at-a-time container path below.
-    const size_t vector = vectorIndex == std::numeric_limits<size_t>::max()
-        ? column
-        : vectorIndex;
-    switch (keyTypes_[column]->kind()) {
-#define VELOX_STATEFUL_KEY_COLUMN(KIND)                        \
-  case TypeKind::KIND: {                                       \
-    using D = TypeTraits<TypeKind::KIND>::NativeType;          \
-    return encodeColumnValue<D>(                               \
-        column, keyColumns[vector]->as<FlatVector<D>>(), row); \
-  }
-      VELOX_STATEFUL_KEY_COLUMN(BOOLEAN)
-      VELOX_STATEFUL_KEY_COLUMN(TINYINT)
-      VELOX_STATEFUL_KEY_COLUMN(SMALLINT)
-      VELOX_STATEFUL_KEY_COLUMN(INTEGER)
-      VELOX_STATEFUL_KEY_COLUMN(BIGINT)
-      VELOX_STATEFUL_KEY_COLUMN(HUGEINT)
-      VELOX_STATEFUL_KEY_COLUMN(REAL)
-      VELOX_STATEFUL_KEY_COLUMN(DOUBLE)
-      VELOX_STATEFUL_KEY_COLUMN(VARCHAR)
-      VELOX_STATEFUL_KEY_COLUMN(VARBINARY)
-      VELOX_STATEFUL_KEY_COLUMN(TIMESTAMP)
-#undef VELOX_STATEFUL_KEY_COLUMN
-      default:
-        VELOX_NYI(
-            "State key column type {} is not supported yet",
-            keyTypes_[column]->kindName());
-    }
+      const DecodedVector& values,
+      vector_size_t row) const {
+    return encodeColumn(column, values, row);
   }
 
   /// Encodes every key column of row 'row' of 'keyColumns' into 'bytes',
@@ -118,7 +90,7 @@ class KeyColumnCodec {
       std::string& bytes) const {
     CheckpointWriter writer(bytes);
     for (size_t i = 0; i < keyTypes_.size(); ++i) {
-      writer.writeBytes(encodeFromColumns(i, keyColumns, row));
+      writer.writeBytes(encodeColumn(i, *keyColumns[i], row));
     }
   }
 
@@ -132,8 +104,7 @@ class KeyColumnCodec {
     for (size_t i = 0; i < keyTypes_.size(); ++i) {
       auto values = BaseVector::create(keyTypes_[i], 1, pool_);
       container->extractColumn(&rowPtr, 1, static_cast<int32_t>(i), values);
-      std::vector<VectorPtr> one{values};
-      writer.writeBytes(encodeFromColumns(i, one, 0, /*vectorIndex=*/0));
+      writer.writeBytes(encodeColumn(i, *values, 0));
     }
     return bytes;
   }
@@ -170,18 +141,60 @@ class KeyColumnCodec {
   }
 
  private:
-  template <typename D>
-  std::string encodeColumnValue(
-      size_t column,
-      const FlatVector<D>* flat,
-      vector_size_t row) const {
-    if (flat->isNullAt(row)) {
-      return std::string(1, static_cast<char>(0));
+  template <typename Column>
+  std::string
+  encodeColumn(size_t column, const Column& values, vector_size_t row) const {
+    if (values.isNullAt(row)) {
+      return std::string(1, '\0');
     }
+    switch (keyTypes_[column]->kind()) {
+#define VELOX_STATEFUL_KEY_COLUMN(KIND) \
+  case TypeKind::KIND:                  \
+    return encodeColumnValue(           \
+        column, valueAt<TypeTraits<TypeKind::KIND>::NativeType>(values, row));
+      VELOX_STATEFUL_KEY_COLUMN(BOOLEAN)
+      VELOX_STATEFUL_KEY_COLUMN(TINYINT)
+      VELOX_STATEFUL_KEY_COLUMN(SMALLINT)
+      VELOX_STATEFUL_KEY_COLUMN(INTEGER)
+      VELOX_STATEFUL_KEY_COLUMN(BIGINT)
+      VELOX_STATEFUL_KEY_COLUMN(HUGEINT)
+      VELOX_STATEFUL_KEY_COLUMN(REAL)
+      VELOX_STATEFUL_KEY_COLUMN(DOUBLE)
+      VELOX_STATEFUL_KEY_COLUMN(VARCHAR)
+      VELOX_STATEFUL_KEY_COLUMN(VARBINARY)
+      VELOX_STATEFUL_KEY_COLUMN(TIMESTAMP)
+#undef VELOX_STATEFUL_KEY_COLUMN
+      default:
+        VELOX_NYI(
+            "State key column type {} is not supported yet",
+            keyTypes_[column]->kindName());
+    }
+  }
+
+  template <typename D>
+  static D valueAt(const BaseVector& values, vector_size_t row) {
+    return values.as<FlatVector<D>>()->valueAt(row);
+  }
+
+  template <typename D>
+  static D valueAt(const DecodedVector& values, vector_size_t row) {
+    return values.valueAt<D>(row);
+  }
+
+  template <typename D>
+  std::string encodeColumnValue(size_t column, D value) const {
     auto serializer =
         std::static_pointer_cast<TypeSerializer<D>>(columnSerializers_[column]);
-    return std::string(1, static_cast<char>(1)) +
-        serializer->serialize(flat->valueAt(row));
+    if constexpr (std::is_floating_point_v<D>) {
+      // Persisted key bytes must follow the grouping equality rules when a
+      // later batch probes an equivalent key with a different bit pattern.
+      if (value == 0) {
+        value = 0;
+      } else if (std::isnan(value)) {
+        value = std::numeric_limits<D>::quiet_NaN();
+      }
+    }
+    return std::string(1, static_cast<char>(1)) + serializer->serialize(value);
   }
 
   /// Writes key column 'column' decoded from 'bytes' into row 'row' of

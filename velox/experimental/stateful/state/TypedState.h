@@ -204,6 +204,17 @@ class TypedListState : public State {
     storage_->add(key, ns, eraseType(value));
   }
 
+  /// Replaces all elements for the key and namespace. Empty clears the list.
+  void
+  update(const StateKeyHandle& key, const N& ns, const std::vector<T>& values) {
+    std::vector<std::shared_ptr<const void>> handles;
+    handles.reserve(values.size());
+    for (const auto& value : values) {
+      handles.push_back(eraseType<T>(value));
+    }
+    storage_->update(key, ns, std::move(handles));
+  }
+
   void remove(const StateKeyHandle& key, const N& ns) {
     storage_->remove(key, ns);
   }
@@ -300,6 +311,34 @@ class TypedAggregatingState : public State {
     const auto& meta = storage_->metadata();
     checkStorageFamily(meta, StateKind::AGGREGATING, name);
     checkStorageNamespace<N>(meta, name);
+  }
+
+  bool get(
+      const StateKeyHandle& key,
+      const N& ns,
+      const AggregatingState::RowCallback& read) {
+    return storage_->get(key, ns, read);
+  }
+
+  void add(
+      const StateKeyHandle& key,
+      const N& ns,
+      const AggregatingState::RowCallback& update) {
+    storage_->add(key, ns, update);
+  }
+
+  void mergeNamespaces(
+      const StateKeyHandle& key,
+      const N& target,
+      const std::vector<N>& sources,
+      const AggregatingState::MergeOperatorColumn& mergeOperatorColumn = {}) {
+    std::vector<const Namespace*> namespaces;
+    namespaces.reserve(sources.size());
+    for (const auto& source : sources) {
+      namespaces.push_back(&source);
+    }
+    storage_->mergeNamespaces(
+        key, target, {namespaces.data(), namespaces.size()}, mergeOperatorColumn);
   }
 
   /// Batch lookup of value row handles under namespace 'ns' (see

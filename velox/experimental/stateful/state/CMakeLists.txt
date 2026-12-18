@@ -17,7 +17,9 @@ velox_add_library(
   OBJECT
   State.cpp
   heap/HashMapStateBackend.cpp
+  rocksdb/RocksDBAggregatingState.cpp
   rocksdb/RocksDBKeyedStateBackend.cpp
-  rocksdb/RocksDBStateBackend.cpp)
+  rocksdb/RocksDBStateBackend.cpp
+  rocksdb/RocksDBStateKeySpace.cpp)
 
 velox_link_libraries(velox_stateful_state Folly::folly rocksdb)

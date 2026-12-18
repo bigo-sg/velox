@@ -39,7 +39,6 @@ class RocksDBStateBackend : public StateBackend {
   folly::dynamic serialize() const override;
 
  protected:
-  /// Fails loud until the RocksDB engine lands (see the .cpp).
   std::unique_ptr<KeyedStateBackend> doCreateKeyedStateBackend(
       const StateKeySpec& spec,
       memory::MemoryPool* pool) const override;
@@ -59,7 +58,10 @@ class RocksDBKeyedStateBackendParameters : public KeyedStateBackendParameters {
       const std::unordered_map<std::string, std::string>& stateOperators,
       const std::unordered_map<std::string, TypePtr>& stateKeys,
       const std::unordered_map<std::string, TypePtr>& stateNamespaces,
-      const std::unordered_map<std::string, TypePtr>& stateValues);
+      const std::unordered_map<std::string, TypePtr>& stateValues,
+      uint32_t maxParallelism = kDefaultMaxParallelism,
+      uint32_t startKeyGroup = 0,
+      uint32_t numKeyGroups = kDefaultMaxParallelism);
 
   rocksdb::DB* getDB() const;
 

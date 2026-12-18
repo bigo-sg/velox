@@ -21,14 +21,16 @@
 #include "rocksdb/db.h"
 #include "rocksdb/options.h"
 #include "velox/experimental/stateful/state/KeyedStateBackend.h"
+#include "velox/experimental/stateful/state/StateRegistry.h"
 
 namespace facebook::velox::stateful {
 
-/// The RocksDB engine's keyed state backend: a declaration without an
-/// engine. Every method of the non-template KeyedStateBackend face is
-/// not-implemented until the engine lands; nothing here is reachable in
-/// production (StateBackend::createKeyedStateBackend refuses a declared
-/// RocksDB backend before any of this is built).
+class RocksDBEntries;
+class RocksDBKeyedStateBackendParameters;
+class RocksDBStateKeySpace;
+
+/// Stores serialized state entries by operator, state name and key group.
+/// The task's RocksDB instance and column-family handles are borrowed.
 class RocksDBKeyedStateBackend : public KeyedStateBackend {
  public:
   using KeyedStateBackend::getOrCreateListState;
@@ -36,16 +38,9 @@ class RocksDBKeyedStateBackend : public KeyedStateBackend {
   using KeyedStateBackend::getOrCreateValueState;
 
   RocksDBKeyedStateBackend(
-      rocksdb::DB* db,
-      const rocksdb::ReadOptions* readOptions,
-      const rocksdb::WriteOptions* writeOptions,
-      const std::set<std::string>& states,
-      const std::unordered_map<std::string, rocksdb::ColumnFamilyHandle*>&
-          stateColumnFamilies,
-      const std::unordered_map<std::string, std::string>& stateOperators,
-      const std::unordered_map<std::string, TypePtr>& stateKeys,
-      const std::unordered_map<std::string, TypePtr>& stateNamespaces,
-      const std::unordered_map<std::string, TypePtr>& stateValues);
+      const std::vector<TypePtr>& keyTypes,
+      const RocksDBKeyedStateBackendParameters& parameters,
+      memory::MemoryPool* pool);
 
   void checkValidState(const std::string& stateName);
 
@@ -74,9 +69,6 @@ class RocksDBKeyedStateBackend : public KeyedStateBackend {
   createGroupWindowAggTimerService(
       Triggerable<int64_t, TimeWindow>* triggerable) override;
 
-  // The key space and the key-group range of the non-template
-  // KeyedStateBackend face: no engine behind them yet, so not
-  // implemented - kept so the declaration compiles, not a capability.
   StateKeySpace& keySpace() override;
 
   uint32_t maxParallelism() const override;
@@ -85,15 +77,16 @@ class RocksDBKeyedStateBackend : public KeyedStateBackend {
 
   uint32_t numKeyGroups() const override;
 
-  // The checkpoint plane is not implemented for the RocksDB backend yet;
-  // the operators' checkpoint walk fails loud here instead of silently
-  // producing an empty snapshot.
+  const StateRegistry& registry() const {
+    return registry_;
+  }
+
   void onSnapshot(CheckpointSink& sink) override;
 
   void onRestore(CheckpointSource& source) override;
 
-  // The engine half of the typed families: not implemented until the
-  // engine lands.
+  void onClose() override;
+
   std::shared_ptr<AggregatingState> getOrCreateAggregatingStateStorage(
       const AggregatingStateDescriptor& descriptor,
       std::shared_ptr<NamespaceSerializer> nsSerializer) override;
@@ -114,8 +107,6 @@ class RocksDBKeyedStateBackend : public KeyedStateBackend {
       TypeSerializerPtr userValueSerializer,
       std::shared_ptr<NamespaceSerializer> nsSerializer) override;
 
-  // Same for the commit / reclaim pair: the RocksDB backend has no key
-  // table and no staging yet, so there is nothing either would do.
   void commit() override;
 
   void reclaim() override;
@@ -127,6 +118,16 @@ class RocksDBKeyedStateBackend : public KeyedStateBackend {
   void notifyCheckpointAborted(int64_t checkpointId) override;
 
  private:
+  RocksDBEntries makeEntries(
+      const StateMeta& meta,
+      const std::shared_ptr<NamespaceSerializer>& nsSerializer);
+
+  std::shared_ptr<RocksDBStateKeySpace> keySpace_;
+  StateRegistry registry_;
+  const std::string operatorId_;
+  const uint32_t maxParallelism_;
+  const uint32_t startKeyGroup_;
+  const uint32_t numKeyGroups_;
   rocksdb::DB* db_;
   const rocksdb::ReadOptions* readOptions_;
   const rocksdb::WriteOptions* writeOptions_;
