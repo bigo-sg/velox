@@ -11,8 +11,24 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-velox_add_library(velox_kafka_connector_format OBJECT
-                  JSONRecordDeserializer.cpp StreamJSONRecordDeserializer.cpp)
 
-velox_link_libraries(velox_kafka_connector_format velox_common_io
-                     velox_connector simdjson::simdjson)
+add_executable(velox_connector_format_test StreamJSONRecordDeserializerTest.cpp)
+add_test(velox_connector_format_test velox_connector_format_test)
+
+target_link_libraries(
+  velox_connector_format_test
+  velox_connector_format
+  velox_vector
+  velox_memory
+  velox_type
+  velox_exception
+  velox_common_base
+  simdjson::simdjson
+  double-conversion::double-conversion
+  Folly::folly
+  glog::glog
+  GTest::gtest_main)
+
+if(VELOX_FOLLY_LIBUNWIND)
+  target_link_libraries(velox_connector_format_test ${VELOX_FOLLY_LIBUNWIND})
+endif()

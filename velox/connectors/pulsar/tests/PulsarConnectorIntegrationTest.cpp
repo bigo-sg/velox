@@ -31,6 +31,7 @@
 #include "velox/connectors/pulsar/PulsarConnector.h"
 #include "velox/connectors/pulsar/PulsarConnectorSplit.h"
 #include "velox/connectors/pulsar/PulsarDataSource.h"
+#include "velox/connectors/pulsar/PulsarPartitionUtils.h"
 #include "velox/connectors/pulsar/PulsarTableHandle.h"
 #include "velox/vector/ComplexVector.h"
 
@@ -69,6 +70,8 @@ std::shared_ptr<const config::ConfigBase> makeRawConfig(
     const std::string& checkpointEnabled = "false") {
   std::unordered_map<std::string, std::string> configMap;
   configMap[ConnectionConfig::kServiceUrl] = serviceUrl;
+  configMap[ConnectionConfig::kAdminUrl] =
+      getEnvOrDefault("PULSAR_ADMIN_URL", "http://127.0.0.1:8080");
   configMap[ConnectionConfig::kTopic] = topic;
   configMap[ConnectionConfig::kSubscriptionName] = subscription;
   configMap[ConnectionConfig::kFormat] = format;
@@ -81,7 +84,7 @@ std::shared_ptr<const config::ConfigBase> makeRawConfig(
   return std::make_shared<const config::ConfigBase>(std::move(configMap));
 }
 
-std::unique_ptr<DataSource> createRawDataSource(
+std::shared_ptr<DataSource> createRawDataSource(
     const std::shared_ptr<memory::MemoryPool>& pool,
     const std::shared_ptr<const config::ConfigBase>& connectorConfig,
     const std::string& connectorId,
@@ -100,10 +103,12 @@ std::unique_ptr<DataSource> createRawDataSource(
                        ->newConnector(connectorId, connectorConfig);
   connector::registerConnector(connector);
 
-  connector::ConnectorQueryCtx queryCtx(
+  static const config::ConfigBase sessionProperties(
+      {{"task_index", "0"}, {"parallelism", "1"}});
+  auto queryCtx = std::make_shared<connector::ConnectorQueryCtx>(
       pool.get(),
       nullptr,
-      connectorConfig.get(),
+      &sessionProperties,
       nullptr,
       common::PrefixSortConfig(),
       nullptr,
@@ -117,7 +122,7 @@ std::unique_ptr<DataSource> createRawDataSource(
       std::make_shared<PulsarTableHandle>(connectorId, topic, outputType);
   std::unordered_map<std::string, std::shared_ptr<ColumnHandle>> columnHandles;
   auto source = connector->createDataSource(
-      outputType, tableHandle, columnHandles, &queryCtx);
+      outputType, tableHandle, columnHandles, queryCtx.get());
   source->addSplit(std::make_shared<PulsarConnectorSplit>(
       connectorId,
       serviceUrl,
@@ -128,7 +133,10 @@ std::unique_ptr<DataSource> createRawDataSource(
           ? std::vector<
                 TopicPartitionOffset>{{partitionedTopicName(topic, partitionIndex), messageId, true}}
           : std::vector<TopicPartitionOffset>{}));
-  return source;
+  // The data source uses a non-owning pointer to its query context.
+  return std::shared_ptr<DataSource>(
+      source.release(),
+      [queryCtx = std::move(queryCtx)](DataSource* source) { delete source; });
 }
 
 std::string messageIdString(const ::pulsar::MessageId& messageId) {
@@ -218,9 +226,12 @@ TEST(PulsarConnectorIntegrationTest, rawMessagesFromStandalone) {
   ASSERT_EQ(payloads->valueAt(0).str(), "first");
   ASSERT_EQ(payloads->valueAt(1).str(), "second");
 
+  EXPECT_EQ(source->runtimeStats().at("committedMessages").value, 0);
+  ContinueFuture future{folly::Unit{}};
+  EXPECT_FALSE(source->next(0, future).has_value());
   const auto stats = source->runtimeStats();
-  ASSERT_EQ(stats.at("pulsarReceivedMessages").value, 2);
-  ASSERT_EQ(stats.at("pulsarAcknowledgedMessages").value, 2);
+  ASSERT_EQ(stats.at("completedRows").value, 2);
+  ASSERT_EQ(stats.at("committedMessages").value, 2);
 }
 
 TEST(PulsarConnectorIntegrationTest, checkpointStateRecordsLastMessageId) {
@@ -290,7 +301,7 @@ TEST(PulsarConnectorIntegrationTest, checkpointModeAcksOnCommit) {
       topic,
       subscription,
       "1000",
-      "2",
+      "1",
       "individual",
       "raw",
       "true");
@@ -303,18 +314,28 @@ TEST(PulsarConnectorIntegrationTest, checkpointModeAcksOnCommit) {
   auto resultVector = readNextResult(source.get());
   ASSERT_TRUE(resultVector.has_value());
   ASSERT_NE(resultVector.value(), nullptr);
-  ASSERT_EQ(resultVector.value()->size(), 2);
+  ASSERT_EQ(resultVector.value()->size(), 1);
+  const auto checkpoint1 = source->snapshotState(1);
+  ASSERT_EQ(checkpoint1.size(), 1);
 
-  auto stats = source->runtimeStats();
-  ASSERT_EQ(stats.at("pulsarAcknowledgedMessages").value, 0);
+  resultVector = readNextResult(source.get());
+  ASSERT_TRUE(resultVector.has_value());
+  ASSERT_NE(resultVector.value(), nullptr);
+  ASSERT_EQ(resultVector.value()->size(), 1);
+  const auto checkpoint2 = source->snapshotState(2);
+  ASSERT_EQ(checkpoint2.size(), 1);
+  ASSERT_NE(checkpoint1, checkpoint2);
+  EXPECT_EQ(source->runtimeStats().at("committedMessages").value, 0);
 
-  const auto checkpointState = source->snapshotState(1);
-  ASSERT_EQ(checkpointState.size(), 1);
-  const auto committed = source->commit(1);
-  ASSERT_EQ(committed, checkpointState);
+  EXPECT_EQ(source->commit(1), checkpoint1);
+  EXPECT_EQ(source->runtimeStats().at("committedMessages").value, 1);
+  source->abortCheckpoint(2);
+  EXPECT_TRUE(source->commit(2).empty());
+  EXPECT_EQ(source->runtimeStats().at("committedMessages").value, 1);
 
-  stats = source->runtimeStats();
-  ASSERT_EQ(stats.at("pulsarAcknowledgedMessages").value, 2);
+  const auto checkpoint3 = source->snapshotState(3);
+  EXPECT_EQ(source->commit(3), checkpoint3);
+  EXPECT_EQ(source->runtimeStats().at("committedMessages").value, 2);
 }
 
 TEST(PulsarConnectorIntegrationTest, resumesFromCommittedSubscriptionCursor) {
@@ -356,9 +377,17 @@ TEST(PulsarConnectorIntegrationTest, resumesFromCommittedSubscriptionCursor) {
   ASSERT_EQ(checkpointState.size(), 1);
   ASSERT_EQ(source->commit(1), checkpointState);
   source.reset();
+  connector::unregisterConnector(connectorId);
 
+  auto resumeConfig = connectorConfig->rawConfigsCopy();
+  resumeConfig.erase(ConnectionConfig::kInitialPosition);
   auto resumedSource = createRawDataSource(
-      pool, connectorConfig, connectorId, serviceUrl, topic, subscription);
+      pool,
+      std::make_shared<const config::ConfigBase>(std::move(resumeConfig)),
+      connectorId,
+      serviceUrl,
+      topic,
+      subscription);
   resultVector = readNextResult(resumedSource.get());
   ASSERT_TRUE(resultVector.has_value());
   ASSERT_NE(resultVector.value(), nullptr);
@@ -414,6 +443,116 @@ TEST(PulsarConnectorIntegrationTest, jsonMessagesFromStandalone) {
   ASSERT_EQ(names->valueAt(1).str(), "second");
 }
 
+TEST(PulsarConnectorIntegrationTest, ignoresMalformedJsonWhenConfigured) {
+  const auto serviceUrl =
+      getEnvOrDefault("PULSAR_SERVICE_URL", "pulsar://127.0.0.1:6650");
+  const auto topic = fmt::format(
+      "persistent://public/default/velox-pulsar-json-ignore-it-{}", getpid());
+  const auto subscription = fmt::format("velox-json-ignore-sub-{}", getpid());
+  const auto connectorId = "test-pulsar-json-ignore";
+  auto pool = memory::memoryManager()->addLeafPool();
+
+  connector::registerConnectorFactory(
+      std::make_shared<connector::pulsar::PulsarConnectorFactory>());
+  ConnectorCleanup cleanup(connectorId);
+
+  auto configValues = makeRawConfig(
+                          serviceUrl,
+                          topic,
+                          subscription,
+                          "100",
+                          "4",
+                          "individual",
+                          "json")
+                          ->rawConfigsCopy();
+  configValues[ConnectionConfig::kIgnoreParseErrors] = "true";
+  auto connectorConfig =
+      std::make_shared<const config::ConfigBase>(std::move(configValues));
+  auto source = createRawDataSource(
+      pool,
+      connectorConfig,
+      connectorId,
+      serviceUrl,
+      topic,
+      subscription,
+      "",
+      -1,
+      "json",
+      ROW({"id"}, {INTEGER()}));
+
+  std::vector<::pulsar::MessageId> messageIds;
+  produceRawMessages(
+      serviceUrl,
+      topic,
+      messageIds,
+      {R"({"id": 11})",
+       R"({"id": "bad"})",
+       R"({"id": 999, "extra": truX})",
+       R"({"id": 12})"});
+
+  auto result = readNextResult(source.get());
+  ASSERT_TRUE(result.has_value());
+  ASSERT_NE(result.value(), nullptr);
+  ASSERT_EQ(result.value()->size(), 3);
+  auto ids = result.value()->childAt(0)->as<FlatVector<int32_t>>();
+  EXPECT_EQ(ids->valueAt(0), 11);
+  EXPECT_TRUE(ids->isNullAt(1));
+  EXPECT_EQ(ids->valueAt(2), 12);
+  EXPECT_EQ(source->getCompletedRows(), 4);
+  EXPECT_EQ(source->runtimeStats().at("deserializeFailed").value, 1);
+}
+
+TEST(PulsarConnectorIntegrationTest, strictJsonFailureLeavesBatchUnacked) {
+  const auto serviceUrl =
+      getEnvOrDefault("PULSAR_SERVICE_URL", "pulsar://127.0.0.1:6650");
+  const auto topic = fmt::format(
+      "persistent://public/default/velox-pulsar-strict-json-{}", getpid());
+  const auto subscription = "velox-strict-json";
+  const auto connectorId = "test-pulsar-strict-json";
+  auto pool = memory::memoryManager()->addLeafPool();
+
+  connector::registerConnectorFactory(
+      std::make_shared<connector::pulsar::PulsarConnectorFactory>());
+  ConnectorCleanup cleanup(connectorId);
+  const auto config = makeRawConfig(
+      serviceUrl, topic, subscription, "1000", "2", "individual", "json");
+
+  const std::string valid = R"({"id":11})";
+  std::vector<::pulsar::MessageId> messageIds;
+  produceRawMessages(serviceUrl, topic, messageIds, {valid, R"({"id":truX})"});
+  ASSERT_EQ(messageIds.size(), 2);
+
+  auto source = createRawDataSource(
+      pool,
+      config,
+      connectorId,
+      serviceUrl,
+      topic,
+      subscription,
+      "",
+      -1,
+      "json",
+      ROW({"id"}, {INTEGER()}));
+  VELOX_ASSERT_THROW(
+      readNextResult(source.get()), "Failed to deserialize JSON");
+  EXPECT_EQ(source->getCompletedRows(), 0);
+  EXPECT_EQ(source->getCompletedBytes(), 0);
+  source->cancel();
+  source.reset();
+
+  ::pulsar::Client client(serviceUrl);
+  ::pulsar::Consumer restarted;
+  ::pulsar::ConsumerConfiguration restartConfig;
+  restartConfig.setSubscriptionInitialPosition(
+      ::pulsar::InitialPositionEarliest);
+  ASSERT_EQ(
+      client.subscribe(topic, subscription, restartConfig, restarted),
+      ::pulsar::ResultOk);
+  ::pulsar::Message first;
+  ASSERT_EQ(restarted.receive(first, 5000), ::pulsar::ResultOk);
+  EXPECT_EQ(first.getDataAsString(), valid);
+}
+
 TEST(PulsarConnectorIntegrationTest, csvDeserializeFailureNacksMessage) {
   const auto serviceUrl =
       getEnvOrDefault("PULSAR_SERVICE_URL", "pulsar://127.0.0.1:6650");
@@ -446,7 +585,7 @@ TEST(PulsarConnectorIntegrationTest, csvDeserializeFailureNacksMessage) {
   ContinueFuture future{folly::Unit{}};
   VELOX_ASSERT_THROW(source->next(0, future), "Not implemented");
   const auto stats = source->runtimeStats();
-  ASSERT_EQ(stats.at("pulsarAcknowledgedMessages").value, 0);
+  ASSERT_EQ(stats.at("committedMessages").value, 0);
 }
 
 TEST(PulsarConnectorIntegrationTest, addSplitRejectsMismatchedConfig) {
@@ -574,10 +713,7 @@ TEST(PulsarConnectorIntegrationTest, acknowledgeAfterCloseDoesNotThrow) {
   auto config = std::make_shared<ConnectionConfig>(
       makeRawConfig(serviceUrl, topic, subscription, "1000", "1"));
   PulsarConsumer consumer(
-      config,
-      {{partitionedTopicName(topic, -1), "", true}},
-      config->getReceiveTimeoutMills(),
-      1);
+      config, {{partitionedTopicName(topic, -1), "", true}});
 
   std::vector<PulsarMessage> messages;
   size_t messageBytes = 0;
@@ -630,38 +766,35 @@ TEST(PulsarConnectorIntegrationTest, multipleNextCallsDrainBatchesThenBlock) {
   ASSERT_TRUE(std::move(future).wait(std::chrono::seconds{5}));
 }
 
-TEST(PulsarConnectorIntegrationTest, cumulativeAckOncePerBatch) {
+TEST(
+    PulsarConnectorIntegrationTest,
+    cancellationLeavesLastBatchUnacknowledged) {
   const auto serviceUrl =
       getEnvOrDefault("PULSAR_SERVICE_URL", "pulsar://127.0.0.1:6650");
   const auto topic = fmt::format(
-      "persistent://public/default/velox-pulsar-cumulative-ack-it-{}",
-      getpid());
-  const auto subscription =
-      fmt::format("velox-cumulative-ack-sub-{}", getpid());
-  const auto connectorId = "test-pulsar-cumulative-ack";
+      "persistent://public/default/velox-pulsar-cancel-ack-it-{}", getpid());
+  const auto subscription = fmt::format("velox-cancel-ack-sub-{}", getpid());
+  const std::string connectorId = "test-pulsar-cancel-ack";
   auto pool = memory::memoryManager()->addLeafPool();
-
-  std::vector<::pulsar::MessageId> messageIds;
-  produceRawMessages(serviceUrl, topic, messageIds);
-  ASSERT_EQ(messageIds.size(), 2);
-
   connector::registerConnectorFactory(
       std::make_shared<connector::pulsar::PulsarConnectorFactory>());
   ConnectorCleanup cleanup(connectorId);
-
-  auto connectorConfig = makeRawConfig(
-      serviceUrl, topic, subscription, "100", "2", "true", "cumulative");
+  auto config = makeRawConfig(serviceUrl, topic, subscription);
   auto source = createRawDataSource(
-      pool, connectorConfig, connectorId, serviceUrl, topic, subscription);
+      pool, config, connectorId, serviceUrl, topic, subscription);
 
-  auto resultVector = readNextResult(source.get());
-  ASSERT_TRUE(resultVector.has_value());
-  ASSERT_NE(resultVector.value(), nullptr);
-  ASSERT_EQ(resultVector.value()->size(), 2);
-
-  const auto stats = source->runtimeStats();
-  ASSERT_EQ(stats.at("pulsarReceivedMessages").value, 2);
-  ASSERT_EQ(stats.at("pulsarAcknowledgedMessages").value, 1);
+  std::vector<::pulsar::MessageId> messageIds;
+  produceRawMessages(serviceUrl, topic, messageIds);
+  const auto batch = readNextResult(source.get());
+  ASSERT_TRUE(batch.has_value());
+  ASSERT_NE(*batch, nullptr);
+  ASSERT_EQ((*batch)->size(), 2);
+  source->cancel();
+  ContinueFuture future{folly::Unit{}};
+  const auto cancelledResult = source->next(0, future);
+  ASSERT_TRUE(cancelledResult.has_value());
+  EXPECT_EQ(*cancelledResult, nullptr);
+  EXPECT_EQ(source->runtimeStats().at("committedMessages").value, 0);
 }
 
 TEST(PulsarConnectorIntegrationTest, startMessageIdInclusiveIncludesStart) {

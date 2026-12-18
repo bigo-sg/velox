@@ -160,6 +160,7 @@ RowVectorPtr TableScan::getOutput() {
       lockedStats->addRuntimeStat(
           "dataSourceReadWallNanos",
           RuntimeCounter(ioTimeUs * 1'000, RuntimeCounter::Unit::kNanos));
+      updateDeserializeFailures(*lockedStats);
 
       if (!dataOptional.has_value()) {
         blockingReason_ = BlockingReason::kWaitForConnector;
@@ -255,6 +256,16 @@ void TableScan::abortCheckpoint(int64_t checkpointId) {
   }
 }
 
+void TableScan::updateDeserializeFailures(OperatorStats& stats) {
+  const auto failures = dataSource_->getDeserializeFailed();
+  if (failures > reportedDeserializeFailures_) {
+    stats.addRuntimeStat(
+        connector::DataSource::kDeserializeFailed,
+        RuntimeCounter(failures - reportedDeserializeFailures_));
+    reportedDeserializeFailures_ = failures;
+  }
+}
+
 bool TableScan::getSplit() {
   // A point for test code injection.
   TestValue::adjust("facebook::velox::exec::TableScan::getSplit", this);
@@ -282,13 +293,13 @@ bool TableScan::getSplit() {
     if (dataSource_) {
       const auto connectorStats = dataSource_->runtimeStats();
       auto lockedStats = stats_.wlock();
+      updateDeserializeFailures(*lockedStats);
       for (const auto& [name, counter] : connectorStats) {
-        if (FOLLY_UNLIKELY(lockedStats->runtimeStats.count(name) == 0)) {
-          lockedStats->runtimeStats.emplace(name, RuntimeMetric(counter.unit));
-        } else {
-          VELOX_CHECK_EQ(lockedStats->runtimeStats.at(name).unit, counter.unit);
+        if (reportedDeserializeFailures_ > 0 &&
+            name == connector::DataSource::kDeserializeFailed) {
+          continue;
         }
-        lockedStats->runtimeStats.at(name).addValue(counter.value);
+        lockedStats->addRuntimeStat(name, counter);
       }
     }
     return false;
@@ -475,6 +486,7 @@ void TableScan::close() {
 
   if (dataSource_ != nullptr) {
     dataSource_->cancel();
+    updateDeserializeFailures(*stats_.wlock());
   }
 
   if (scaledController_ == nullptr) {

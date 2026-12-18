@@ -32,6 +32,10 @@ target_link_libraries(
   GTest::gtest
   GTest::gtest_main)
 
+if(VELOX_FOLLY_LIBUNWIND)
+  target_link_libraries(velox_pulsar_connector_test ${VELOX_FOLLY_LIBUNWIND})
+endif()
+
 option(VELOX_ENABLE_PULSAR_INTEGRATION_TESTS
        "Enable Pulsar connector standalone integration tests." OFF)
 
@@ -42,14 +46,20 @@ if(${VELOX_ENABLE_PULSAR_INTEGRATION_TESTS})
   target_link_libraries(
     velox_pulsar_connector_integration_test
     velox_pulsar_connector
-    velox_kafka_connector_format
+    velox_connector_format
     velox_connector
     velox_vector
     velox_exception
     Folly::folly
+    glog::glog
     PulsarClient::pulsar
     GTest::gtest
     GTest::gtest_main)
+
+  if(VELOX_FOLLY_LIBUNWIND)
+    target_link_libraries(velox_pulsar_connector_integration_test
+                          ${VELOX_FOLLY_LIBUNWIND})
+  endif()
 
   add_test(
     NAME velox_pulsar_connector_integration_test
