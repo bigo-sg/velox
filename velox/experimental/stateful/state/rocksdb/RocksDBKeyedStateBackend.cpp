@@ -15,17 +15,11 @@
  */
 #include "velox/experimental/stateful/state/rocksdb/RocksDBKeyedStateBackend.h"
 
-#include <folly/File.h>
-#include <folly/FileUtil.h>
-#include <folly/system/MemoryMapping.h>
-
 #include <cstdint>
-#include <limits>
-
 #include <memory>
+
 #include "velox/common/memory/MemoryPool.h"
 #include "velox/experimental/stateful/TypeSerializer.h"
-#include "velox/experimental/stateful/state/KeyedStateCheckpoint.h"
 #include "velox/experimental/stateful/state/heap/HeapAggregatingState.h"
 #include "velox/experimental/stateful/state/rocksdb/RocksDBState.h"
 #include "velox/experimental/stateful/state/rocksdb/RocksDBStateBackend.h"
@@ -34,49 +28,6 @@
 #include "velox/vector/ComplexVector.h"
 
 namespace facebook::velox::stateful {
-
-namespace {
-
-constexpr size_t kCheckpointChunkBytes = 64 * 1024;
-
-class ChecksummedCheckpointSink final : public CheckpointSink {
- public:
-  explicit ChecksummedCheckpointSink(CheckpointSink& sink) : sink_(sink) {
-    buffer_.reserve(kCheckpointChunkBytes);
-  }
-
-  void append(std::string_view bytes) override {
-    crc_ = folly::crc32(
-        reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size(), crc_);
-    if (bytes.size() > kCheckpointChunkBytes - buffer_.size()) {
-      flush();
-    }
-    if (bytes.size() >= kCheckpointChunkBytes) {
-      sink_.append(bytes);
-    } else {
-      buffer_.append(bytes);
-    }
-  }
-
-  void finish() {
-    buffer_.append(littleEndianBytes(crc_ ^ 0xFFFFFFFFu));
-    flush();
-  }
-
- private:
-  void flush() {
-    if (!buffer_.empty()) {
-      sink_.append(buffer_);
-      buffer_.clear();
-    }
-  }
-
-  CheckpointSink& sink_;
-  std::string buffer_;
-  uint32_t crc_{0xFFFFFFFFu};
-};
-
-} // namespace
 
 RocksDBKeyedStateBackend::RocksDBKeyedStateBackend(
     const std::vector<TypePtr>& keyTypes,
@@ -100,7 +51,8 @@ RocksDBKeyedStateBackend::RocksDBKeyedStateBackend(
       stateOperators_(parameters.getStateOperators()),
       stateColumnFamilies_(parameters.getColumnFamilies()) {
   VELOX_CHECK_GT(numKeyGroups_, 0);
-  VELOX_CHECK_LE(maxParallelism_, std::numeric_limits<int32_t>::max());
+  // Flink reserves the high bit of the first key byte for snapshot metadata.
+  VELOX_CHECK_LE(maxParallelism_, 32768, "Flink RocksDB key-group limit");
   VELOX_CHECK_LE(
       static_cast<uint64_t>(startKeyGroup_) + numKeyGroups_,
       maxParallelism_,
@@ -262,53 +214,17 @@ uint32_t RocksDBKeyedStateBackend::numKeyGroups() const {
   return numKeyGroups_;
 }
 
-void RocksDBKeyedStateBackend::onSnapshot(CheckpointSink& sink) {
+void RocksDBKeyedStateBackend::onSnapshot(CheckpointSink& /*sink*/) {
+  // Flink owns the checkpoint of this shared RocksDB instance. Commit staged
+  // native writes before Flink snapshots the database, without emitting a
+  // second Velox checkpoint stream.
   commit();
   reclaim();
-  ChecksummedCheckpointSink checksummed(sink);
-  CheckpointWriter writer(checksummed);
-  writeKeyedStateCheckpointBody(
-      writer,
-      {kCheckpointFlagLittleEndian | kCheckpointFlagCrcTrailer,
-       maxParallelism_,
-       startKeyGroup_,
-       numKeyGroups_},
-      keySpace_->keySerializer()->schemaId(),
-      registry_);
-  checksummed.finish();
 }
 
-void RocksDBKeyedStateBackend::onRestore(CheckpointSource& source) {
-  commit();
-  // The checksum covers the whole stream. Spool to disk so we can verify it
-  // before writing state, while accepting a non-seekable checkpoint source.
-  auto file = folly::File::temporary();
-  size_t size = 0;
-  for (auto chunk = source.next(kCheckpointChunkBytes); !chunk.empty();
-       chunk = source.next(kCheckpointChunkBytes)) {
-    VELOX_CHECK_EQ(
-        folly::writeFull(file.fd(), chunk.data(), chunk.size()),
-        static_cast<ssize_t>(chunk.size()),
-        "Failed to spool RocksDB checkpoint");
-    size += chunk.size();
-  }
-  VELOX_CHECK_GE(size, kCheckpointHeaderSize, "Truncated RocksDB checkpoint");
-  const folly::MemoryMapping mapping(std::move(file));
-  const auto bytes = mapping.range();
-  size_t entriesRestored = 0;
-  if (!restoreKeyedStateCheckpoint(
-          {reinterpret_cast<const char*>(bytes.data()), bytes.size()},
-          {0, maxParallelism_, startKeyGroup_, numKeyGroups_},
-          keySpace_->keySerializer()->schemaId(),
-          registry_,
-          [&] {
-            if (++entriesRestored % 4096 == 0) {
-              reclaim();
-            }
-          })) {
-    ++skippedNonOverlappingStreams_;
-  }
-  reclaim();
+void RocksDBKeyedStateBackend::onRestore(CheckpointSource& /*source*/) {
+  VELOX_UNSUPPORTED(
+      "Flink must restore the shared RocksDB instance before native initialization");
 }
 
 void RocksDBKeyedStateBackend::onClose() {
@@ -320,16 +236,13 @@ RocksDBEntries RocksDBKeyedStateBackend::makeEntries(
     const StateMeta& meta,
     const std::shared_ptr<NamespaceSerializer>& nsSerializer) {
   const auto it = stateColumnFamilies_.find(meta.name);
-  auto* columnFamily = it == stateColumnFamilies_.end() || it->second == nullptr
-      ? db_->DefaultColumnFamily()
-      : it->second;
-  VELOX_CHECK_NOT_NULL(
-      columnFamily,
-      "RocksDB has no default column family for state '{}'",
+  VELOX_CHECK(
+      it != stateColumnFamilies_.end() && it->second != nullptr,
+      "RocksDB state '{}' needs a column family registered with Flink",
       meta.name);
   return RocksDBEntries(
       *db_,
-      *columnFamily,
+      *it->second,
       *readOptions_,
       *writeOptions_,
       operatorId_,

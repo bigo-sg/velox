@@ -13,14 +13,13 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// The contract every keyed state backend honors, run against each backend:
+// The contract for keyed state backends that produce checkpoint streams:
 // probing and the row handles of AggregatingState (operator columns
 // included), commit() and reclaim(), the typed value / list / map faces,
 // the registry's same-name rules, the restore lifecycle and the checkpoint
 // stream through any CheckpointSink / CheckpointSource, and key values read
-// back through extractKeyColumn(). The tests use the backend only through
-// this surface - no backend type appears outside the type list - so a new
-// backend plugs in by being added to the list.
+// back through extractKeyColumn(). The shared RocksDB integration tests
+// below exercise the runtime-managed checkpoint path.
 #include <gtest/gtest.h>
 
 #include <algorithm>
@@ -32,11 +31,11 @@
 #include <set>
 #include <string>
 #include <string_view>
-#include <type_traits>
 #include <unordered_map>
 #include <vector>
 
 #include <folly/Range.h>
+#include <rocksdb/utilities/checkpoint.h>
 
 #include "velox/common/base/BitUtil.h"
 #include "velox/common/base/tests/GTestUtils.h"
@@ -69,10 +68,8 @@ using namespace facebook::velox;
 
 namespace facebook::velox::stateful {
 
-using BackendTypes = ::testing::Types<
-    HeapKeyedStateBackend,
-    ByteKeyedStateBackend,
-    RocksDBKeyedStateBackend>;
+using BackendTypes =
+    ::testing::Types<HeapKeyedStateBackend, ByteKeyedStateBackend>;
 
 // The memory manager is set once per process: the typed suite below is
 // instantiated once per backend type and each instantiation runs
@@ -283,17 +280,12 @@ class KeyedStateBackendContractTest : public ::testing::TestWithParam<B>,
   std::unique_ptr<B> makeBackend(
       uint32_t startKeyGroup,
       uint32_t numKeyGroups) {
-    if constexpr (std::is_same_v<B, RocksDBKeyedStateBackend>) {
-      return makeRocksDBBackend(
-          openRocksDB(), "op", startKeyGroup, numKeyGroups);
-    } else {
-      return std::make_unique<B>(
-          std::vector<TypePtr>{BIGINT()},
-          kMaxParallelism,
-          startKeyGroup,
-          numKeyGroups,
-          pool());
-    }
+    return std::make_unique<B>(
+        std::vector<TypePtr>{BIGINT()},
+        kMaxParallelism,
+        startKeyGroup,
+        numKeyGroups,
+        pool());
   }
 
   rocksdb::DB& openRocksDB() {
@@ -313,12 +305,16 @@ class KeyedStateBackendContractTest : public ::testing::TestWithParam<B>,
       std::string operatorId,
       uint32_t startKeyGroup = 0,
       uint32_t numKeyGroups = kMaxParallelism,
-      TypePtr keyType = BIGINT()) {
+      TypePtr keyType = BIGINT(),
+      rocksdb::ColumnFamilyHandle* columnFamily = nullptr,
+      uint32_t maxParallelism = kMaxParallelism) {
     std::unordered_map<std::string, int64_t> columnFamilies;
+    if (columnFamily == nullptr) {
+      columnFamily = db.DefaultColumnFamily();
+    }
     for (const auto* name :
          {"acc", "s", "m", "v", "value", "count", "list", "map", "nullable"}) {
-      columnFamilies.emplace(
-          name, reinterpret_cast<int64_t>(db.DefaultColumnFamily()));
+      columnFamilies.emplace(name, reinterpret_cast<int64_t>(columnFamily));
     }
     RocksDBStateBackend taskBackend(
         std::make_shared<const RocksDBKeyedStateBackendParameters>(
@@ -334,7 +330,7 @@ class KeyedStateBackendContractTest : public ::testing::TestWithParam<B>,
             std::unordered_map<std::string, TypePtr>{},
             std::unordered_map<std::string, TypePtr>{},
             std::unordered_map<std::string, TypePtr>{},
-            kMaxParallelism,
+            maxParallelism,
             startKeyGroup,
             numKeyGroups));
     const StateKeySpec spec({0}, {std::move(keyType)});
@@ -1344,36 +1340,117 @@ TEST_F(RocksDBStateContractTest, floatingPointKeysAcrossBatches) {
   EXPECT_EQ(9, state->value(selector.keys()[1], ns));
 }
 
-TEST_F(RocksDBStateContractTest, checkpointInteroperatesWithHeap) {
-  HeapKeyedStateBackend heap(
-      {BIGINT()}, kMaxParallelism, 0, kMaxParallelism, pool());
-  auto rocks = makeBackend();
-  const auto descriptor =
-      ValueStateDescriptor<int64_t>("count", int64Serializer(), pool());
-  auto heapState =
-      heap.getOrCreateValueState<TagNamespace, int64_t>(descriptor);
-  auto rocksState =
-      rocks->getOrCreateValueState<TagNamespace, int64_t>(descriptor);
-  KeySelector heapSelector(heap.keySpace(), {0});
-  KeySelector rocksSelector(rocks->keySpace(), {0});
-  const auto heapKeys = probeKeys(heapSelector, {kCollisionKeyA});
-  heapState->update(heapKeys[0], TagNamespace(1), 7);
-  auto bytes = heap.snapshotBytes();
-  auto corrupt = bytes;
-  corrupt.back() ^= 1;
-  VELOX_ASSERT_THROW(rocks->restoreBytes(corrupt), "CRC-32 mismatch");
-  auto rocksKeys = probeKeys(rocksSelector, {kCollisionKeyA});
-  EXPECT_EQ(std::nullopt, rocksState->value(rocksKeys[0], TagNamespace(1)));
+TEST_F(RocksDBStateContractTest, encodesTwoByteFlinkKeyGroupPrefix) {
+  constexpr uint32_t kParallelism = 1024;
+  auto& db = openRocksDB();
+  auto backend = makeRocksDBBackend(
+      db, "op", 0, kParallelism, BIGINT(), nullptr, kParallelism);
+  auto state = sharedValueState(*backend, "value");
+  KeySelector selector(backend->keySpace(), {0});
+  const auto keys = probeKeys(selector, {kCollisionKeyA, kCollisionKeyB});
+  for (const auto& key : keys) {
+    state->update(key, ns, std::make_shared<int64_t>(7));
+  }
+  std::unique_ptr<rocksdb::Iterator> entries(db.NewIterator({}));
+  entries->SeekToFirst();
+  ASSERT_TRUE(entries->Valid());
+  const auto group = std::min(keys[0].keyGroup(), keys[1].keyGroup());
+  EXPECT_EQ(group >> 8, static_cast<uint8_t>(entries->key()[0]));
+  EXPECT_EQ(group & 0xff, static_cast<uint8_t>(entries->key()[1]));
+}
 
-  rocks->restoreBytes(bytes);
-  rocksKeys = probeKeys(rocksSelector, {kCollisionKeyA});
-  EXPECT_EQ(7, rocksState->value(rocksKeys[0], TagNamespace(1)));
-  rocksState->update(rocksKeys[0], TagNamespace(2), 9);
-  bytes = rocks->snapshotBytes();
-  heap.restoreBytes(bytes);
-  const auto restoredKeys = probeKeys(heapSelector, {kCollisionKeyA});
-  EXPECT_EQ(7, heapState->value(restoredKeys[0], TagNamespace(1)));
-  EXPECT_EQ(9, heapState->value(restoredKeys[0], TagNamespace(2)));
+TEST_F(RocksDBStateContractTest, readsStateFromExternalRocksDBCheckpoint) {
+  auto& db = openRocksDB();
+  rocksdb::ColumnFamilyHandle* handle = nullptr;
+  auto status =
+      db.CreateColumnFamily(rocksdb::ColumnFamilyOptions{}, "managed", &handle);
+  ASSERT_TRUE(status.ok()) << status.ToString();
+  std::unique_ptr<rocksdb::ColumnFamilyHandle> managed(handle);
+  const auto valueDescriptor =
+      ValueStateDescriptor<int64_t>("count", int64Serializer(), pool());
+  const auto listDescriptor =
+      ListStateDescriptor<int64_t>("list", int64Serializer(), pool());
+  const auto mapDescriptor = MapStateDescriptor<int64_t, int64_t>(
+      "map", int64Serializer(), int64Serializer(), pool());
+  SumAggregate sum;
+  auto backend =
+      makeRocksDBBackend(db, "op", 0, kMaxParallelism, BIGINT(), managed.get());
+  KeySelector selector(backend->keySpace(), {0});
+  const auto keys = probeKeys(selector, {kCollisionKeyA});
+  const auto group = keys[0].keyGroup();
+  auto value =
+      backend->getOrCreateValueState<TagNamespace, int64_t>(valueDescriptor);
+  auto list =
+      backend->getOrCreateListState<VoidNamespace, int64_t>(listDescriptor);
+  auto map = backend->getOrCreateMapState<VoidNamespace, int64_t, int64_t>(
+      mapDescriptor);
+  auto agg = aggState(*backend, sum.descriptor(pool(), true));
+  value->update(keys[0], TagNamespace(1), 7);
+  list->add(keys[0], ns, 11);
+  list->add(keys[0], ns, 13);
+  map->put(keys[0], ns, 17, 19);
+  auto* row = agg->row(keys[0], ns);
+  sum.add(row, one(23));
+  agg->writeOperatorColumn(row, 0, 29);
+
+  // The hook commits the staged accumulator before the embedding runtime
+  // takes the RocksDB checkpoint.
+  EXPECT_TRUE(backend->snapshotBytes().empty());
+  std::unique_ptr<rocksdb::Iterator> entries(db.NewIterator({}, managed.get()));
+  entries->SeekToFirst();
+  ASSERT_TRUE(entries->Valid());
+  EXPECT_EQ(group, static_cast<uint8_t>(entries->key()[0]));
+  entries.reset();
+
+  auto directory = exec::test::TempDirectoryPath::create();
+  const auto path = directory->getPath() + "/checkpoint";
+  rocksdb::Checkpoint* rawCheckpoint = nullptr;
+  status = rocksdb::Checkpoint::Create(&db, &rawCheckpoint);
+  ASSERT_TRUE(status.ok()) << status.ToString();
+  std::unique_ptr<rocksdb::Checkpoint> checkpoint(rawCheckpoint);
+  status = checkpoint->CreateCheckpoint(path, 0);
+  ASSERT_TRUE(status.ok()) << status.ToString();
+
+  rocksdb::DB* rawRestoredDB = nullptr;
+  std::vector<rocksdb::ColumnFamilyHandle*> restoredHandles;
+  status = rocksdb::DB::Open(
+      rocksdb::DBOptions{},
+      path,
+      {{rocksdb::kDefaultColumnFamilyName, {}}, {"managed", {}}},
+      &restoredHandles,
+      &rawRestoredDB);
+  ASSERT_TRUE(status.ok()) << status.ToString();
+  std::unique_ptr<rocksdb::DB> restoredDB(rawRestoredDB);
+  std::unique_ptr<rocksdb::ColumnFamilyHandle> restoredDefault(
+      restoredHandles[0]);
+  std::unique_ptr<rocksdb::ColumnFamilyHandle> restoredManaged(
+      restoredHandles[1]);
+  SumAggregate restoredSum;
+  auto restored = makeRocksDBBackend(
+      *restoredDB, "op", group, 1, BIGINT(), restoredManaged.get());
+  auto restoredValue =
+      restored->getOrCreateValueState<TagNamespace, int64_t>(valueDescriptor);
+  auto restoredList =
+      restored->getOrCreateListState<VoidNamespace, int64_t>(listDescriptor);
+  auto restoredMap =
+      restored->getOrCreateMapState<VoidNamespace, int64_t, int64_t>(
+          mapDescriptor);
+  auto restoredAgg = aggState(*restored, restoredSum.descriptor(pool(), true));
+  restored->beginRestore();
+  BufferCheckpointSource foreign("unexpected native checkpoint");
+  VELOX_ASSERT_THROW(restored->restore(foreign), "Flink must restore");
+  restored->completeRestore();
+  KeySelector restoredSelector(restored->keySpace(), {0});
+  const auto restoredKeys = probeKeys(restoredSelector, {kCollisionKeyA});
+  EXPECT_EQ(7, restoredValue->value(restoredKeys[0], TagNamespace(1)));
+  EXPECT_EQ(
+      (std::vector<int64_t>{11, 13}), restoredList->get(restoredKeys[0], ns));
+  EXPECT_EQ(19, restoredMap->get(restoredKeys[0], ns, 17));
+  bool created = true;
+  const auto restoredRows = handles(restoredAgg, restoredKeys, &created);
+  EXPECT_FALSE(created);
+  EXPECT_EQ(23, restoredSum.valueOf(restoredRows[0], pool()));
+  EXPECT_EQ(29, restoredAgg->readOperatorColumn(restoredRows[0], 0));
 }
 
 } // namespace facebook::velox::stateful

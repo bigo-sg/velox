@@ -64,8 +64,7 @@ class RocksDBEntries {
     CheckpointWriter writer(statePrefix_);
     writer.writeBytes(operatorId);
     writer.writeBytes(meta.name);
-    // Gives each group prefix a byte that can be incremented to form an
-    // exclusive upper bound, even if every byte of the group is 0xff.
+    // Trailing delimiter leaves room for an exclusive upper bound in clear().
     writer.writeUInt8(0);
   }
 
@@ -128,52 +127,11 @@ class RocksDBEntries {
     rocksdb::WriteBatch batch;
     for (uint32_t group = startKeyGroup_; group < endKeyGroup_; ++group) {
       auto prefix = groupPrefix(group);
-      auto end = prefixSuccessor(prefix);
+      auto end = prefix;
+      end.back() = 1;
       checkStatus(batch.DeleteRange(&columnFamily_, slice(prefix), slice(end)));
     }
     writeBatch(batch);
-  }
-
-  void snapshotKeyGroup(int32_t keyGroup, CheckpointWriter& writer) const {
-    auto prefix = groupPrefix(keyGroup);
-    auto options = readOptions_;
-    options.total_order_seek = true;
-    options.prefix_same_as_start = false;
-    options.iterate_lower_bound = nullptr;
-    options.iterate_upper_bound = nullptr;
-    auto iterator = std::unique_ptr<rocksdb::Iterator>(
-        db_.NewIterator(options, &columnFamily_));
-    const auto inGroup = [&] {
-      return iterator->Valid() && iterator->key().starts_with(slice(prefix));
-    };
-    int64_t count = 0;
-    for (iterator->Seek(slice(prefix)); inGroup(); iterator->Next()) {
-      ++count;
-    }
-    checkStatus(iterator->status());
-    VELOX_CHECK_LE(count, std::numeric_limits<int32_t>::max());
-    writer.writeInt32(static_cast<int32_t>(count));
-    // The same iterator provides a stable sequence for both passes. Only
-    // the current entry is sent to the sink, even for large key groups.
-    for (iterator->Seek(slice(prefix)); inGroup(); iterator->Next()) {
-      const auto key = iterator->key();
-      CheckpointReader keyReader(
-          key.data() + prefix.size(), key.size() - prefix.size());
-      const auto ns = keyReader.readBytes();
-      const auto serializedKey = keyReader.readBytes();
-      VELOX_CHECK(keyReader.atEnd(), "Invalid encoded RocksDB state key");
-      const auto value = iterator->value();
-      writeEntryFrames(writer, ns, serializedKey, {value.data(), value.size()});
-    }
-    checkStatus(iterator->status());
-  }
-
-  void restoreEntry(int32_t keyGroup, CheckpointReader& reader) {
-    const auto frames = readEntryFrames(reader);
-    const auto key = keySpace_->keySerializer()->deserialize(frames.key);
-    checkEntryKeyGroup(key, keyGroup);
-    auto namespaceValue = nsSerializer_->deserialize(frames.ns);
-    put(*namespaceValue, key, frames.payload);
   }
 
  private:
@@ -186,14 +144,6 @@ class RocksDBEntries {
         status.ok(), "RocksDB state operation failed: {}", status.ToString());
   }
 
-  static std::string prefixSuccessor(std::string prefix) {
-    while (static_cast<uint8_t>(prefix.back()) == 0xff) {
-      prefix.pop_back();
-    }
-    prefix.back() = static_cast<char>(static_cast<uint8_t>(prefix.back()) + 1);
-    return prefix;
-  }
-
   std::string groupPrefix(uint32_t group) const {
     VELOX_CHECK(
         group >= startKeyGroup_ && group < endKeyGroup_,
@@ -201,7 +151,15 @@ class RocksDBEntries {
         group,
         startKeyGroup_,
         endKeyGroup_);
-    return statePrefix_ + littleEndianBytes(group);
+    // Flink's RocksDB snapshots and rescale range operations read the
+    // key group from a one- or two-byte big-endian prefix.
+    std::string prefix;
+    if (keySpace_->maxParallelism() > 128) {
+      prefix.push_back(static_cast<char>(group >> 8));
+    }
+    prefix.push_back(static_cast<char>(group & 0xff));
+    prefix += statePrefix_;
+    return prefix;
   }
 
   std::string makeKey(uint32_t group, std::string_view ns, std::string_view key)
@@ -224,14 +182,29 @@ class RocksDBEntries {
   std::string statePrefix_;
 };
 
-class RocksDBValueStateStorage : public ValueStateStorage {
+template <typename Storage>
+class FlinkManagedRocksDBStorage : public Storage {
+ protected:
+  using Storage::Storage;
+
+  void snapshotKeyGroup(int32_t, CheckpointWriter&) final {
+    VELOX_UNSUPPORTED("Flink snapshots the shared RocksDB instance");
+  }
+
+  void restoreEntry(int32_t, CheckpointReader&) final {
+    VELOX_UNSUPPORTED("Flink restores the shared RocksDB instance");
+  }
+};
+
+class RocksDBValueStateStorage
+    : public FlinkManagedRocksDBStorage<ValueStateStorage> {
  public:
   RocksDBValueStateStorage(
       StateMeta meta,
       RocksDBEntries entries,
       TypeSerializerPtr valueSerializer,
       std::shared_ptr<NamespaceSerializer> nsSerializer)
-      : ValueStateStorage(std::move(nsSerializer)),
+      : FlinkManagedRocksDBStorage<ValueStateStorage>(std::move(nsSerializer)),
         valueSerializer_(std::move(valueSerializer)),
         entries_(std::move(entries)) {
     setMeta(std::move(meta));
@@ -269,15 +242,6 @@ class RocksDBValueStateStorage : public ValueStateStorage {
     entries_.clear();
   }
 
-  // StateStorage:
-  void snapshotKeyGroup(int32_t keyGroupId, CheckpointWriter& writer) override {
-    entries_.snapshotKeyGroup(keyGroupId, writer);
-  }
-
-  void restoreEntry(int32_t keyGroupId, CheckpointReader& reader) override {
-    entries_.restoreEntry(keyGroupId, reader);
-  }
-
  private:
   const TypeSerializerPtr valueSerializer_;
   RocksDBEntries entries_;
@@ -285,7 +249,8 @@ class RocksDBValueStateStorage : public ValueStateStorage {
 
 /// List storage: the payload is the heap list payload (count + framed
 /// elements).
-class RocksDBListStateStorage : public ListStateStorage {
+class RocksDBListStateStorage
+    : public FlinkManagedRocksDBStorage<ListStateStorage> {
  public:
   using List = std::vector<std::shared_ptr<const void>>;
 
@@ -294,7 +259,7 @@ class RocksDBListStateStorage : public ListStateStorage {
       RocksDBEntries entries,
       TypeSerializerPtr elementSerializer,
       std::shared_ptr<NamespaceSerializer> nsSerializer)
-      : ListStateStorage(std::move(nsSerializer)),
+      : FlinkManagedRocksDBStorage<ListStateStorage>(std::move(nsSerializer)),
         elementSerializer_(std::move(elementSerializer)),
         entries_(std::move(entries)) {
     setMeta(std::move(meta));
@@ -324,15 +289,6 @@ class RocksDBListStateStorage : public ListStateStorage {
 
   void clear() override {
     entries_.clear();
-  }
-
-  // StateStorage:
-  void snapshotKeyGroup(int32_t keyGroupId, CheckpointWriter& writer) override {
-    entries_.snapshotKeyGroup(keyGroupId, writer);
-  }
-
-  void restoreEntry(int32_t keyGroupId, CheckpointReader& reader) override {
-    entries_.restoreEntry(keyGroupId, reader);
   }
 
  private:
@@ -372,7 +328,8 @@ class RocksDBListStateStorage : public ListStateStorage {
 
 /// Map storage: the payload is the heap map payload (count + framed UK/UV
 /// pairs, in the UK serializer's order).
-class RocksDBMapStateStorage : public MapStateStorage {
+class RocksDBMapStateStorage
+    : public FlinkManagedRocksDBStorage<MapStateStorage> {
  public:
   using UserKey = std::shared_ptr<const void>;
   using UserValue = std::shared_ptr<const void>;
@@ -395,7 +352,7 @@ class RocksDBMapStateStorage : public MapStateStorage {
       TypeSerializerPtr userKeySerializer,
       TypeSerializerPtr userValueSerializer,
       std::shared_ptr<NamespaceSerializer> nsSerializer)
-      : MapStateStorage(std::move(nsSerializer)),
+      : FlinkManagedRocksDBStorage<MapStateStorage>(std::move(nsSerializer)),
         userKeySerializer_(std::move(userKeySerializer)),
         userValueSerializer_(std::move(userValueSerializer)),
         entries_(std::move(entries)) {
@@ -463,15 +420,6 @@ class RocksDBMapStateStorage : public MapStateStorage {
     entries_.clear();
   }
 
-  // StateStorage:
-  void snapshotKeyGroup(int32_t keyGroupId, CheckpointWriter& writer) override {
-    entries_.snapshotKeyGroup(keyGroupId, writer);
-  }
-
-  void restoreEntry(int32_t keyGroupId, CheckpointReader& reader) override {
-    entries_.restoreEntry(keyGroupId, reader);
-  }
-
  private:
   Map decode(const std::string& payload) const {
     Map map{ErasedLess(userKeySerializer_)};
@@ -509,14 +457,15 @@ class RocksDBMapStateStorage : public MapStateStorage {
   RocksDBEntries entries_;
 };
 
-class RocksDBAggregatingState : public AggregatingState {
+class RocksDBAggregatingState
+    : public FlinkManagedRocksDBStorage<AggregatingState> {
  public:
   RocksDBAggregatingState(
       StateMeta meta,
       RocksDBEntries entries,
       const AggregatingStateDescriptor& descriptor,
       std::shared_ptr<NamespaceSerializer> nsSerializer)
-      : AggregatingState(std::move(nsSerializer)),
+      : FlinkManagedRocksDBStorage<AggregatingState>(std::move(nsSerializer)),
         entries_(std::move(entries)),
         staging_(std::make_unique<exec::RowContainer>(
             // No key columns: keys live in RocksDB and the staging
@@ -640,16 +589,6 @@ class RocksDBAggregatingState : public AggregatingState {
     }
     entries_.writeBatch(batch);
     eraseStagedRows();
-  }
-
-  // StateStorage: the snapshot and restore planes write and read the
-  // RocksDB entries; the backend commits before it walks the states.
-  void snapshotKeyGroup(int32_t keyGroupId, CheckpointWriter& writer) override {
-    entries_.snapshotKeyGroup(keyGroupId, writer);
-  }
-
-  void restoreEntry(int32_t keyGroupId, CheckpointReader& reader) override {
-    entries_.restoreEntry(keyGroupId, reader);
   }
 
  private:

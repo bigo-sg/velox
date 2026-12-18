@@ -81,10 +81,6 @@ class RocksDBKeyedStateBackend : public KeyedStateBackend {
     return registry_;
   }
 
-  uint64_t skippedNonOverlappingStreams() const {
-    return skippedNonOverlappingStreams_;
-  }
-
   void onSnapshot(CheckpointSink& sink) override;
 
   void onRestore(CheckpointSource& source) override;
@@ -128,7 +124,6 @@ class RocksDBKeyedStateBackend : public KeyedStateBackend {
 
   std::shared_ptr<HeapStateKeySpace> keySpace_;
   StateRegistry registry_;
-  uint64_t skippedNonOverlappingStreams_{0};
   const std::string operatorId_;
   const uint32_t maxParallelism_;
   const uint32_t startKeyGroup_;

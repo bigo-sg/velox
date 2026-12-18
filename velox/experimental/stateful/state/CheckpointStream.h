@@ -18,7 +18,6 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
-#include <limits>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -184,7 +183,7 @@ class BufferCheckpointSource : public CheckpointSource {
   size_t offset_{0};
 };
 
-/// Appends the keyed-state checkpoint stream to a buffer or sink. All
+/// Appends the keyed-state checkpoint stream to a std::string. All
 /// integers and length prefixes are little-endian; variable-length
 /// components are length-prefixed. The int32 placeholder / patch pair
 /// serves the count-before-entries framing of a state block: the count
@@ -192,17 +191,14 @@ class BufferCheckpointSource : public CheckpointSource {
 /// afterwards, as in Flink's snapshot writers.
 class CheckpointWriter {
  public:
-  explicit CheckpointWriter(std::string& out) : out_(&out) {}
-
-  explicit CheckpointWriter(CheckpointSink& sink) : sink_(&sink) {}
+  explicit CheckpointWriter(std::string& out) : out_(out) {}
 
   void writeUInt8(uint8_t value) {
-    const auto byte = static_cast<char>(value);
-    append(std::string_view(&byte, 1));
+    out_.push_back(static_cast<char>(value));
   }
 
   void writeUInt32(uint32_t value) {
-    append(littleEndianBytes(value));
+    out_.append(littleEndianBytes(value));
   }
 
   void writeInt32(int32_t value) {
@@ -211,38 +207,24 @@ class CheckpointWriter {
 
   /// Appends a length-prefixed byte component.
   void writeBytes(std::string_view bytes) {
-    VELOX_CHECK_LE(bytes.size(), std::numeric_limits<uint32_t>::max());
     writeUInt32(static_cast<uint32_t>(bytes.size()));
-    if (!bytes.empty()) {
-      append(bytes);
-    }
+    out_.append(bytes.data(), bytes.size());
   }
 
   /// Appends an int32 placeholder and returns its position for patchInt32().
   size_t writeInt32Placeholder() {
-    VELOX_CHECK_NOT_NULL(out_, "A streaming checkpoint cannot be patched");
-    const size_t position = out_->size();
+    const size_t position = out_.size();
     writeInt32(0);
     return position;
   }
 
   void patchInt32(size_t position, int32_t value) {
-    VELOX_CHECK_NOT_NULL(out_, "A streaming checkpoint cannot be patched");
     const auto encoded = littleEndianBytes(static_cast<uint32_t>(value));
-    std::memcpy(out_->data() + position, encoded.data(), encoded.size());
+    std::memcpy(out_.data() + position, encoded.data(), encoded.size());
   }
 
  private:
-  void append(std::string_view bytes) {
-    if (out_ != nullptr) {
-      out_->append(bytes);
-    } else {
-      sink_->append(bytes);
-    }
-  }
-
-  std::string* out_{nullptr};
-  CheckpointSink* sink_{nullptr};
+  std::string& out_;
 };
 
 /// Reads back what CheckpointWriter wrote. Every read is bounds-checked.
