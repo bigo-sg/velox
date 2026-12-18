@@ -1589,9 +1589,7 @@ TEST_F(StateBackendTest, createKeyedStateBackendBuildsHeapBackend) {
   EXPECT_NE(keys[0].handle(), keys[1].handle());
 }
 
-// A backendType with no engine behind it fails at the entry, at operator
-// initialization, instead of silently producing a heap backend.
-TEST_F(StateBackendTest, createKeyedStateBackendRejectsRocksdb) {
+TEST_F(StateBackendTest, createRocksDBBackendRejectsMissingDB) {
   const StateKeySpec spec(
       std::vector<column_index_t>{0}, std::vector<TypePtr>{BIGINT()});
   RocksDBStateBackend taskBackend(
@@ -1609,8 +1607,9 @@ TEST_F(StateBackendTest, createKeyedStateBackendRejectsRocksdb) {
           std::unordered_map<std::string, TypePtr>{},
           std::unordered_map<std::string, TypePtr>{}));
 
-  EXPECT_THROW(
-      taskBackend.createKeyedStateBackend(spec, pool()), VeloxUserError);
+  VELOX_ASSERT_THROW(
+      taskBackend.createKeyedStateBackend(spec, pool()),
+      "Failed to convert rocksdb native handle");
 }
 
 // Global state (an empty key set) lives on key group 0: a subtask whose

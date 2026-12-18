@@ -25,6 +25,7 @@
 #include "velox/experimental/stateful/TypeSerializer.h"
 #include "velox/experimental/stateful/state/CheckpointStream.h"
 #include "velox/experimental/stateful/state/KeyedStateBackend.h"
+#include "velox/experimental/stateful/state/KeyedStateCheckpoint.h"
 #include "velox/experimental/stateful/state/StateRegistry.h"
 #include "velox/experimental/stateful/state/heap/HeapAggregatingState.h"
 #include "velox/experimental/stateful/state/heap/HeapStateKeySpace.h"
@@ -294,31 +295,16 @@ class HeapKeyedStateBackend : public KeyedStateBackend {
     // and dead key rows do not cross the checkpoint barrier.
     commit();
     reclaim();
-    const auto states = registry_.statesByName();
     std::string bytes;
     CheckpointWriter writer(bytes);
-    CheckpointHeader header;
-    header.flags = kCheckpointFlagLittleEndian | kCheckpointFlagCrcTrailer;
-    header.maxParallelism = maxParallelism_;
-    header.startKeyGroup = startKeyGroup_;
-    header.numKeyGroups = numKeyGroups_;
-    writeCheckpointHeader(writer, header);
-    writer.writeBytes(keySerializer_->schemaId());
-    writer.writeUInt32(static_cast<uint32_t>(states.size()));
-    for (const auto& state : states) {
-      writer.writeBytes(state->metadata().name);
-      writer.writeBytes(state->metadata().namespaceType.schemaId);
-      writer.writeBytes(state->metadata().valueSchemaId);
-    }
-    for (uint32_t keyGroup = startKeyGroup_;
-         keyGroup < startKeyGroup_ + numKeyGroups_;
-         ++keyGroup) {
-      writer.writeUInt32(keyGroup);
-      for (const auto& state : states) {
-        writer.writeBytes(state->metadata().name);
-        state->snapshotKeyGroup(static_cast<int32_t>(keyGroup), writer);
-      }
-    }
+    writeKeyedStateCheckpointBody(
+        writer,
+        {kCheckpointFlagLittleEndian | kCheckpointFlagCrcTrailer,
+         maxParallelism_,
+         startKeyGroup_,
+         numKeyGroups_},
+        keySerializer_->schemaId(),
+        registry_);
     writer.writeUInt32(checkpointCrc32(bytes));
     sink.append(bytes);
   }
@@ -351,7 +337,14 @@ class HeapKeyedStateBackend : public KeyedStateBackend {
       }
       bytes.append(chunk.data(), chunk.size());
     }
-    restoreStream(bytes);
+    if (!restoreKeyedStateCheckpoint(
+            bytes,
+            {0, maxParallelism_, startKeyGroup_, numKeyGroups_},
+            keySerializer_->schemaId(),
+            registry_,
+            [] {})) {
+      ++skippedNonOverlappingStreams_;
+    }
   }
 
   /// Releases the registry and the heap key space. Idempotent through close();
@@ -370,128 +363,6 @@ class HeapKeyedStateBackend : public KeyedStateBackend {
  private:
   /// Chunk size restore() drains the source with.
   static constexpr size_t kRestoreChunkBytes = 4096;
-
-  /// Parses the checkpoint stream drained by onRestore(); the heap
-  /// materializes the stream first, so parsing works on one buffer.
-  void restoreStream(const std::string& bytes) {
-    CheckpointReader headerReader(bytes.data(), bytes.size());
-    const auto header = readCheckpointHeader(headerReader);
-    size_t bodySize = bytes.size();
-    if ((header.flags & kCheckpointFlagCrcTrailer) != 0) {
-      VELOX_CHECK_GE(
-          bytes.size(),
-          kCheckpointHeaderSize + sizeof(uint32_t),
-          "Corrupt checkpoint: too short for the announced CRC trailer");
-      bodySize = bytes.size() - sizeof(uint32_t);
-      VELOX_CHECK_EQ(
-          littleEndianValue<uint32_t>(
-              std::string_view(bytes.data() + bodySize, sizeof(uint32_t))),
-          checkpointCrc32(std::string_view(bytes.data(), bodySize)),
-          "Corrupt checkpoint: CRC-32 mismatch");
-    }
-    CheckpointReader reader(bytes.data(), bodySize);
-    readCheckpointHeader(reader);
-    VELOX_CHECK_EQ(
-        header.maxParallelism,
-        maxParallelism_,
-        "Checkpoint maxParallelism {} does not match this backend's {}; maxParallelism defines the key-group space and must not change",
-        header.maxParallelism,
-        maxParallelism_);
-    VELOX_CHECK_GT(
-        header.numKeyGroups,
-        0,
-        "Corrupt checkpoint: non-positive key-group count");
-    VELOX_CHECK(
-        static_cast<uint64_t>(header.startKeyGroup) + header.numKeyGroups <=
-            header.maxParallelism,
-        "Corrupt checkpoint: key-group range [{},{}) exceeds maxParallelism {}",
-        header.startKeyGroup,
-        header.startKeyGroup + header.numKeyGroups,
-        header.maxParallelism);
-    // A stream that covers none of this backend's key groups is skipped,
-    // not rejected: on rescale the embedding layer hands every subtask the
-    // records of all old subtasks, and each backend picks its own key
-    // groups out of the overlapping ones, so a disjoint stream is the
-    // normal case. Decided after the header and CRC checks and before the
-    // schema table, so a corrupt header still fails and no state of this
-    // backend is touched; counted for tests and operators.
-    const uint64_t streamEndKeyGroup =
-        static_cast<uint64_t>(header.startKeyGroup) + header.numKeyGroups;
-    const uint64_t myStartKeyGroup = static_cast<uint64_t>(startKeyGroup_);
-    const uint64_t myEndKeyGroup =
-        static_cast<uint64_t>(startKeyGroup_) + numKeyGroups_;
-    if (header.startKeyGroup >= myEndKeyGroup ||
-        streamEndKeyGroup <= myStartKeyGroup) {
-      ++skippedNonOverlappingStreams_;
-      LOG(INFO) << "Skipped a keyed checkpoint stream whose key-group range ["
-                << header.startKeyGroup << "," << streamEndKeyGroup
-                << ") does not overlap this backend's [" << myStartKeyGroup
-                << "," << myEndKeyGroup << ")";
-      return;
-    }
-    const auto keySchemaId = reader.readBytes();
-    VELOX_CHECK_EQ(
-        keySchemaId,
-        keySerializer_->schemaId(),
-        "Checkpoint key schema does not match this backend's key serializer");
-    const auto stateCount = reader.readUInt32();
-    std::vector<std::string> stateIds;
-    std::vector<std::shared_ptr<StateStorage>> statesById;
-    stateIds.reserve(stateCount);
-    statesById.reserve(stateCount);
-    for (uint32_t id = 0; id < stateCount; ++id) {
-      // One bounded copy per state (schema table only): the registry lookup
-      // needs an owning key, and the group blocks re-match the ids below.
-      const std::string stateId(reader.readBytes());
-      const auto nsSchemaId = reader.readBytes();
-      const auto valueSchemaId = reader.readBytes();
-      auto state = registry_.find(stateId);
-      VELOX_CHECK(
-          state != nullptr,
-          "Checkpoint contains state '{}' which is not registered; states must be registered before restore",
-          stateId);
-      VELOX_CHECK_EQ(
-          state->metadata().namespaceType.schemaId,
-          nsSchemaId,
-          "Namespace schema of state '{}' changed since the checkpoint",
-          stateId);
-      VELOX_CHECK_EQ(
-          state->metadata().valueSchemaId,
-          valueSchemaId,
-          "Value schema of state '{}' changed since the checkpoint",
-          stateId);
-      stateIds.push_back(stateId);
-      statesById.push_back(std::move(state));
-    }
-    // The stream overlaps this backend's range: this backend picks its own
-    // key groups out of it and skips the rest (rescale restore).
-    for (uint64_t keyGroup = header.startKeyGroup; keyGroup < streamEndKeyGroup;
-         ++keyGroup) {
-      VELOX_CHECK_EQ(
-          reader.readUInt32(),
-          keyGroup,
-          "Corrupt checkpoint: key groups are not ascending");
-      const bool mine = keyGroup >= myStartKeyGroup && keyGroup < myEndKeyGroup;
-      for (uint32_t id = 0; id < stateCount; ++id) {
-        VELOX_CHECK_EQ(
-            reader.readBytes(),
-            stateIds[id],
-            "Corrupt checkpoint: state blocks out of schema-table order");
-        const auto entryCount = reader.readInt32();
-        VELOX_CHECK_GE(
-            entryCount, 0, "Corrupt checkpoint: negative entry count");
-        for (int32_t i = 0; i < entryCount; ++i) {
-          if (mine) {
-            statesById[id]->restoreEntry(
-                static_cast<int32_t>(keyGroup), reader);
-          } else {
-            readEntryFrames(reader);
-          }
-        }
-      }
-    }
-    VELOX_CHECK(reader.atEnd(), "Corrupt checkpoint: trailing bytes");
-  }
 
   // Declared before the members seeded from it: the table is the single
   // owner of the key container, the probe machinery and the serializer.

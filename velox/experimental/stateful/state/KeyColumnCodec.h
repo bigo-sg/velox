@@ -15,10 +15,12 @@
  */
 #pragma once
 
+#include <cmath>
 #include <cstdint>
 #include <limits>
 #include <memory>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 #include "velox/common/base/Exceptions.h"
@@ -180,8 +182,17 @@ class KeyColumnCodec {
     }
     auto serializer =
         std::static_pointer_cast<TypeSerializer<D>>(columnSerializers_[column]);
-    return std::string(1, static_cast<char>(1)) +
-        serializer->serialize(flat->valueAt(row));
+    auto value = flat->valueAt(row);
+    if constexpr (std::is_floating_point_v<D>) {
+      // Persisted key bytes must follow the grouping equality rules when a
+      // later batch probes an equivalent key with a different bit pattern.
+      if (value == 0) {
+        value = 0;
+      } else if (std::isnan(value)) {
+        value = std::numeric_limits<D>::quiet_NaN();
+      }
+    }
+    return std::string(1, static_cast<char>(1)) + serializer->serialize(value);
   }
 
   /// Writes key column 'column' decoded from 'bytes' into row 'row' of
