@@ -19,7 +19,6 @@
 #include <limits>
 #include <map>
 #include <memory>
-#include <mutex>
 #include <optional>
 #include <sstream>
 #include <string>
@@ -67,9 +66,10 @@ class RocksDBEntries {
     CheckpointWriter writer(statePrefix_);
     writer.writeBytes(operatorId);
     writer.writeBytes(meta.name);
-    // Keep old whole-map records in a separate range from map entries.
+    // Map entries include a user key after the key and namespace.
     writer.writeUInt8(
-        meta.stateKind == StateKind::MAP ? kMapEntryFormat : kOriginalFormat);
+        meta.stateKind == StateKind::MAP ? kMapEntryFormat
+                                        : kKeyNamespaceFormat);
   }
 
   std::string id(const Namespace& ns, const StateKeyHandle& key) const {
@@ -161,31 +161,6 @@ class RocksDBEntries {
     checkStatus(iter->status());
   }
 
-  template <typename AddMapEntries>
-  void migrateLegacyMaps(const AddMapEntries& addMapEntries) {
-    static std::mutex migrationMutex;
-    for (uint32_t group = startKeyGroup_; group < endKeyGroup_; ++group) {
-      const auto prefix = groupPrefix(group);
-      auto legacyPrefix = prefix;
-      legacyPrefix.back() = kOriginalFormat;
-      forEachWithPrefix(legacyPrefix, [&](std::string_view legacyId, auto) {
-        // Another backend sharing this DB may already have migrated this map
-        // after the iterator was created. Recheck before writing its entries.
-        std::lock_guard lock(migrationMutex);
-        const auto payload = findById(legacyId);
-        if (!payload) {
-          return;
-        }
-        auto mapId = prefix;
-        mapId.append(legacyId.substr(legacyPrefix.size()));
-        rocksdb::WriteBatch batch;
-        addMapEntries(batch, mapId, *payload);
-        checkStatus(batch.Delete(&columnFamily_, slice(legacyId)));
-        writeBatch(batch);
-      });
-    }
-  }
-
   void clear() {
     // A database or column family can be shared. Limit deletion to the
     // registered key-group range of this state.
@@ -200,7 +175,7 @@ class RocksDBEntries {
   }
 
  private:
-  static constexpr uint8_t kOriginalFormat = 0;
+  static constexpr uint8_t kKeyNamespaceFormat = 0;
   static constexpr uint8_t kMapEntryFormat = 1;
 
   static rocksdb::Slice slice(std::string_view bytes) {
@@ -432,12 +407,6 @@ class RocksDBMapStateStorage
         userValueSerializer_(std::move(userValueSerializer)),
         entries_(std::move(entries)) {
     setMeta(std::move(meta));
-    entries_.migrateLegacyMaps(
-        [&](rocksdb::WriteBatch& batch,
-            const std::string& mapId,
-            std::string_view payload) {
-          addLegacyEntries(batch, mapId, payload);
-        });
   }
 
   std::optional<UserValue> get(
@@ -505,7 +474,7 @@ class RocksDBMapStateStorage
   }
 
   std::string serializeUserKey(const UserKey& userKey) const {
-    // The previous ordered map treated positive and negative zero as equal.
+    // Match the heap map's equality for signed zero.
     const auto type = userKeySerializer_->runtimeType();
     if (type == typeid(float) && restoreTypeRef<float>(userKey) == 0) {
       static const auto zero = eraseType(0.0f);
@@ -516,26 +485,6 @@ class RocksDBMapStateStorage
       return userKeySerializer_->serializeTypeErased(zero);
     }
     return userKeySerializer_->serializeTypeErased(userKey);
-  }
-
-  void addLegacyEntries(
-      rocksdb::WriteBatch& batch,
-      const std::string& mapId,
-      std::string_view payload) {
-    if (payload.empty()) {
-      return;
-    }
-    CheckpointReader reader(payload.data(), payload.size());
-    const auto size = reader.readInt32();
-    VELOX_CHECK_GE(size, 0, "Corrupt RocksDB map: negative size {}", size);
-    for (int32_t i = 0; i < size; ++i) {
-      const auto key =
-          userKeySerializer_->deserializeTypeErased(reader.readBytes());
-      entries_.addToBatch(
-          batch, mapId + serializeUserKey(key), reader.readBytes());
-    }
-    VELOX_CHECK(
-        reader.atEnd(), "Corrupt RocksDB map: trailing bytes in a map payload");
   }
 
   const TypeSerializerPtr userKeySerializer_;
