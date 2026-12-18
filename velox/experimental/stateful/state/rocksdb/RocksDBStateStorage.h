@@ -31,7 +31,7 @@
 #include "velox/exec/Aggregate.h"
 #include "velox/exec/RowContainer.h"
 #include "velox/experimental/stateful/state/State.h"
-#include "velox/experimental/stateful/state/heap/HeapStateKeySpace.h"
+#include "velox/experimental/stateful/state/rocksdb/RocksDBStateKeySpace.h"
 #include "velox/serializers/PrestoSerializer.h"
 
 namespace facebook::velox::stateful {
@@ -48,7 +48,7 @@ class RocksDBEntries {
       const rocksdb::WriteOptions& writeOptions,
       std::string_view operatorId,
       const StateMeta& meta,
-      std::shared_ptr<HeapStateKeySpace> keySpace,
+      std::shared_ptr<RocksDBStateKeySpace> keySpace,
       std::shared_ptr<NamespaceSerializer> nsSerializer,
       uint32_t startKeyGroup,
       uint32_t numKeyGroups)
@@ -69,13 +69,8 @@ class RocksDBEntries {
   }
 
   std::string id(const Namespace& ns, const StateKeyHandle& key) const {
-    VELOX_CHECK(
-        key.ops() == keySpace_->ops() && !key.empty(),
-        "RocksDB state received a key from another key space");
-    return makeKey(
-        key.keyGroup(),
-        nsSerializer_->serialize(ns),
-        keySpace_->keySerializer()->serialize(key));
+    const auto bytes = keySpace_->keyBytes(key);
+    return makeKey(key.keyGroup(), nsSerializer_->serialize(ns), bytes);
   }
 
   std::optional<std::string> find(
@@ -175,7 +170,7 @@ class RocksDBEntries {
   rocksdb::ColumnFamilyHandle& columnFamily_;
   const rocksdb::ReadOptions readOptions_;
   const rocksdb::WriteOptions writeOptions_;
-  std::shared_ptr<HeapStateKeySpace> keySpace_;
+  std::shared_ptr<RocksDBStateKeySpace> keySpace_;
   std::shared_ptr<NamespaceSerializer> nsSerializer_;
   const uint32_t startKeyGroup_;
   const uint32_t endKeyGroup_;

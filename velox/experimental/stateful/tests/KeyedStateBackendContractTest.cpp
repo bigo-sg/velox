@@ -57,6 +57,7 @@
 #include "velox/experimental/stateful/state/heap/HeapKeyedStateBackend.h"
 #include "velox/experimental/stateful/state/rocksdb/RocksDBKeyedStateBackend.h"
 #include "velox/experimental/stateful/state/rocksdb/RocksDBStateBackend.h"
+#include "velox/experimental/stateful/state/rocksdb/RocksDBStateKeySpace.h"
 #include "velox/experimental/stateful/tests/ByteKeyedStateBackend.h"
 #include "velox/functions/prestosql/aggregates/RegisterAggregateFunctions.h"
 #include "velox/type/Type.h"
@@ -1276,6 +1277,74 @@ TYPED_TEST(KeyedStateBackendContractTest, mapStateRoundTrips) {
 using RocksDBStateContractTest =
     KeyedStateBackendContractTest<RocksDBKeyedStateBackend>;
 
+TEST_F(RocksDBStateContractTest, probesEncodedKeysIndependentlyPerSelector) {
+  const std::vector<TypePtr> types{BIGINT(), VARCHAR()};
+  RocksDBStateKeySpace rocks(types, kMaxParallelism, pool());
+  HeapKeyedStateBackend heap(
+      types, kMaxParallelism, 0, kMaxParallelism, pool());
+  const std::string label = "a non-inline key column";
+  auto input = makeRowVector(
+      {wrapInDictionary(
+           makeIndices(std::vector<vector_size_t>{2, 0, 1, 0}),
+           makeNullableFlatVector<int64_t>(
+               {kCollisionKeyA, kCollisionKeyB, std::nullopt})),
+       makeConstant(variant(label), 4)});
+  KeySelector rocksSelector(rocks, {0, 1});
+  KeySelector heapSelector(heap.keySpace(), {0, 1});
+  rocksSelector.probe(input);
+  heapSelector.probe(input);
+  EXPECT_EQ(3, rocksSelector.distinctKeys().size());
+  EXPECT_EQ(rocksSelector.distinctOf()[1], rocksSelector.distinctOf()[3]);
+  EXPECT_NE(rocksSelector.distinctOf()[1], rocksSelector.distinctOf()[2]);
+  const auto keys = rocksSelector.keys();
+  const auto serializer = rocks.keySerializer();
+  const auto expectedSerializer = heap.keySpace().keySerializer();
+  for (size_t i = 0; i < keys.size(); ++i) {
+    EXPECT_EQ(heapSelector.keys()[i].hash(), keys[i].hash());
+    EXPECT_EQ(heapSelector.keys()[i].keyGroup(), keys[i].keyGroup());
+    EXPECT_EQ(
+        expectedSerializer->serialize(heapSelector.keys()[i]),
+        serializer->serialize(keys[i]));
+  }
+
+  KeySelector other(rocks, {0, 1});
+  other.probe(makeRowVector(
+      {makeFlatVector<int64_t>({kCollisionKeyB, kCollisionKeyA}),
+       makeConstant(variant(label), 2)}));
+  EXPECT_EQ(keys[1], other.keys()[1]);
+  const auto roundTripped =
+      serializer->deserialize(serializer->serialize(keys[1]));
+  EXPECT_EQ(keys[1], roundTripped);
+  EXPECT_EQ(keys[1].keyGroup(), roundTripped.keyGroup());
+
+  const std::vector<vector_size_t> rows{2, 0, -1, 1};
+  auto result = BaseVector::create(BIGINT(), rows.size() + 1, pool());
+  rocks.extractKeyColumn(keys, {rows.data(), rows.size()}, 0, 1, result);
+  EXPECT_EQ(kCollisionKeyB, result->asFlatVector<int64_t>()->valueAt(1));
+  EXPECT_TRUE(result->isNullAt(2));
+  EXPECT_TRUE(result->isNullAt(3));
+  EXPECT_EQ(kCollisionKeyA, result->asFlatVector<int64_t>()->valueAt(4));
+  auto strings = BaseVector::create(VARCHAR(), rows.size(), pool());
+  rocks.extractKeyColumn(keys, {rows.data(), rows.size()}, 1, 0, strings);
+  EXPECT_EQ(StringView(label), strings->asFlatVector<StringView>()->valueAt(0));
+  EXPECT_TRUE(strings->isNullAt(2));
+}
+
+TEST_F(RocksDBStateContractTest, globalKeyUsesGroupZero) {
+  RocksDBStateKeySpace rocks({}, kMaxParallelism, pool());
+  ProbeResult probe;
+  rocks.probe(3, {}, probe);
+  ASSERT_EQ(1, probe.distinctKeys.size());
+  EXPECT_EQ((std::vector<vector_size_t>{0, 0, 0}), probe.distinctOf);
+  const auto key = probe.distinctKeys.front();
+  EXPECT_FALSE(key.empty());
+  EXPECT_EQ(0, key.keyGroup());
+  EXPECT_TRUE(rocks.keyBytes(key).empty());
+  EXPECT_EQ(key, rocks.keySerializer()->deserialize(""));
+  rocks.probe(0, {}, probe);
+  EXPECT_TRUE(probe.distinctKeys.empty());
+}
+
 TEST_F(RocksDBStateContractTest, sharedColumnFamilyAndKeyGroupIsolation) {
   auto& db = openRocksDB();
   auto backend = makeRocksDBBackend(db, "op");
@@ -1392,6 +1461,7 @@ TEST_F(RocksDBStateContractTest, readsStateFromExternalRocksDBCheckpoint) {
   auto* row = agg->row(keys[0], ns);
   sum.add(row, one(23));
   agg->writeOperatorColumn(row, 0, 29);
+  probeKeys(selector, {kCollisionKeyB});
 
   // The hook commits the staged accumulator before the embedding runtime
   // takes the RocksDB checkpoint.

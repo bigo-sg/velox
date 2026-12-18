@@ -25,9 +25,9 @@
 
 namespace facebook::velox::stateful {
 
-class HeapStateKeySpace;
 class RocksDBEntries;
 class RocksDBKeyedStateBackendParameters;
+class RocksDBStateKeySpace;
 
 /// Stores serialized state entries by operator, state name and key group.
 /// The task's RocksDB instance and column-family handles are borrowed.
@@ -122,7 +122,7 @@ class RocksDBKeyedStateBackend : public KeyedStateBackend {
       const StateMeta& meta,
       const std::shared_ptr<NamespaceSerializer>& nsSerializer);
 
-  std::shared_ptr<HeapStateKeySpace> keySpace_;
+  std::shared_ptr<RocksDBStateKeySpace> keySpace_;
   StateRegistry registry_;
   const std::string operatorId_;
   const uint32_t maxParallelism_;

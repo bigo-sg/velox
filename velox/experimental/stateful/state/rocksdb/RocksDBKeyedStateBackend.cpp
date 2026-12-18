@@ -23,6 +23,7 @@
 #include "velox/experimental/stateful/state/heap/HeapAggregatingState.h"
 #include "velox/experimental/stateful/state/rocksdb/RocksDBState.h"
 #include "velox/experimental/stateful/state/rocksdb/RocksDBStateBackend.h"
+#include "velox/experimental/stateful/state/rocksdb/RocksDBStateKeySpace.h"
 #include "velox/experimental/stateful/state/rocksdb/RocksDBStateStorage.h"
 #include "velox/type/Type.h"
 #include "velox/vector/ComplexVector.h"
@@ -33,7 +34,7 @@ RocksDBKeyedStateBackend::RocksDBKeyedStateBackend(
     const std::vector<TypePtr>& keyTypes,
     const RocksDBKeyedStateBackendParameters& parameters,
     memory::MemoryPool* pool)
-    : keySpace_(std::make_shared<HeapStateKeySpace>(
+    : keySpace_(std::make_shared<RocksDBStateKeySpace>(
           keyTypes,
           parameters.getMaxParallelism(),
           pool)),
@@ -329,7 +330,7 @@ void RocksDBKeyedStateBackend::commit() {
 }
 
 void RocksDBKeyedStateBackend::reclaim() {
-  keySpace_->advance();
+  keySpace_->reclaim();
 }
 
 void RocksDBKeyedStateBackend::notifyCheckpointComplete(int64_t checkpointId) {}
