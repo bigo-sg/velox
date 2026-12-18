@@ -652,9 +652,13 @@ class ByteMapStateStorage : public MapStateStorage {
     const auto size = reader.readInt32();
     VELOX_CHECK_GE(size, 0, "Corrupt checkpoint: negative map size {}", size);
     for (int32_t i = 0; i < size; ++i) {
-      map.emplace(
-          userKeySerializer_->deserializeTypeErased(reader.readBytes()),
-          userValueSerializer_->deserializeTypeErased(reader.readBytes()));
+      // Decode sequentially. Function-argument evaluation order is
+      // unspecified, and both deserializers advance the same reader.
+      auto userKey =
+          userKeySerializer_->deserializeTypeErased(reader.readBytes());
+      auto userValue =
+          userValueSerializer_->deserializeTypeErased(reader.readBytes());
+      map.emplace(std::move(userKey), std::move(userValue));
     }
     VELOX_CHECK(
         reader.atEnd(), "Corrupt checkpoint: trailing bytes in a map payload");
