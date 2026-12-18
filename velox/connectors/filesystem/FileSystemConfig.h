@@ -98,7 +98,7 @@ class FileSystemWriteConfig {
   /// Whether Parquet timestamps should be written as INT96 for Hive
   /// compatibility.
   const bool writeInt96AsTimestamp();
-  std::string int96TimestampTimezone(const std::string& sessionTimezone) const;
+  std::string int96TimestampTimezone() const;
   const bool exists(const std::string& configKey) {
     return config_ && config_->valueExists(configKey);
   }

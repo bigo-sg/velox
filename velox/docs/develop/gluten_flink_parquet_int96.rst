@@ -28,19 +28,21 @@ setting.
 Hive INT96 wall times
 ---------------------
 
-Hive's legacy Parquet reader can convert INT96 values from UTC to its reader
-time zone. When the sink is a Hive table and writes INT96, Velox interprets
-its timestamp values as wall times in the Flink session time zone before
-encoding them in UTC. Set ``parquet.write.int96.timestamp.time-zone`` to the
-Hive reader's time zone if it differs from the Flink session time zone. Set
-it to ``UTC`` when input values already represent UTC instants or the
-consumer reads the encoded wall time as-is.
+By default, INT96 keeps the input timestamp values. This matches the Flink
+Hive 3 vectorized reader, which reads the Parquet value as the wall time.
+The Flink SQL session time zone does not choose the file's INT96 convention.
 
-Ordinary filesystem tables that opt in to INT96 preserve their input values
-unless they also set ``parquet.write.int96.timestamp.time-zone``. For example,
-set it to ``Asia/Shanghai`` for wall-time values consumed by a Hive reader
-using that time zone. These settings apply to files written through
-``FileSystemDataSink``.
+For legacy readers that convert INT96 from UTC into a local time zone, set
+``parquet.write.int96.timestamp.time-zone`` to that reader's time zone. Velox
+then interprets input timestamps as wall times in that zone and writes the
+corresponding UTC instants. For example, use ``Asia/Shanghai`` for Hive 2
+readers using that time zone. This setting applies to both Hive tables and
+filesystem tables that opt in to INT96.
+
+INT96 carries no time zone metadata. Use the same reader convention across
+files in a table. Changing either setting affects new files only. Existing
+INT64 files still need to be rewritten if the chosen Hive reader cannot read
+them.
 
 Out of scope (see :doc:`gluten_flink_timestamp_types`)
 -------------------------------------------------------
@@ -54,6 +56,8 @@ Tests
 * ``FileSystemConnectorTest.testWriteConfigInt96Timestamp`` — config defaults and overrides.
 * ``FileSystemConnectorTest.testParquetTimestampInt96WriteReadRoundTrip`` — sink write, INT96 metadata, read-back.
 * ``FileSystemConnectorTest.testParquetTimestampInt64WhenInt96Disabled`` — explicit INT64 path for Hive and the ordinary filesystem default.
-* ``FileSystemConnectorTest.testParquetTimestampInt96HiveTimezone`` — Hive session zone conversion and explicit filesystem opt-in for scalar and nested timestamps.
+* ``FileSystemConnectorTest.testParquetTimestampInt96HiveTimezone`` — default wall-time preservation and explicit legacy conversion for scalar and nested timestamps.
+* ``ColumnWriterTest.Int96NanosOfDayBeforeEpoch`` — Julian day and non-negative nanoseconds of day for negative epoch values.
+* ``TimeZoneMapTest.getTimeZoneID`` — named offsets with a minute component.
 
 See :doc:`gluten_flink_pr128_testing` for example ``ctest`` / binary invocations.

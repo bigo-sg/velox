@@ -43,8 +43,9 @@ Recorded run (maintainer)
 Hive read-back
 --------------
 
-Write a Parquet file through a GFV Hive sink in a non-UTC session time zone.
-Read the file with Hive ``ParquetHiveSerDe`` using the same reader time zone
-and check that a timestamp with a fractional second preserves its wall time.
-When the Flink and Hive time zones differ, repeat with
-``parquet.write.int96.timestamp.time-zone`` set to the Hive reader's time zone.
+Write an INT96 Parquet file through a GFV Hive sink in a non-UTC session time
+zone. With the default settings, check that the Flink Hive 3 vectorized reader
+returns the original wall time. For Hive 2 ``ParquetHiveSerDe``, set
+``parquet.write.int96.timestamp.time-zone`` to the reader's local time zone and
+check that the timestamp preserves its wall time. Include a timestamp before
+1970 with a fractional second, and a fixed-offset zone such as ``GMT+05:30``.

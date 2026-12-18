@@ -126,8 +126,7 @@ const std::unique_ptr<dwio::common::Writer> FileSystemDataSink::createWriter(
     parquetOptions->writeInt96AsTimestamp =
         writeConfig_->writeInt96AsTimestamp();
     if (parquetOptions->writeInt96AsTimestamp) {
-      const auto timezone =
-          writeConfig_->int96TimestampTimezone(queryCtx_->sessionTimezone());
+      const auto timezone = writeConfig_->int96TimestampTimezone();
       if (!timezone.empty()) {
         const auto* zone = tz::locateZone(timezone);
         if (zone->id() != 0) {

@@ -200,6 +200,9 @@ TEST(TimeZoneMapTest, getTimeZoneID) {
   EXPECT_EQ(1140, getTimeZoneID("UT+5"));
   EXPECT_EQ(481, getTimeZoneID("UT-6"));
   EXPECT_EQ(1500, getTimeZoneID("UT+11"));
+  EXPECT_EQ(getTimeZoneID("+05:30"), getTimeZoneID("GMT+05:30"));
+  EXPECT_EQ(getTimeZoneID("-03:30"), getTimeZoneID("UTC-0330"));
+  EXPECT_EQ(getTimeZoneID("+00:30"), getTimeZoneID("UT+00:30"));
 
   // (+/-)XX:MM format.
   EXPECT_EQ(840, getTimeZoneID("-00:01"));
@@ -260,6 +263,7 @@ TEST(TimeZoneMapTest, invalid) {
 
   VELOX_ASSERT_THROW(getTimeZoneID("ETC/05:00"), "Unknown time zone");
   VELOX_ASSERT_THROW(getTimeZoneID("ETC+05:00"), "Unknown time zone");
+  VELOX_ASSERT_THROW(getTimeZoneID("GMT+05:60"), "Unknown time zone");
 
   VELOX_ASSERT_THROW(getTimeZoneID("etc/GMT-15"), "Unknown time zone");
   VELOX_ASSERT_THROW(getTimeZoneID("etc/GMT+ab"), "Unknown time zone");

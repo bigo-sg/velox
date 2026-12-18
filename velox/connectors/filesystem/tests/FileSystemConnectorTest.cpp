@@ -270,7 +270,7 @@ TEST_F(FileSystemConnectorTest, testWriteConfigInt96Timestamp) {
            {FileSystemWriteConfig::kWriteInt96TimestampTimezone,
             "Asia/Shanghai"}});
   EXPECT_FALSE(tableConfig->writeInt96AsTimestamp());
-  EXPECT_EQ(tableConfig->int96TimestampTimezone("UTC"), "Asia/Shanghai");
+  EXPECT_EQ(tableConfig->int96TimestampTimezone(), "Asia/Shanghai");
 }
 
 #ifdef VELOX_ENABLE_PARQUET
@@ -330,7 +330,7 @@ TEST_F(FileSystemConnectorTest, testParquetTimestampInt96HiveTimezone) {
   const RowTypePtr schema =
       ROW({"event_time", "nested"}, {TIMESTAMP(), ARRAY(TIMESTAMP())});
   const Timestamp local(1'709'251'200, 123'000);
-  const Timestamp utc(1'709'222'400, 123'000);
+  const Timestamp utc(1'709'231'400, 123'000);
   const auto makeInput = [&](Timestamp value) {
     return makeRowVector({
         makeFlatVector<Timestamp>({value}),
@@ -340,7 +340,6 @@ TEST_F(FileSystemConnectorTest, testParquetTimestampInt96HiveTimezone) {
     });
   };
   const auto input = makeInput(local);
-  const auto expected = makeInput(utc);
   std::unordered_map<std::string, std::string> tableParams{
       {FileSystemWriteConfig::kPath, dataPath},
       {FileSystemWriteConfig::kFormat, "parquet"},
@@ -349,19 +348,28 @@ TEST_F(FileSystemConnectorTest, testParquetTimestampInt96HiveTimezone) {
 
   const auto hiveFile =
       writeParquetViaDataSink(schema, input, tableParams, "Asia/Shanghai");
-  assertParquetTimestampRoundTrip(hiveFile, schema, expected, memoryPool.get());
+  assertParquetTimestampRoundTrip(hiveFile, schema, input, memoryPool.get());
+
+  tableParams[FileSystemWriteConfig::kPath] = dataPath + "/hive-legacy";
+  tableParams[FileSystemWriteConfig::kWriteInt96TimestampTimezone] =
+      "GMT+05:30";
+  const auto legacyFile =
+      writeParquetViaDataSink(schema, input, tableParams, "Asia/Shanghai");
+  const auto expected = makeInput(utc);
+  assertParquetTimestampRoundTrip(
+      legacyFile, schema, expected, memoryPool.get());
 
   tableParams[FileSystemWriteConfig::kPath] = dataPath + "/filesystem";
   tableParams[FileSystemWriteConfig::kConnector] = "filesystem";
   tableParams[FileSystemWriteConfig::kWriteInt96Timestamp] = "true";
+  tableParams.erase(FileSystemWriteConfig::kWriteInt96TimestampTimezone);
   const auto filesystemFile =
       writeParquetViaDataSink(schema, input, tableParams, "Asia/Shanghai");
   assertParquetTimestampRoundTrip(
       filesystemFile, schema, input, memoryPool.get());
 
   tableParams[FileSystemWriteConfig::kPath] = dataPath + "/hive-compatible";
-  tableParams[FileSystemWriteConfig::kWriteInt96TimestampTimezone] =
-      "Asia/Shanghai";
+  tableParams[FileSystemWriteConfig::kWriteInt96TimestampTimezone] = "+05:30";
   const auto optInFile = writeParquetViaDataSink(schema, input, tableParams);
   assertParquetTimestampRoundTrip(
       optInFile, schema, expected, memoryPool.get());

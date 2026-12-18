@@ -169,12 +169,8 @@ const bool FileSystemWriteConfig::writeInt96AsTimestamp() {
   return isHiveTable() && config_->get<std::string>(kFormat, "") == "parquet";
 }
 
-std::string FileSystemWriteConfig::int96TimestampTimezone(
-    const std::string& sessionTimezone) const {
-  if (auto timezone = config_->get<std::string>(kWriteInt96TimestampTimezone)) {
-    return *timezone;
-  }
-  return isHiveTable() ? sessionTimezone : "";
+std::string FileSystemWriteConfig::int96TimestampTimezone() const {
+  return config_->get<std::string>(kWriteInt96TimestampTimezone, "");
 }
 
 const int32_t FileSystemWriteConfig::getZstdCompressionLevel() {
