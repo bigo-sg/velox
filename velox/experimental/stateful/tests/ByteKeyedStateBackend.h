@@ -45,7 +45,6 @@
 #include "velox/experimental/stateful/state/StateKeyHandle.h"
 #include "velox/experimental/stateful/state/StateKeySpace.h"
 #include "velox/experimental/stateful/state/StateRegistry.h"
-#include "velox/experimental/stateful/state/heap/HeapAggregatingState.h"
 #include "velox/serializers/PrestoSerializer.h"
 #include "velox/type/Type.h"
 #include "velox/vector/BaseVector.h"
@@ -1121,10 +1120,7 @@ class ByteKeyedStateBackend : public KeyedStateBackend {
       const AggregatingStateDescriptor& descriptor,
       std::shared_ptr<NamespaceSerializer> nsSerializer) override {
     return registry_.getOrCreate<AggregatingState>(
-        StateMeta::aggregating(
-            descriptor,
-            *nsSerializer,
-            HeapAggregatingState::valueSchemaIdOf(descriptor)),
+        StateMeta::aggregating(descriptor, *nsSerializer),
         [&](const StateMeta& meta) {
           return std::make_shared<ByteAggregatingState>(
               meta, index_, descriptor, nsSerializer);

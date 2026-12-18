@@ -198,10 +198,7 @@ class HeapKeyedStateBackend : public KeyedStateBackend {
       const AggregatingStateDescriptor& descriptor,
       std::shared_ptr<NamespaceSerializer> nsSerializer) override {
     return registry_.getOrCreate<AggregatingState>(
-        StateMeta::aggregating(
-            descriptor,
-            *nsSerializer,
-            HeapAggregatingState::valueSchemaIdOf(descriptor)),
+        StateMeta::aggregating(descriptor, *nsSerializer),
         [&](const StateMeta&) {
           return std::make_shared<HeapAggregatingState>(
               std::make_shared<StateTable<char*>>(

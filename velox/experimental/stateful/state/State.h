@@ -160,15 +160,14 @@ struct StateMeta {
   }
 
   static StateMeta aggregating(
-      const StateDescriptor& descriptor,
-      const NamespaceSerializer& ns,
-      const std::string& valueSchemaId) {
+      const AggregatingStateDescriptor& descriptor,
+      const NamespaceSerializer& ns) {
     StateMeta meta;
     meta.name = descriptor.name();
     meta.stateKind = StateKind::AGGREGATING;
     meta.namespaceKind = ns.kind();
     meta.namespaceType = TypeMeta{ns.schemaId(), ns.runtimeType()};
-    meta.valueSchemaId = valueSchemaId;
+    meta.valueSchemaId = descriptor.valueSchemaId();
     return meta;
   }
 };

@@ -91,7 +91,6 @@ class HeapAggregatingState : public AggregatingState {
         mergeRow_(descriptor.mergeRow()),
         pool_(descriptor.memoryPool()),
         keySerializer_(std::move(keySerializer)),
-        valueSchemaId_(valueSchemaIdOf(descriptor)),
         operatorColumnInitialValues_(descriptor.operatorColumnInitialValues()) {
     // Wire each aggregate function to its accumulator column: the string
     // allocator and the row offsets are this container's, so addRawInput on
@@ -119,19 +118,7 @@ class HeapAggregatingState : public AggregatingState {
       operatorColumnNullBytes_.push_back(column.nullByte());
       operatorColumnNullMasks_.push_back(column.nullMask());
     }
-    setMeta(StateMeta::aggregating(descriptor, *nsSerializer_, valueSchemaId_));
-  }
-
-  /// The value schema id of an aggregating state: the accumulator spill
-  /// types, then the operator columns' layout, so a stream written with
-  /// another accumulator layout or without the operator columns is
-  /// rejected at restore rather than read into the wrong row layout.
-  /// Public: the backend registers the state's meta with the same id the
-  /// state computes.
-  static std::string valueSchemaIdOf(
-      const AggregatingStateDescriptor& descriptor) {
-    return "presto-agg:" + spillTypesSchema(descriptor.spillTypes()) +
-        descriptor.operatorColumnsSchemaId();
+    setMeta(StateMeta::aggregating(descriptor, *nsSerializer_));
   }
 
   void rows(
@@ -318,7 +305,7 @@ class HeapAggregatingState : public AggregatingState {
   }
 
   std::string valueSchemaId() const {
-    return valueSchemaId_;
+    return metadata().valueSchemaId;
   }
 
  private:
@@ -372,17 +359,6 @@ class HeapAggregatingState : public AggregatingState {
     return payload;
   }
 
-  static std::string spillTypesSchema(const std::vector<TypePtr>& spillTypes) {
-    std::string schema;
-    for (const auto& spillType : spillTypes) {
-      if (!schema.empty()) {
-        schema += ",";
-      }
-      schema += spillType->toString();
-    }
-    return "(" + schema + ")";
-  }
-
   std::shared_ptr<StateTable<char*>> stateTable_;
   NamespaceCloneCache nsCache_;
   std::unique_ptr<exec::RowContainer> valueRows_;
@@ -391,7 +367,6 @@ class HeapAggregatingState : public AggregatingState {
   serializer::presto::PrestoVectorSerde serde_;
   memory::MemoryPool* pool_;
   std::shared_ptr<TypeSerializer<StateKeyHandle>> keySerializer_;
-  const std::string valueSchemaId_;
   // The operator columns: their declared initial values and, per column,
   // the byte offset and null flag inside a value row.
   const std::vector<int64_t> operatorColumnInitialValues_;

@@ -20,7 +20,6 @@
 
 #include "velox/common/memory/MemoryPool.h"
 #include "velox/experimental/stateful/TypeSerializer.h"
-#include "velox/experimental/stateful/state/heap/HeapAggregatingState.h"
 #include "velox/experimental/stateful/state/rocksdb/RocksDBState.h"
 #include "velox/experimental/stateful/state/rocksdb/RocksDBStateBackend.h"
 #include "velox/experimental/stateful/state/rocksdb/RocksDBStateKeySpace.h"
@@ -259,10 +258,7 @@ RocksDBKeyedStateBackend::getOrCreateAggregatingStateStorage(
     const AggregatingStateDescriptor& descriptor,
     std::shared_ptr<NamespaceSerializer> nsSerializer) {
   return registry_.getOrCreate<AggregatingState>(
-      StateMeta::aggregating(
-          descriptor,
-          *nsSerializer,
-          HeapAggregatingState::valueSchemaIdOf(descriptor)),
+      StateMeta::aggregating(descriptor, *nsSerializer),
       [&](const StateMeta& meta) {
         return std::make_shared<RocksDBAggregatingState>(
             meta, makeEntries(meta, nsSerializer), descriptor, nsSerializer);

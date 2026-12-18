@@ -174,6 +174,19 @@ class AggregatingStateDescriptor : public StateDescriptor {
     return operatorColumnInitialValues_;
   }
 
+  /// Identifies the serialized value layout by accumulator spill types and
+  /// operator columns, both in descriptor order.
+  std::string valueSchemaId() const {
+    std::string spillSchema;
+    for (const auto& spillType : spillTypes()) {
+      if (!spillSchema.empty()) {
+        spillSchema += ",";
+      }
+      spillSchema += spillType->toString();
+    }
+    return "presto-agg:(" + spillSchema + ")" + operatorColumnsSchemaId();
+  }
+
   /// The operator columns' part of the state's value schema id: empty when
   /// none are declared, else "+dependent:" and the column types in order,
   /// so a stream written without them (or with another layout) is rejected

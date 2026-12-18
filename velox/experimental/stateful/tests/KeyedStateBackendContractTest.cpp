@@ -771,6 +771,9 @@ TYPED_TEST(
   const auto keysA =
       this->probeKeys(selectorA, {kCollisionKeyA, kCollisionKeyB});
   auto stateA = this->aggState(*backendA, sumA.descriptor(this->pool(), true));
+  EXPECT_EQ(
+      "presto-agg:(BIGINT)+dependent:BIGINT",
+      backendA->registry().find("acc")->metadata().valueSchemaId);
   ASSERT_EQ(1, stateA->numOperatorColumns());
   const auto rowsA = this->handles(stateA, keysA);
   EXPECT_EQ(kOperatorColumnInitial, stateA->readOperatorColumn(rowsA[0], 0));
