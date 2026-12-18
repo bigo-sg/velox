@@ -27,6 +27,8 @@
 #include "velox/dwio/common/Options.h"
 #include "velox/dwio/parquet/writer/Writer.h"
 #include "velox/exec/OperatorUtils.h"
+#include "velox/external/tzdb/exception.h"
+#include "velox/type/tz/TimeZoneMap.h"
 
 namespace facebook::velox::connector::filesystem {
 #define WRITER_NON_RECLAIMABLE_SECTION_GUARD(index)       \
@@ -795,8 +797,9 @@ std::vector<std::string> FileSystemDataSink::commit(int64_t checkpointId) {
         if (trigger == "partition-time") {
           const int64_t partitionTimestamp =
               extractTimestampFromPartitionName(partitionName.value());
+          // Flink: watermark > partitionTime + delay (strict), in millis.
           readyToCommitPartition =
-              watermark_ >= partitionTimestamp * 1000 + commitDelayMillis;
+              watermark_ > partitionTimestamp + commitDelayMillis;
         } else if (trigger == "process-time") {
           const auto it = partitionCreateTimeMs_.find(partitionName.value());
           VELOX_CHECK(
@@ -968,20 +971,52 @@ const int64_t FileSystemDataSink::extractTimestampFromPartitionName(
                 status.message());
           });
 
-  // When enabled, interpret the extracted pattern in session timezone before
-  // converting to UTC epoch seconds for watermark comparison.
-  const tz::TimeZone* sessionTimeZone = nullptr;
-  if (queryCtx_->adjustTimestampToTimezone() &&
-      !queryCtx_->sessionTimezone().empty()) {
-    sessionTimeZone = tz::locateZone(queryCtx_->sessionTimezone());
+  // The extracted pattern is a wall clock; resolve it against the partition
+  // commit time zone (sink.partition-commit.watermark-time-zone, Flink's
+  // sink.partition-commit.watermark-time-zone) before comparing with the
+  // watermark. This zone is deliberately independent of
+  // adjust_timestamp_to_session_timezone: that presto flag governs the
+  // wall-as-UTC storage convention of the no-timezone TIMESTAMP, while a
+  // partition-time trigger always needs a zone to turn the partition's wall
+  // clock into an instant. Falls back to the session timezone, then UTC.
+  const auto commitZoneName =
+      writeConfig_->getPartitionCommitWatermarkTimeZone();
+  const tz::TimeZone* commitTimeZone = nullptr;
+  if (!commitZoneName.empty()) {
+    commitTimeZone = tz::locateZone(commitZoneName);
+  } else if (!queryCtx_->sessionTimezone().empty()) {
+    commitTimeZone = tz::locateZone(queryCtx_->sessionTimezone());
   }
-  if (sessionTimeZone != nullptr) {
-    timestamp = util::fromParsedTimestampWithTimeZone(
-        util::ParsedTimestampWithTimeZone{timestamp, nullptr, std::nullopt},
-        sessionTimeZone);
+  if (commitTimeZone != nullptr) {
+    // Flink resolves the wall clock with LocalDateTime.atZone(zone): inside a
+    // DST gap it lands after the transition (the later offset), never fails.
+    const tz::TimeZone& zone = *commitTimeZone;
+    const auto wall = std::chrono::seconds(timestamp.getSeconds());
+    std::chrono::seconds utc;
+    try {
+      utc = zone.to_sys(wall, tz::TimeZone::TChoose::kLatest);
+    } catch (const tzdb::nonexistent_local_time&) {
+      // Some tzdb builds still throw for a gap under kLatest: step forward
+      // second by second until the wall clock exists (at most the gap length).
+      auto probe = wall;
+      for (; probe < wall + std::chrono::hours(2);
+           probe += std::chrono::seconds(1)) {
+        try {
+          utc = zone.to_sys(probe, tz::TimeZone::TChoose::kLatest);
+          break;
+        } catch (const tzdb::nonexistent_local_time&) {
+        }
+      }
+      if (probe >= wall + std::chrono::hours(2)) {
+        VELOX_USER_FAIL(
+            "Unresolvable DST gap for partition timestamp '{}'",
+            extractPattern);
+      }
+    }
+    timestamp = Timestamp(utc.count(), timestamp.getNanos());
   }
 
-  return timestamp.getSeconds();
+  return timestamp.toMillis();
 }
 
 const std::pair<std::string, std::string> FsFileNameGenerator::gen(

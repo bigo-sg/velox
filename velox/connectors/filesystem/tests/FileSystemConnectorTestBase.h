@@ -183,6 +183,16 @@ class FileSystemConnectorTestBase : public exec::test::OperatorTestBase {
     return inputRow;
   }
 
+  // A single-row input carrying an explicit partition (dt, hm).
+  const RowVectorPtr createInputRowWithPartition(
+      const std::string& dt,
+      const std::string& hm) {
+    RowVectorPtr inputRow = RowVector::createEmpty(inputType, memoryPool.get());
+    inputRow->resize(1);
+    insertData({dt, hm, "axxx11", "bxxx11"}, 0, inputRow);
+    return inputRow;
+  }
+
   const std::shared_ptr<connector::filesystem::FileSystemInsertTableHandle>
   createFsTableHandle(
       const std::vector<uint32_t>& partitionIndexes,
