@@ -1284,6 +1284,123 @@ TYPED_TEST(KeyedStateBackendContractTest, mapStateRoundTrips) {
 using RocksDBStateContractTest =
     KeyedStateBackendContractTest<RocksDBKeyedStateBackend>;
 
+TEST_F(RocksDBStateContractTest, mapPointOperationsTouchOnlyOneEntry) {
+  class CountingSerializer : public ValueSerializer<int64_t> {
+   public:
+    std::string serialize(const int64_t& value) override {
+      ++writes;
+      return ValueSerializer<int64_t>::serialize(value);
+    }
+
+    int64_t deserialize(std::string_view bytes) override {
+      ++reads;
+      return ValueSerializer<int64_t>::deserialize(bytes);
+    }
+
+    size_t writes{0};
+    size_t reads{0};
+  };
+
+  auto& db = openRocksDB();
+  auto backend = makeRocksDBBackend(db, "op");
+  auto values = std::make_shared<CountingSerializer>();
+  const MapStateDescriptor<int64_t, int64_t> descriptor(
+      "map", int64Serializer(), values, pool());
+  auto state = backend->getOrCreateMapState<TagNamespace, int64_t, int64_t>(
+      descriptor);
+  KeySelector selector(backend->keySpace(), {0});
+  const auto keys = probeKeys(selector, {kCollisionKeyA, kCollisionKeyB});
+  const TagNamespace first(1);
+  const TagNamespace second(2);
+  state->put(keys[0], first, 256, 1);
+  state->put(keys[0], first, 1, 2);
+  state->put(keys[0], second, 256, 3);
+  state->put(keys[1], first, 256, 4);
+  state->put(keys[0], first, 256, 5);
+  EXPECT_EQ(5, values->writes);
+  EXPECT_EQ(0, values->reads);
+
+  EXPECT_EQ(5, state->get(keys[0], first, 256));
+  EXPECT_EQ(std::nullopt, state->get(keys[0], first, 2));
+  state->remove(keys[0], first, 1);
+  EXPECT_EQ(1, values->reads);
+  EXPECT_EQ(5, values->writes);
+  EXPECT_EQ(std::nullopt, state->get(keys[0], first, 1));
+  EXPECT_EQ(
+      (std::map<int64_t, int64_t>{{256, 5}}), state->entries(keys[0], first));
+  EXPECT_EQ(
+      (std::map<int64_t, int64_t>{{256, 3}}), state->entries(keys[0], second));
+  EXPECT_EQ(
+      (std::map<int64_t, int64_t>{{256, 4}}), state->entries(keys[1], first));
+}
+
+TEST_F(RocksDBStateContractTest, migratesLegacyMapRecords) {
+  auto& db = openRocksDB();
+  auto backend = makeRocksDBBackend(db, "op");
+  KeySelector selector(backend->keySpace(), {0});
+  const auto keys = probeKeys(selector, {kCollisionKeyA});
+  const auto& key = keys[0];
+  const auto& keySpace =
+      dynamic_cast<RocksDBStateKeySpace&>(backend->keySpace());
+  const auto makeLegacyId = [&](std::string_view operatorId) {
+    std::string id(1, static_cast<char>(key.keyGroup()));
+    id += "velox-keyed-state-v1";
+    CheckpointWriter writer(id);
+    writer.writeBytes(operatorId);
+    writer.writeBytes("map");
+    writer.writeUInt8(0);
+    writer.writeBytes("");
+    writer.writeBytes(keySpace.keyBytes(key));
+    return id;
+  };
+  const auto legacyId = makeLegacyId("op");
+  const auto otherLegacyId = makeLegacyId("other");
+  auto values = sharedInt64Serializer();
+  std::string payload;
+  CheckpointWriter writer(payload);
+  writer.writeInt32(2);
+  writer.writeBytes(littleEndianBytes(-0.0));
+  writer.writeBytes(values->serializeTypeErased(nullptr));
+  writer.writeBytes(littleEndianBytes(256.0));
+  writer.writeBytes(values->serializeTypeErased(std::make_shared<int64_t>(5)));
+  ASSERT_TRUE(db.Put({}, legacyId, payload).ok());
+  ASSERT_TRUE(db.Put({}, otherLegacyId, payload).ok());
+
+  const MapStateDescriptor<double, std::shared_ptr<int64_t>> descriptor(
+      "map", std::make_shared<ValueSerializer<double>>(), values, pool());
+  auto state = backend->getOrCreateMapState<
+      VoidNamespace,
+      double,
+      std::shared_ptr<int64_t>>(descriptor);
+  std::string stored;
+  EXPECT_TRUE(db.Get({}, legacyId, &stored).IsNotFound());
+  EXPECT_TRUE(db.Get({}, otherLegacyId, &stored).ok());
+  EXPECT_EQ(payload, stored);
+
+  const auto contents = state->entries(key, ns);
+  ASSERT_EQ(2, contents.size());
+  EXPECT_EQ(nullptr, contents.at(0.0));
+  EXPECT_EQ(5, *contents.at(256.0));
+  const auto nullValue = state->get(key, ns, 0.0);
+  ASSERT_TRUE(nullValue.has_value());
+  EXPECT_EQ(nullptr, *nullValue);
+  state->remove(key, ns, 0.0);
+  state->put(key, ns, 256.0, std::make_shared<int64_t>(6));
+
+  auto reopened = makeRocksDBBackend(db, "op");
+  KeySelector reopenedSelector(reopened->keySpace(), {0});
+  const auto reopenedKeys = probeKeys(reopenedSelector, {kCollisionKeyA});
+  auto reopenedState = reopened->getOrCreateMapState<
+      VoidNamespace,
+      double,
+      std::shared_ptr<int64_t>>(descriptor);
+  EXPECT_EQ(std::nullopt, reopenedState->get(reopenedKeys[0], ns, 0.0));
+  EXPECT_EQ(6, **reopenedState->get(reopenedKeys[0], ns, 256.0));
+  reopenedState->clear();
+  EXPECT_TRUE(reopenedState->entries(reopenedKeys[0], ns).empty());
+  EXPECT_TRUE(db.Get({}, otherLegacyId, &stored).ok());
+}
+
 TEST_F(RocksDBStateContractTest, probesEncodedKeysIndependentlyPerSelector) {
   const std::vector<TypePtr> types{BIGINT(), VARCHAR()};
   RocksDBStateKeySpace rocks(types, kMaxParallelism, pool());

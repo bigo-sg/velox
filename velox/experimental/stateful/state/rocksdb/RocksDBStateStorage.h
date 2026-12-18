@@ -15,9 +15,11 @@
  */
 #pragma once
 
+#include <algorithm>
 #include <limits>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <sstream>
 #include <string>
@@ -65,8 +67,9 @@ class RocksDBEntries {
     CheckpointWriter writer(statePrefix_);
     writer.writeBytes(operatorId);
     writer.writeBytes(meta.name);
-    // Trailing delimiter leaves room for an exclusive upper bound in clear().
-    writer.writeUInt8(0);
+    // Keep old whole-map records in a separate range from map entries.
+    writer.writeUInt8(
+        meta.stateKind == StateKind::MAP ? kMapEntryFormat : kOriginalFormat);
   }
 
   std::string id(const Namespace& ns, const StateKeyHandle& key) const {
@@ -132,7 +135,55 @@ class RocksDBEntries {
   }
 
   void erase(const Namespace& ns, const StateKeyHandle& key) {
-    checkStatus(db_.Delete(writeOptions_, &columnFamily_, slice(id(ns, key))));
+    eraseById(id(ns, key));
+  }
+
+  void eraseById(std::string_view id) {
+    checkStatus(db_.Delete(writeOptions_, &columnFamily_, slice(id)));
+  }
+
+  template <typename Visitor>
+  void forEachWithPrefix(std::string_view prefix, const Visitor& visit) const {
+    auto options = readOptions_;
+    options.total_order_seek = true;
+    options.prefix_same_as_start = false;
+    std::unique_ptr<rocksdb::Iterator> iter(
+        db_.NewIterator(options, &columnFamily_));
+    for (iter->Seek(slice(prefix));
+         iter->Valid() && iter->key().starts_with(slice(prefix));
+         iter->Next()) {
+      const auto key = iter->key();
+      const auto value = iter->value();
+      visit(
+          std::string_view(key.data(), key.size()),
+          std::string_view(value.data(), value.size()));
+    }
+    checkStatus(iter->status());
+  }
+
+  template <typename AddMapEntries>
+  void migrateLegacyMaps(const AddMapEntries& addMapEntries) {
+    static std::mutex migrationMutex;
+    for (uint32_t group = startKeyGroup_; group < endKeyGroup_; ++group) {
+      const auto prefix = groupPrefix(group);
+      auto legacyPrefix = prefix;
+      legacyPrefix.back() = kOriginalFormat;
+      forEachWithPrefix(legacyPrefix, [&](std::string_view legacyId, auto) {
+        // Another backend sharing this DB may already have migrated this map
+        // after the iterator was created. Recheck before writing its entries.
+        std::lock_guard lock(migrationMutex);
+        const auto payload = findById(legacyId);
+        if (!payload) {
+          return;
+        }
+        auto mapId = prefix;
+        mapId.append(legacyId.substr(legacyPrefix.size()));
+        rocksdb::WriteBatch batch;
+        addMapEntries(batch, mapId, *payload);
+        checkStatus(batch.Delete(&columnFamily_, slice(legacyId)));
+        writeBatch(batch);
+      });
+    }
   }
 
   void clear() {
@@ -142,13 +193,16 @@ class RocksDBEntries {
     for (uint32_t group = startKeyGroup_; group < endKeyGroup_; ++group) {
       auto prefix = groupPrefix(group);
       auto end = prefix;
-      end.back() = 1;
+      ++end.back();
       checkStatus(batch.DeleteRange(&columnFamily_, slice(prefix), slice(end)));
     }
     writeBatch(batch);
   }
 
  private:
+  static constexpr uint8_t kOriginalFormat = 0;
+  static constexpr uint8_t kMapEntryFormat = 1;
+
   static rocksdb::Slice slice(std::string_view bytes) {
     return {bytes.data(), bytes.size()};
   }
@@ -359,25 +413,13 @@ class RocksDBListStateStorage
   RocksDBEntries entries_;
 };
 
-/// Map storage: the payload is the heap map payload (count + framed UK/UV
-/// pairs, in the UK serializer's order).
+/// Each user key is appended to the (key, namespace) prefix. RocksDB stores
+/// the serialized user value under that composite key.
 class RocksDBMapStateStorage
     : public FlinkManagedRocksDBStorage<MapStateStorage> {
  public:
   using UserKey = std::shared_ptr<const void>;
   using UserValue = std::shared_ptr<const void>;
-
-  /// The user-key order of the stored map: the user key serializer's.
-  struct ErasedLess {
-    explicit ErasedLess(TypeSerializerPtr serializer)
-        : serializer_(std::move(serializer)) {}
-    bool operator()(const UserKey& a, const UserKey& b) const {
-      return serializer_->lessTypeErased(a, b);
-    }
-    const TypeSerializerPtr serializer_;
-  };
-
-  using Map = std::map<UserKey, UserValue, ErasedLess>;
 
   RocksDBMapStateStorage(
       StateMeta meta,
@@ -390,6 +432,12 @@ class RocksDBMapStateStorage
         userValueSerializer_(std::move(userValueSerializer)),
         entries_(std::move(entries)) {
     setMeta(std::move(meta));
+    entries_.migrateLegacyMaps(
+        [&](rocksdb::WriteBatch& batch,
+            const std::string& mapId,
+            std::string_view payload) {
+          addLegacyEntries(batch, mapId, payload);
+        });
   }
 
   std::optional<UserValue> get(
@@ -397,14 +445,11 @@ class RocksDBMapStateStorage
       const Namespace& ns,
       const UserKey& userKey) override {
     checkNamespace(ns);
-    const auto entry = entries_.find(ns, key);
+    const auto entry = entries_.findById(entryId(key, ns, userKey));
     if (!entry.has_value()) {
       return std::nullopt;
     }
-    const auto map = decode(*entry);
-    const auto it = map.find(userKey);
-    return it == map.end() ? std::nullopt
-                           : std::optional<UserValue>(it->second);
+    return userValueSerializer_->deserializeTypeErased(*entry);
   }
 
   void put(
@@ -413,22 +458,28 @@ class RocksDBMapStateStorage
       UserKey userKey,
       UserValue value) override {
     checkNamespace(ns);
-    const auto entry = entries_.find(ns, key);
-    auto map = !entry.has_value() ? decode(std::string()) : decode(*entry);
-    map[std::move(userKey)] = std::move(value);
-    entries_.put(ns, key, encode(map));
+    entries_.putById(
+        entryId(key, ns, userKey),
+        userValueSerializer_->serializeTypeErased(value));
   }
 
   std::vector<std::pair<UserKey, UserValue>> entries(
       const StateKeyHandle& key,
       const Namespace& ns) override {
     checkNamespace(ns);
-    const auto entry = entries_.find(ns, key);
-    if (!entry.has_value()) {
-      return {};
-    }
-    auto map = decode(*entry);
-    return {map.begin(), map.end()};
+    const auto prefix = entries_.id(ns, key);
+    std::vector<std::pair<UserKey, UserValue>> result;
+    entries_.forEachWithPrefix(
+        prefix, [&](std::string_view id, std::string_view value) {
+          result.emplace_back(
+              userKeySerializer_->deserializeTypeErased(
+                  id.substr(prefix.size())),
+              userValueSerializer_->deserializeTypeErased(value));
+        });
+    std::sort(result.begin(), result.end(), [&](const auto& a, const auto& b) {
+      return userKeySerializer_->lessTypeErased(a.first, b.first);
+    });
+    return result;
   }
 
   void remove(
@@ -436,17 +487,7 @@ class RocksDBMapStateStorage
       const Namespace& ns,
       const UserKey& userKey) override {
     checkNamespace(ns);
-    const auto entry = entries_.find(ns, key);
-    if (!entry.has_value()) {
-      return;
-    }
-    auto map = decode(*entry);
-    map.erase(userKey);
-    if (map.empty()) {
-      entries_.erase(ns, key);
-    } else {
-      entries_.put(ns, key, encode(map));
-    }
+    entries_.eraseById(entryId(key, ns, userKey));
   }
 
   void clear() override {
@@ -454,35 +495,47 @@ class RocksDBMapStateStorage
   }
 
  private:
-  Map decode(const std::string& payload) const {
-    Map map{ErasedLess(userKeySerializer_)};
+  std::string entryId(
+      const StateKeyHandle& key,
+      const Namespace& ns,
+      const UserKey& userKey) const {
+    auto id = entries_.id(ns, key);
+    id += serializeUserKey(userKey);
+    return id;
+  }
+
+  std::string serializeUserKey(const UserKey& userKey) const {
+    // The previous ordered map treated positive and negative zero as equal.
+    const auto type = userKeySerializer_->runtimeType();
+    if (type == typeid(float) && restoreTypeRef<float>(userKey) == 0) {
+      static const auto zero = eraseType(0.0f);
+      return userKeySerializer_->serializeTypeErased(zero);
+    }
+    if (type == typeid(double) && restoreTypeRef<double>(userKey) == 0) {
+      static const auto zero = eraseType(0.0);
+      return userKeySerializer_->serializeTypeErased(zero);
+    }
+    return userKeySerializer_->serializeTypeErased(userKey);
+  }
+
+  void addLegacyEntries(
+      rocksdb::WriteBatch& batch,
+      const std::string& mapId,
+      std::string_view payload) {
     if (payload.empty()) {
-      return map;
+      return;
     }
     CheckpointReader reader(payload.data(), payload.size());
     const auto size = reader.readInt32();
-    VELOX_CHECK_GE(size, 0, "Corrupt checkpoint: negative map size {}", size);
+    VELOX_CHECK_GE(size, 0, "Corrupt RocksDB map: negative size {}", size);
     for (int32_t i = 0; i < size; ++i) {
-      auto key = userKeySerializer_->deserializeTypeErased(reader.readBytes());
-      auto value =
-          userValueSerializer_->deserializeTypeErased(reader.readBytes());
-      map.emplace(std::move(key), std::move(value));
+      const auto key =
+          userKeySerializer_->deserializeTypeErased(reader.readBytes());
+      entries_.addToBatch(
+          batch, mapId + serializeUserKey(key), reader.readBytes());
     }
     VELOX_CHECK(
-        reader.atEnd(), "Corrupt checkpoint: trailing bytes in a map payload");
-    return map;
-  }
-
-  std::string encode(const Map& map) const {
-    std::string payload;
-    CheckpointWriter writer(payload);
-    VELOX_CHECK_LE(map.size(), std::numeric_limits<int32_t>::max());
-    writer.writeInt32(static_cast<int32_t>(map.size()));
-    for (const auto& [userKey, userValue] : map) {
-      writer.writeBytes(userKeySerializer_->serializeTypeErased(userKey));
-      writer.writeBytes(userValueSerializer_->serializeTypeErased(userValue));
-    }
-    return payload;
+        reader.atEnd(), "Corrupt RocksDB map: trailing bytes in a map payload");
   }
 
   const TypeSerializerPtr userKeySerializer_;
