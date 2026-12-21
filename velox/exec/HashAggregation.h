@@ -113,7 +113,10 @@ class HashAggregation : public Operator {
   bool partialFull_ = false;
   bool newDistincts_ = false;
   bool finished_ = false;
-  bool supportsSpill_ = false;
+  // Before the aggregate functions are created, preserve the baseline
+  // prefix-sort layout decision. The actual per-operator spill gate is set in
+  // initialize() before GroupingSet is constructed.
+  bool supportsSpill_ = true;
   // True if partial aggregation has been found to be non-reducing.
   bool abandonedPartialAggregation_{false};
 
