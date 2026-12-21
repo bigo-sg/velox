@@ -207,13 +207,15 @@ TEST_F(SumAggregateTest, freshFloatingRetractPreservesPositiveZero) {
   testFreshRetractPositiveZero<double>(DOUBLE());
 }
 
-TEST_F(SumAggregateTest, spillCapabilityIsScopedToDecimal) {
+// Only an integral sum can go through its intermediate rows: REAL, DOUBLE
+// and DECIMAL sums depend on the order of their rows.
+TEST_F(SumAggregateTest, spillCapabilityIsLimitedToIntegralSums) {
   Driver integer({INTEGER()}, INTEGER(), pool());
   Driver real({REAL()}, REAL(), pool());
   Driver doublePrecision({DOUBLE()}, DOUBLE(), pool());
   EXPECT_TRUE(integer.supportsSpill());
-  EXPECT_TRUE(real.supportsSpill());
-  EXPECT_TRUE(doublePrecision.supportsSpill());
+  EXPECT_FALSE(real.supportsSpill());
+  EXPECT_FALSE(doublePrecision.supportsSpill());
 
   Driver shortDecimal({DECIMAL(10, 2)}, DECIMAL(38, 2), pool());
   Driver longDecimal({DECIMAL(38, 0)}, DECIMAL(38, 0), pool());

@@ -56,9 +56,13 @@ class SumAggregate : public exec::Aggregate,
   }
 
   bool supportsSpill() const override {
-    // A decimal overflow resets the sum on the next input. Reconstructing
-    // that order-dependent state from merged (sum, count) rows loses history.
-    return !kDecimal;
+    // Only an integral sum is order-independent: it wraps around at the
+    // result width, so partial results merge into the same sum. A
+    // floating-point sum is added row by row at the declared precision, and
+    // a decimal overflow resets the sum on the next input. Merging (sum,
+    // count) rows of one group loses both: the later rows turn into a
+    // subtotal, and the reset is not replayed.
+    return !kDecimal && std::is_integral_v<TResult>;
   }
 
   void addRawInput(

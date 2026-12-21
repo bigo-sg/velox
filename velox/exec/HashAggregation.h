@@ -50,6 +50,11 @@ class HashAggregation : public Operator {
 
   void close() override;
 
+ protected:
+  bool canSpill() const override {
+    return supportsSpill_ && Operator::canSpill();
+  }
+
  private:
   void updateRuntimeStats();
 
@@ -108,6 +113,7 @@ class HashAggregation : public Operator {
   bool partialFull_ = false;
   bool newDistincts_ = false;
   bool finished_ = false;
+  bool supportsSpill_ = false;
   // True if partial aggregation has been found to be non-reducing.
   bool abandonedPartialAggregation_{false};
 

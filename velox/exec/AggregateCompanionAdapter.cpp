@@ -55,6 +55,10 @@ bool AggregateCompanionFunctionBase::isFixedSize() const {
   return fn_->isFixedSize();
 }
 
+bool AggregateCompanionFunctionBase::supportsSpill() const {
+  return fn_->supportsSpill();
+}
+
 void AggregateCompanionFunctionBase::setAllocatorInternal(
     HashStringAllocator* allocator) {
   fn_->setAllocator(allocator);
