@@ -652,9 +652,16 @@ class ByteMapStateStorage : public MapStateStorage {
     const auto size = reader.readInt32();
     VELOX_CHECK_GE(size, 0, "Corrupt checkpoint: negative map size {}", size);
     for (int32_t i = 0; i < size; ++i) {
+      // Read the key bytes and the value bytes in two sequenced statements:
+      // the reader is stateful, and emplacing two deserializeTypeErased(
+      // reader.readBytes()) calls in one expression leaves their evaluation
+      // order to the compiler. A value-first order (as x86_64 GCC chooses)
+      // reads every pair swapped, corrupting the map.
+      const auto keyBytes = reader.readBytes();
+      const auto valueBytes = reader.readBytes();
       map.emplace(
-          userKeySerializer_->deserializeTypeErased(reader.readBytes()),
-          userValueSerializer_->deserializeTypeErased(reader.readBytes()));
+          userKeySerializer_->deserializeTypeErased(keyBytes),
+          userValueSerializer_->deserializeTypeErased(valueBytes));
     }
     VELOX_CHECK(
         reader.atEnd(), "Corrupt checkpoint: trailing bytes in a map payload");
