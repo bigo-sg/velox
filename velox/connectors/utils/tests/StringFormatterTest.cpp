@@ -172,7 +172,11 @@ TEST_F(StringFormatterTest, testDoubleFormatterToString) {
   for (size_t i = 0; i < cases.size(); ++i) {
     std::stringstream ss;
     formatter->toString(row, rowType, i, ss);
-    ASSERT_EQ(cases[i].expected, ss.str())
+    // createFormatter(ROW(...)) is the print connector's RowFormatter: every
+    // row renders as the change-kind prefix followed by the bracketed fields
+    // (+I[...]). What this test pins is the double's own text inside that
+    // wrapper - the wrapper itself is covered by testRowFormatterToString.
+    ASSERT_EQ("+I[" + cases[i].expected + "]", ss.str())
         << "input double bit pattern: " << std::hexfloat << cases[i].input;
   }
 }
