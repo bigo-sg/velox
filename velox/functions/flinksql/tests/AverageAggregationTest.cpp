@@ -39,9 +39,9 @@ class AverageAggregationTest : public AggregationTestBase {
     aggregate::flinksql::registerAggregateFunctions();
   }
 
-  // Runs a single-step aggregation (the only step the factory supports) and
-  // verifies the result. Comparison is order-insensitive because grouped
-  // aggregation output order is not deterministic.
+  // Runs a single-step aggregation and verifies the result. Comparison is
+  // order-insensitive because grouped aggregation output order is not
+  // deterministic.
   void assertSingleAggregation(
       const std::vector<RowVectorPtr>& input,
       const std::vector<std::string>& groupingKeys,
@@ -376,38 +376,26 @@ TEST_F(AverageAggregationTest, avgLongDecimal) {
           std::vector<int128_t>{2000000000000}, DECIMAL(38, 6))}));
 }
 
-// The sum can exceed the int128 range; the overflow counter carries the
-// 2^127 digits and the average stays exact, including a HALF_UP remainder
-// in the overflow branch.
-TEST_F(AverageAggregationTest, avgDecimalSumOverflow) {
-  // 2 * 9e37 exceeds int128 max; the average is 9e37 at scale 8.
+// Flink does not recover an average from a carried decimal sum: once the sum
+// overflows, the group reads null in both the positive and negative direction.
+TEST_F(AverageAggregationTest, avgDecimalSumOverflowReturnsNull) {
   const int128_t k90E37 =
       HugeInt::build(4878909776184769953LL, 618659596260605952ULL);
+  const auto expected = makeRowVector({makeNullableFlatVector<int128_t>(
+      {std::optional<int128_t>()}, DECIMAL(38, 8))});
   assertSingleAggregation(
       {makeRowVector({makeNullableFlatVector<int128_t>(
           {k90E37, k90E37}, DECIMAL(38, 8))})},
       {},
       {"avg(c0)"},
-      makeRowVector(
-          {makeFlatVector(std::vector<int128_t>{k90E37}, DECIMAL(38, 8))}));
+      expected);
 
-  // (2 * 9e37 + 1) / 2 = 9e37 + 0.5 rounds up to 9e37 + 1.
-  assertSingleAggregation(
-      {makeRowVector({makeNullableFlatVector<int128_t>(
-          {k90E37, k90E37 + 1}, DECIMAL(38, 8))})},
-      {},
-      {"avg(c0)"},
-      makeRowVector(
-          {makeFlatVector(std::vector<int128_t>{k90E37 + 1}, DECIMAL(38, 8))}));
-
-  // Underflow mirrors the overflow direction.
   assertSingleAggregation(
       {makeRowVector({makeNullableFlatVector<int128_t>(
           {-k90E37, -k90E37}, DECIMAL(38, 8))})},
       {},
       {"avg(c0)"},
-      makeRowVector(
-          {makeFlatVector(std::vector<int128_t>{-k90E37}, DECIMAL(38, 8))}));
+      expected);
 }
 
 // The streaming pattern GroupAggregator uses: accumulate raw input, extract

@@ -15,7 +15,12 @@
  */
 #include "velox/functions/flinksql/aggregates/AverageAggregate.h"
 
-#include "velox/common/base/CheckedArithmetic.h"
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+
+#include "velox/common/base/Nulls.h"
 #include "velox/experimental/stateful/agg/RetractableAggregate.h"
 #include "velox/functions/lib/aggregates/AverageAggregateBase.h"
 #include "velox/functions/lib/aggregates/DecimalAggregate.h"
@@ -25,6 +30,96 @@ using namespace facebook::velox::functions::aggregate;
 
 namespace facebook::velox::aggregate::flinksql {
 namespace {
+
+/// Writes a finite double as an odd integer times a power of two:
+/// value == odd * 2^exponent. Zero gives odd == 0.
+void splitOddTimesPowerOfTwo(double value, int64_t& odd, int& exponent) {
+  uint64_t bits;
+  static_assert(sizeof(bits) == sizeof(value));
+  memcpy(&bits, &value, sizeof(bits));
+  const uint64_t biasedExponent = (bits >> 52) & 0x7ff;
+  uint64_t significand = bits & ((1ULL << 52) - 1);
+  int e;
+  if (biasedExponent == 0) {
+    if (significand == 0) {
+      odd = 0;
+      exponent = 0;
+      return;
+    }
+    e = -1074;
+  } else {
+    significand |= 1ULL << 52;
+    e = static_cast<int>(biasedExponent) - 1075;
+  }
+  const int trailing = __builtin_ctzll(significand);
+  significand >>= trailing;
+  e += trailing;
+  odd = static_cast<int64_t>(significand);
+  if ((bits >> 63) != 0) {
+    odd = -odd;
+  }
+  exponent = e;
+}
+
+int128_t absolute(int128_t value) {
+  return value < 0 ? -value : value;
+}
+
+/// True when adding value to sum count times rounds at no step, so that the
+/// additions leave the same bits as sum + value * count. A count of one or
+/// less takes the row loop: with no addition the sum keeps its sign bit, and
+/// a single addition is the same operation either way.
+/// Both numbers are written as integer multiples of 2^unit, the finer of
+/// their two powers of two. Adding value count times moves the sum from
+/// A * 2^unit to (A + count * B) * 2^unit in steps of B, and no step rounds
+/// as long as every step stays within the 53-bit significand of a double.
+bool repeatedAdditionIsExact(double sum, double value, int64_t count) {
+  if (count <= 1 || !std::isfinite(sum) || !std::isfinite(value)) {
+    return false;
+  }
+  int64_t oddSum;
+  int64_t oddValue;
+  int exponentSum;
+  int exponentValue;
+  splitOddTimesPowerOfTwo(sum, oddSum, exponentSum);
+  splitOddTimesPowerOfTwo(value, oddValue, exponentValue);
+  if (oddValue == 0) {
+    return false;
+  }
+  const int unit = std::min(exponentSum, exponentValue);
+  // A full 53-bit multiple of a larger unit is above the largest finite
+  // double, and the multiplication would overflow before it is added.
+  if (unit > 970) {
+    return false;
+  }
+  // Only the magnitudes matter below, and shifting a negative value is
+  // undefined.
+  int128_t magnitudeSum = absolute(oddSum);
+  int128_t magnitudeValue = absolute(oddValue);
+  if (exponentSum > exponentValue) {
+    const int shift = exponentSum - exponentValue;
+    if (magnitudeSum != 0) {
+      if (shift >= 64) {
+        return false;
+      }
+      magnitudeSum <<= shift;
+    }
+  } else if (exponentValue > exponentSum) {
+    const int shift = exponentValue - exponentSum;
+    if (shift >= 64) {
+      return false;
+    }
+    magnitudeValue <<= shift;
+  }
+  // Divide first: count times the value has to fit on its own, and this
+  // keeps the product below from overflowing.
+  const int128_t kSignificandLimit = static_cast<int128_t>(1) << 53;
+  if (magnitudeValue > kSignificandLimit / count) {
+    return false;
+  }
+  return magnitudeSum <=
+      kSignificandLimit - static_cast<int128_t>(count) * magnitudeValue;
+}
 
 /// Average with retraction support built in, registered under the SQL name
 /// so accumulate-only and retracting plans resolve to the same function.
@@ -101,14 +196,69 @@ class AverageAggregate
         } else {
           this->clearNull(rawNulls, i);
           if constexpr (std::is_integral_v<TResult>) {
-            rawValues[i] = static_cast<TResult>(
-                static_cast<int64_t>(sumCount->sum) / sumCount->count);
+            const int64_t sum = static_cast<int64_t>(sumCount->sum);
+            // Java long division wraps MIN / -1 back to MIN. Avoid the
+            // corresponding C++ signed division overflow (SIGFPE on x86).
+            const int64_t quotient =
+                sum == std::numeric_limits<int64_t>::min() &&
+                    sumCount->count == -1
+                ? std::numeric_limits<int64_t>::min()
+                : sum / sumCount->count;
+            rawValues[i] = static_cast<TResult>(quotient);
           } else {
             rawValues[i] =
                 static_cast<TResult>(sumCount->sum / sumCount->count);
           }
         }
       }
+    }
+  }
+
+  void addSingleGroupRawInput(
+      char* group,
+      const SelectivityVector& rows,
+      const std::vector<VectorPtr>& args,
+      bool mayPushdown) override {
+    if constexpr (std::is_floating_point_v<TInput>) {
+      // Unlike the shared base, do not batch a floating-point subtotal or
+      // multiply a constant by numRows. Flink adds each value to the running
+      // double sum in row order, and the rounding difference is observable.
+      // A constant is the one case where multiplying is safe: when none of
+      // the additions can round, it gives the same bits.
+      // The remaining additions still happen one row at a time, in order,
+      // but they go into a copy of the group's sum that is written back once,
+      // and the null bits are read once instead of through the per-row
+      // isNullAt() call, which is a function call for every row.
+      Base::decodedRaw_.decode(*args[0], rows);
+      auto* sumCount = Base::accumulator(group);
+      TAccumulator sum = sumCount->sum;
+      int64_t countAdded = 0;
+      if (Base::decodedRaw_.isConstantMapping() &&
+          !Base::decodedRaw_.isNullAt(0)) {
+        const TAccumulator value = static_cast<TAccumulator>(
+            Base::decodedRaw_.template valueAt<TInput>(0));
+        const int64_t numRows = rows.countSelected();
+        if (repeatedAdditionIsExact(sum, value, numRows)) {
+          sum += value * numRows;
+          countAdded = numRows;
+        }
+      }
+      if (countAdded == 0) {
+        const uint64_t* nulls = Base::decodedRaw_.nulls(&rows);
+        rows.applyToSelected([&](vector_size_t i) {
+          if (nulls == nullptr || !bits::isBitNull(nulls, i)) {
+            sum += TAccumulator(Base::decodedRaw_.template valueAt<TInput>(i));
+            ++countAdded;
+          }
+        });
+      }
+      if (countAdded > 0) {
+        exec::Aggregate::clearNull(group);
+        sumCount->sum = sum;
+        sumCount->count = checkedPlus<int64_t>(sumCount->count, countAdded);
+      }
+    } else {
+      Base::addSingleGroupRawInput(group, rows, args, mayPushdown);
     }
   }
 
@@ -127,7 +277,9 @@ class AverageAggregate
       if (Base::decodedRaw_.isNullAt(i)) {
         return;
       }
-      auto* sumCount = Base::accumulator(groups[i]);
+      auto* group = groups[i];
+      exec::Aggregate::clearNull(group);
+      auto* sumCount = Base::accumulator(group);
       sumCount->sum -= static_cast<TAccumulator>(
           Base::decodedRaw_.template valueAt<TInput>(i));
       sumCount->count -= 1;
@@ -138,11 +290,12 @@ class AverageAggregate
 /// Average over DECIMAL(p, s) with Flink semantics: the sum stays at the
 /// input scale while the result type is DECIMAL(38, max(6, s)), so the final
 /// division rescales the fraction by 10^k, k = max(6, s) - s, with HALF_UP
-/// rounding, matching Flink's decimal division. Retraction runs the negated
-/// input through the same carry-tracking addition the accumulator uses: the
-/// stored pair (overflow, sum) represents overflow * 2^127 + sum, so a
-/// subtract carries or borrows through the overflow word symmetric to an
-/// add, and the value follows the count alone like the fixed-width average.
+/// rounding, matching Flink's decimal division. A sum overflow makes the
+/// group permanently invalid, including after retraction or another merge.
+/// The shared overflow word is used as a Flink-local persistent invalid flag
+/// (zero is valid, non-zero is invalid), so the state survives serialization.
+/// Final rescale, int128, or DECIMAL(38) overflow reads as null rather than
+/// throwing or returning a wrapped value.
 template <typename TInput>
 class DecimalAverageAggregate : public DecimalAggregate<int128_t, TInput>,
                                 public stateful::RetractableAggregate {
@@ -152,6 +305,22 @@ class DecimalAverageAggregate : public DecimalAggregate<int128_t, TInput>,
 
   explicit DecimalAverageAggregate(TypePtr resultType, uint8_t resultRescale)
       : Base(std::move(resultType)), resultRescale_(resultRescale) {}
+
+  void addRawInput(
+      char** groups,
+      const SelectivityVector& rows,
+      const std::vector<VectorPtr>& args,
+      bool /*mayPushdown*/) override {
+    addRawInputImpl(nullptr, groups, rows, args);
+  }
+
+  void addSingleGroupRawInput(
+      char* group,
+      const SelectivityVector& rows,
+      const std::vector<VectorPtr>& args,
+      bool /*mayPushdown*/) override {
+    addRawInputImpl(group, nullptr, rows, args);
+  }
 
   void extractAccumulators(char** groups, int32_t numGroups, VectorPtr* result)
       override {
@@ -197,10 +366,9 @@ class DecimalAverageAggregate : public DecimalAggregate<int128_t, TInput>,
     addIntermediateResultsImpl<true>(groups, rows, args, mayPushdown);
   }
 
-  // The base loop reads a final value for every non-null group, but a count
-  // of zero is an empty aggregate and reads as null however it was reached,
-  // so the zero-count check lives here; computeFinalValue cannot express
-  // null.
+  // The base hook cannot express null. Flink extraction therefore uses the
+  // checked helper directly for empty groups, persistent sum overflow, and
+  // final rescale/precision overflow.
   void extractValues(char** groups, int32_t numGroups, VectorPtr* result)
       override {
     auto vector = (*result)->as<FlatVector<int128_t>>();
@@ -211,78 +379,30 @@ class DecimalAverageAggregate : public DecimalAggregate<int128_t, TInput>,
     int128_t* rawValues = vector->mutableRawValues();
     for (int32_t i = 0; i < numGroups; ++i) {
       char* group = groups[i];
-      if (this->isNull(group)) {
+      int128_t finalValue;
+      if (this->isNull(group) ||
+          !tryComputeFinalValue(
+              exec::Aggregate::value<Acc>(group), finalValue)) {
         vector->setNull(i, true);
       } else {
-        auto* sumCount = exec::Aggregate::value<Acc>(group);
-        if (sumCount->count == 0) {
-          vector->setNull(i, true);
-        } else {
-          this->clearNull(rawNulls, i);
-          rawValues[i] = computeFinalValue(sumCount);
-        }
+        this->clearNull(rawNulls, i);
+        rawValues[i] = finalValue;
       }
     }
   }
 
-  // 'accumulator->count' is never zero: extractValues reads null for a
-  // zero count. A negative count (over-retraction) flows through the
-  // divisions, reading back the retracted input like the fixed-width
-  // average.
   int128_t computeFinalValue(Acc* accumulator) override {
-    const int128_t sum = accumulator->sum;
-    const int64_t count = accumulator->count;
-
-    // Decompose trueSum = overflow * 2^127 + sum (see
-    // DecimalUtil::addWithOverflow) into quotient and remainder over count.
-    // With no carry the native 128-bit division is exact; with a carry the
-    // 2^127 part is split separately, mirroring DecimalUtil::computeAverage,
-    // so neither division overflows 128 bits.
-    int128_t quotient;
-    int128_t remainder;
-    if (accumulator->overflow == 0) {
-      quotient = sum / count;
-      remainder = sum % count;
-    } else {
-      uint128_t quotientMul;
-      const uint128_t remainderMul =
-          DecimalUtil::divideWithRoundUp<uint128_t, uint128_t, int64_t>(
-              quotientMul, DecimalUtil::kOverflowMultiplier, count, true, 0, 0);
-      int128_t quotientSum;
-      const int128_t remainderSum =
-          DecimalUtil::divideWithRoundUp<int128_t, int128_t, int64_t>(
-              quotientSum, sum, count, true, 0, 0);
-      quotient =
-          checkedMultiply<int128_t>(
-              static_cast<int128_t>(quotientMul), accumulator->overflow) +
-          quotientSum;
-      remainder =
-          checkedMultiply<int128_t>(
-              static_cast<int128_t>(remainderMul), accumulator->overflow) +
-          remainderSum;
-    }
-
-    // trueSum / count = (quotient + extraQuotient) + fractionRemainder /
-    // count. Rescale to the result scale with HALF_UP rounding on the
-    // fraction: result = (quotient + extraQuotient) * 10^k +
-    // round(fractionRemainder * 10^k / count). The dividend of the second
-    // division is bounded by count, so rescaling it never overflows for the
-    // k = max(6, s) - s <= 6 produced by Flink's avg result type.
-    const int128_t extraQuotient = remainder / count;
-    int128_t scaledRemainder;
-    DecimalUtil::divideWithRoundUp<int128_t, int128_t, int64_t>(
-        scaledRemainder, remainder % count, count, false, resultRescale_, 0);
-    return checkedMultiply<int128_t>(
-               quotient + extraQuotient,
-               DecimalUtil::kPowersOfTen[resultRescale_]) +
-        scaledRemainder;
+    // DecimalAggregate requires this scalar hook, but this class overrides
+    // extractValues and uses tryComputeFinalValue there to emit null.
+    int128_t result = 0;
+    tryComputeFinalValue(accumulator, result);
+    return result;
   }
 
-  // Retraction mirrors updateNonNullValue: the negated input runs through
-  // the same addWithOverflow, whose carry lands in the overflow word in
-  // either direction (a borrow is a carry of -1). DECIMAL(38) values fit
-  // the 127-bit magnitude, so the negation is always exact. The null filter
-  // matches accumulation, and the count may go negative on over-retraction.
+  // Retraction uses the same checked addition with the negated input and a
+  // negative count delta. DECIMAL(38) values fit the 127-bit magnitude, so
+  // negation is exact. A non-null first retraction also clears the fresh
+  // group's null flag, matching accumulation.
   void retractRawInput(
       char** groups,
       const SelectivityVector& rows,
@@ -291,19 +411,132 @@ class DecimalAverageAggregate : public DecimalAggregate<int128_t, TInput>,
     DecodedVector decoded;
     decoded.decode(*args[0], rows);
     rows.applyToSelected([&](vector_size_t i) {
-      if (decoded.isNullAt(i)) {
-        return;
+      if (!decoded.isNullAt(i)) {
+        addValue(
+            groups[i], -static_cast<int128_t>(decoded.valueAt<TInput>(i)), -1);
       }
-      auto* accumulator = exec::Aggregate::value<Acc>(groups[i]);
-      const int128_t negated =
-          -static_cast<int128_t>(decoded.valueAt<TInput>(i));
-      accumulator->overflow += DecimalUtil::addWithOverflow(
-          accumulator->sum, negated, accumulator->sum);
-      accumulator->count -= 1;
     });
   }
 
  private:
+  static bool isInvalid(const Acc* accumulator) {
+    return accumulator->overflow != 0;
+  }
+
+  static void markInvalid(Acc* accumulator) {
+    accumulator->sum = 0;
+    accumulator->count = 0;
+    accumulator->overflow = 1;
+  }
+
+  void addValue(char* group, int128_t value, int64_t countDelta) {
+    exec::Aggregate::clearNull(group);
+    auto* accumulator = exec::Aggregate::value<Acc>(group);
+    if (isInvalid(accumulator)) {
+      return;
+    }
+    const auto overflow =
+        DecimalUtil::addWithOverflow(accumulator->sum, value, accumulator->sum);
+    if (overflow != 0) {
+      markInvalid(accumulator);
+      return;
+    }
+    accumulator->count += countDelta;
+  }
+
+  void addRawInputImpl(
+      char* singleGroup,
+      char** groups,
+      const SelectivityVector& rows,
+      const std::vector<VectorPtr>& args) {
+    decodedRaw_.decode(*args[0], rows);
+    rows.applyToSelected([&](vector_size_t i) {
+      if (!decodedRaw_.isNullAt(i)) {
+        addValue(
+            singleGroup == nullptr ? groups[i] : singleGroup,
+            static_cast<int128_t>(decodedRaw_.valueAt<TInput>(i)),
+            1);
+      }
+    });
+  }
+
+  void mergeAccumulator(char* group, const StringView& serialized) {
+    VELOX_CHECK_EQ(serialized.size(), Acc::serializedSize());
+    common::InputByteStream stream(serialized.data());
+    const int64_t otherCount = stream.read<int64_t>();
+    const int64_t otherOverflow = stream.read<int64_t>();
+    const uint64_t otherLowerSum = stream.read<uint64_t>();
+    const int64_t otherUpperSum = stream.read<int64_t>();
+
+    exec::Aggregate::clearNull(group);
+    auto* accumulator = exec::Aggregate::value<Acc>(group);
+    if (isInvalid(accumulator) || otherOverflow != 0) {
+      markInvalid(accumulator);
+      return;
+    }
+
+    const auto overflow = DecimalUtil::addWithOverflow(
+        accumulator->sum,
+        accumulator->sum,
+        HugeInt::build(otherUpperSum, otherLowerSum));
+    if (overflow != 0) {
+      markInvalid(accumulator);
+      return;
+    }
+    accumulator->count += otherCount;
+  }
+
+  bool tryComputeFinalValue(const Acc* accumulator, int128_t& finalValue)
+      const {
+    if (isInvalid(accumulator) || accumulator->count == 0) {
+      return false;
+    }
+
+    const int128_t sum = accumulator->sum;
+    const int64_t count = accumulator->count;
+    if (sum == std::numeric_limits<int128_t>::min() && count == -1) {
+      return false;
+    }
+    const int128_t quotient = sum / count;
+    int128_t remainder = sum % count;
+
+    // Round the rescaled fraction HALF_UP. Use int128 for the divisor so a
+    // negative INT64_MIN count can be negated safely, and track the signs
+    // explicitly so mixed-sign half ties round away from zero.
+    int resultSign = 1;
+    if (remainder < 0) {
+      remainder = -remainder;
+      resultSign = -1;
+    }
+    int128_t divisor = count;
+    if (divisor < 0) {
+      divisor = -divisor;
+      resultSign = -resultSign;
+    }
+
+    const int128_t rescale = DecimalUtil::kPowersOfTen[resultRescale_];
+    if (__builtin_mul_overflow(remainder, rescale, &remainder)) {
+      return false;
+    }
+    int128_t scaledRemainder = remainder / divisor;
+    const int128_t roundingRemainder = remainder % divisor;
+    // divisor is a positive int64 magnitude widened to int128, so divisor + 1
+    // is exact. This is equivalent to 2 * roundingRemainder >= divisor without
+    // performing another multiplication.
+    if (roundingRemainder >= (divisor + 1) / 2) {
+      ++scaledRemainder;
+    }
+    scaledRemainder *= resultSign;
+
+    int128_t scaledQuotient;
+    if (__builtin_mul_overflow(quotient, rescale, &scaledQuotient) ||
+        __builtin_add_overflow(scaledQuotient, scaledRemainder, &finalValue)) {
+      return false;
+    }
+    return DecimalUtil::valueInPrecisionRange(
+        finalValue, LongDecimalType::kMaxPrecision);
+  }
+
   template <bool singleGroup>
   void addIntermediateResultsImpl(
       char** groups,
@@ -326,7 +559,7 @@ class DecimalAverageAggregate : public DecimalAggregate<int128_t, TInput>,
       VELOX_USER_CHECK(
           !serialized.isNullAt(decodedIndex),
           "DECIMAL avg intermediate sum must not be null");
-      this->template mergeAccumulators<true>(
+      mergeAccumulator(
           groups[singleGroup ? 0 : i],
           serialized.valueAt<StringView>(decodedIndex));
     });
@@ -334,6 +567,7 @@ class DecimalAverageAggregate : public DecimalAggregate<int128_t, TInput>,
 
   /// Extra fractional digits of the result type over the input type.
   uint8_t resultRescale_;
+  DecodedVector decodedRaw_;
   DecodedVector decodedPartial_;
 };
 
