@@ -16,6 +16,9 @@
 #include <limits>
 #include <optional>
 
+#include "velox/exec/PlanNodeStats.h"
+#include "velox/exec/Spill.h"
+#include "velox/exec/tests/utils/TempDirectoryPath.h"
 #include "velox/functions/flinksql/aggregates/RegisterAggregateFunctions.h"
 #include "velox/functions/lib/aggregates/tests/utils/AggregationTestBase.h"
 #include "velox/functions/prestosql/aggregates/RegisterAggregateFunctions.h"
@@ -264,6 +267,66 @@ TEST_F(SumAggregationTest, decimalOverflowReturnsNullAndNextInputReplacesSum) {
   assertPartialFinalAggregation(
       makeRowVector({makeNullableFlatVector<int128_t>({max, 1, 7}, type)}),
       resetResult);
+}
+
+TEST_F(SumAggregationTest, decimalSpillGatePreservesOverflowHistory) {
+  auto runWithSpill = [](const core::PlanNodePtr& plan,
+                         const core::PlanNodeId& aggregationNodeId,
+                         const RowVectorPtr& expected,
+                         bool expectSpill) {
+    auto spillDirectory = exec::test::TempDirectoryPath::create();
+    exec::TestScopedSpillInjection scopedSpillInjection(100);
+    auto task = AssertQueryBuilder(plan)
+                    .config(core::QueryConfig::kSpillEnabled, true)
+                    .config(core::QueryConfig::kAggregationSpillEnabled, true)
+                    .spillDirectory(spillDirectory->getPath())
+                    .assertResults(expected);
+    const auto spilledBytes =
+        exec::toPlanStats(task->taskStats()).at(aggregationNodeId).spilledBytes;
+    if (expectSpill) {
+      ASSERT_GT(exec::injectedSpillCount(), 0);
+      ASSERT_GT(spilledBytes, 0);
+    } else {
+      EXPECT_EQ(exec::injectedSpillCount(), 0);
+      EXPECT_EQ(spilledBytes, 0);
+    }
+  };
+
+  const auto decimalType = DECIMAL(38, 0);
+  const std::vector<RowVectorPtr> decimalInput{
+      makeRowVector(
+          {makeFlatVector<int64_t>({0}),
+           makeNullableFlatVector<int128_t>(
+               {DecimalUtil::kLongDecimalMax}, decimalType)}),
+      makeRowVector(
+          {makeFlatVector<int64_t>({0, 0}),
+           makeNullableFlatVector<int128_t>({1, -1}, decimalType)})};
+  const auto decimalExpected = makeRowVector(
+      {makeFlatVector<int64_t>({0}),
+       makeFlatVector(std::vector<int128_t>{-1}, decimalType)});
+  core::PlanNodeId decimalNodeId;
+  const auto decimalPlan = PlanBuilder()
+                               .values(decimalInput)
+                               .singleAggregation({"c0"}, {"sum(c1)"})
+                               .capturePlanNodeId(decimalNodeId)
+                               .planNode();
+  AssertQueryBuilder(decimalPlan).assertResults(decimalExpected);
+  runWithSpill(decimalPlan, decimalNodeId, decimalExpected, false);
+
+  const std::vector<RowVectorPtr> integralInput{
+      makeRowVector(
+          {makeFlatVector<int64_t>({0}), makeFlatVector<int64_t>({1})}),
+      makeRowVector(
+          {makeFlatVector<int64_t>({0, 0}), makeFlatVector<int64_t>({2, 3})})};
+  const auto integralExpected = makeRowVector(
+      {makeFlatVector<int64_t>({0}), makeFlatVector<int64_t>({6})});
+  core::PlanNodeId integralNodeId;
+  const auto integralPlan = PlanBuilder()
+                                .values(integralInput)
+                                .singleAggregation({"c0"}, {"sum(c1)"})
+                                .capturePlanNodeId(integralNodeId)
+                                .planNode();
+  runWithSpill(integralPlan, integralNodeId, integralExpected, true);
 }
 
 TEST_F(SumAggregationTest, streamingAccumulatorRoundTrip) {

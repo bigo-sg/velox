@@ -17,7 +17,9 @@
 
 #include <gtest/gtest.h>
 
+#include <array>
 #include <cmath>
+#include <cstring>
 #include <limits>
 #include <optional>
 #include <vector>
@@ -83,6 +85,10 @@ class SumAggregateTest : public ::testing::Test,
       run(arg, true);
     }
 
+    bool supportsSpill() const {
+      return fn_->supportsSpill();
+    }
+
     void addSingleGroup(const VectorPtr& arg) {
       fn_->addSingleGroupRawInput(
           row_.data(), SelectivityVector(arg->size()), {arg}, false);
@@ -144,6 +150,34 @@ class SumAggregateTest : public ::testing::Test,
   };
 
   template <typename T>
+  void assertPositiveZero(Driver& driver) {
+    const auto actual = driver.value<T>();
+    ASSERT_TRUE(actual.has_value());
+    EXPECT_EQ(T{0}, actual.value());
+    EXPECT_FALSE(std::signbit(actual.value()));
+
+    std::array<unsigned char, sizeof(T)> bits{};
+    std::memcpy(bits.data(), &actual.value(), sizeof(T));
+    const std::array<unsigned char, sizeof(T)> positiveZeroBits{};
+    EXPECT_EQ(positiveZeroBits, bits);
+  }
+
+  template <typename T>
+  void testFreshRetractPositiveZero(const TypePtr& type) {
+    Driver source({type}, type, pool());
+    source.retract(makeNullableFlatVector<T>({T{0}}));
+    assertPositiveZero<T>(source);
+
+    Driver restored({type}, type, pool());
+    restored.addIntermediate(source.extractIntermediate());
+    assertPositiveZero<T>(restored);
+
+    Driver singleGroupRestored({type}, type, pool());
+    singleGroupRestored.addIntermediate(source.extractIntermediate(), true);
+    assertPositiveZero<T>(singleGroupRestored);
+  }
+
+  template <typename T>
   void testIntegralWrap(const TypePtr& type) {
     const auto max = std::numeric_limits<T>::max();
     const auto min = std::numeric_limits<T>::min();
@@ -166,6 +200,25 @@ TEST_F(SumAggregateTest, integralTypesWrapOnAccumulateAndRetract) {
   testIntegralWrap<int16_t>(SMALLINT());
   testIntegralWrap<int32_t>(INTEGER());
   testIntegralWrap<int64_t>(BIGINT());
+}
+
+TEST_F(SumAggregateTest, freshFloatingRetractPreservesPositiveZero) {
+  testFreshRetractPositiveZero<float>(REAL());
+  testFreshRetractPositiveZero<double>(DOUBLE());
+}
+
+TEST_F(SumAggregateTest, spillCapabilityIsScopedToDecimal) {
+  Driver integer({INTEGER()}, INTEGER(), pool());
+  Driver real({REAL()}, REAL(), pool());
+  Driver doublePrecision({DOUBLE()}, DOUBLE(), pool());
+  EXPECT_TRUE(integer.supportsSpill());
+  EXPECT_TRUE(real.supportsSpill());
+  EXPECT_TRUE(doublePrecision.supportsSpill());
+
+  Driver shortDecimal({DECIMAL(10, 2)}, DECIMAL(38, 2), pool());
+  Driver longDecimal({DECIMAL(38, 0)}, DECIMAL(38, 0), pool());
+  EXPECT_FALSE(shortDecimal.supportsSpill());
+  EXPECT_FALSE(longDecimal.supportsSpill());
 }
 
 TEST_F(SumAggregateTest, nullsZeroCountAndOverRetraction) {
@@ -293,6 +346,23 @@ TEST_F(SumAggregateTest, decimalOverflowIsNullAndNextInputReplacesSum) {
   EXPECT_EQ(std::nullopt, negativeCarry.value<int128_t>());
   negativeCarry.add(makeNullableFlatVector<int128_t>({-7}, type));
   EXPECT_EQ(static_cast<int128_t>(-7), negativeCarry.value<int128_t>());
+}
+
+TEST_F(SumAggregateTest, decimalOverflowHistorySurvivesIntermediateRoundTrip) {
+  const auto type = DECIMAL(38, 0);
+  Driver source({type}, type, pool());
+  source.add(
+      makeNullableFlatVector<int128_t>({DecimalUtil::kLongDecimalMax}, type));
+  source.add(makeNullableFlatVector<int128_t>({1, -1}, type));
+  ASSERT_EQ(static_cast<int128_t>(-1), source.value<int128_t>());
+
+  Driver restored({type}, type, pool());
+  restored.addIntermediate(source.extractIntermediate());
+  EXPECT_EQ(static_cast<int128_t>(-1), restored.value<int128_t>());
+
+  Driver singleGroupRestored({type}, type, pool());
+  singleGroupRestored.addIntermediate(source.extractIntermediate(), true);
+  EXPECT_EQ(static_cast<int128_t>(-1), singleGroupRestored.value<int128_t>());
 }
 
 TEST_F(SumAggregateTest, decimalMergeIgnoresNullSumButAddsCount) {

@@ -75,6 +75,14 @@ void HashAggregation::initialize() {
   std::vector<AggregateInfo> aggregateInfos = toAggregateInfo(
       *aggregationNode_, *operatorCtx_, numHashers, expressionEvaluator);
 
+  const auto supportsSpill = std::all_of(
+      aggregateInfos.begin(), aggregateInfos.end(), [](const auto& aggregate) {
+        return aggregate.function->supportsSpill();
+      });
+  if (!supportsSpill) {
+    spillConfig_.reset();
+  }
+
   // Check that aggregate result type match the output type.
   for (auto i = 0; i < aggregateInfos.size(); i++) {
     const auto& aggResultType = aggregateInfos[i].function->resultType();
