@@ -158,7 +158,7 @@ class AverageAggregateTest : public ::testing::Test,
       Driver driver({type}, type, pool());
       const T initial = static_cast<T>(1e16);
       const T value = static_cast<T>(1.0);
-      driver.addSingleGroup(makeFlatVector<T>({initial}));
+      driver.addSingleGroup(makeFlatVector<T>(std::vector<T>{initial}));
       driver.addSingleGroup(makeConstant<T>(value, 2));
       double expectedSum = initial;
       for (int i = 0; i < 2; ++i) {
@@ -176,9 +176,9 @@ class AverageAggregateTest : public ::testing::Test,
 
     for (bool dictionary : {false, true}) {
       Driver driver({type}, type, pool());
-      driver.addSingleGroup(makeFlatVector<T>({static_cast<T>(1e16)}));
+      driver.addSingleGroup(makeFlatVector<T>(std::vector<T>{static_cast<T>(1e16)}));
       VectorPtr batch =
-          makeFlatVector<T>({static_cast<T>(-1e16), static_cast<T>(1.0)});
+          makeFlatVector<T>(std::vector<T>{static_cast<T>(-1e16), static_cast<T>(1.0)});
       if (dictionary) {
         batch = wrapInDictionary(makeIndices({0, 1}), 2, batch);
       }
