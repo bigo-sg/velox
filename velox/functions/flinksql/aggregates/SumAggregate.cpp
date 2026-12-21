@@ -55,6 +55,12 @@ class SumAggregate : public exec::Aggregate,
     return alignof(Accumulator);
   }
 
+  bool supportsSpill() const override {
+    // A decimal overflow resets the sum on the next input. Reconstructing
+    // that order-dependent state from merged (sum, count) rows loses history.
+    return !kDecimal;
+  }
+
   void addRawInput(
       char** groups,
       const SelectivityVector& rows,
@@ -211,7 +217,9 @@ class SumAggregate : public exec::Aggregate,
       using U = std::make_unsigned_t<TResult>;
       return static_cast<TResult>(U{0} - static_cast<U>(value));
     } else {
-      return -value;
+      // Flink evaluates 0 - value for the first retraction. In particular,
+      // subtracting +0.0 from +0.0 must preserve the positive zero sign.
+      return TResult{0} - value;
     }
   }
 

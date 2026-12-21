@@ -89,6 +89,12 @@ class Aggregate {
     return false;
   }
 
+  /// Returns true if the accumulator can be spilled through its intermediate
+  /// representation without changing the aggregation semantics.
+  virtual bool supportsSpill() const {
+    return true;
+  }
+
   void setAllocator(HashStringAllocator* allocator) {
     setAllocatorInternal(allocator);
   }
