@@ -507,6 +507,15 @@ std::optional<Timestamp> flinkParseTimestampWithFormatter(
   if (parsed->timestamp.getNanos() > Timestamp::kMaxNanos) {
     return std::nullopt;
   }
+  // The seconds domain needs the same guard: the constructor's range checks
+  // are debug-only, so a release build would return a seconds-domain overflow
+  // (a year like 292278994) as a valid-looking row, where the debug build
+  // throws inside parse() and the catch above yields NULL. Flink's
+  // disposition is NULL.
+  const auto seconds = parsed->timestamp.getSeconds();
+  if (seconds < Timestamp::kMinSeconds || seconds > Timestamp::kMaxSeconds) {
+    return std::nullopt;
+  }
   // Flink's fromTemporalAccessor defaults a missing year to 1970, the engine
   // to 2000; the recomposition is strict — Feb 29 of the non-leap default
   // year throws on Flink, and the fallible wrapper yields NULL.
