@@ -89,8 +89,9 @@ class Aggregate {
     return false;
   }
 
-  /// Returns true if the accumulator can be spilled through its intermediate
-  /// representation without changing the aggregation semantics.
+  /// Returns true if the accumulator can go through its intermediate
+  /// representation without changing the aggregation semantics. That covers
+  /// a spill and a partial aggregation flush followed by the final merge.
   virtual bool supportsSpill() const {
     return true;
   }

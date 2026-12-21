@@ -61,6 +61,44 @@ class SumAggregationTest : public AggregationTestBase {
     AssertQueryBuilder(plan).assertResults(expectedResult);
   }
 
+  // Runs 'plan' with spill injection on and checks the result. 'expectSpill'
+  // says whether the aggregation node is expected to spill.
+  void assertSpill(
+      const core::PlanNodePtr& plan,
+      const core::PlanNodeId& aggregationNodeId,
+      const RowVectorPtr& expected,
+      bool expectSpill) {
+    auto spillDirectory = exec::test::TempDirectoryPath::create();
+    exec::TestScopedSpillInjection scopedSpillInjection(100);
+    auto builder = AssertQueryBuilder(plan);
+    builder.config(core::QueryConfig::kSpillEnabled, true)
+        .config(core::QueryConfig::kAggregationSpillEnabled, true)
+        .spillDirectory(spillDirectory->getPath());
+    std::shared_ptr<exec::Task> task;
+    auto actual = builder.copyResults(pool(), task);
+    velox::test::assertEqualVectors(expected, actual);
+    const auto spilledBytes =
+        exec::toPlanStats(task->taskStats()).at(aggregationNodeId).spilledBytes;
+    if (expectSpill) {
+      ASSERT_GT(exec::injectedSpillCount(), 0);
+      ASSERT_GT(spilledBytes, 0);
+    } else {
+      EXPECT_EQ(exec::injectedSpillCount(), 0);
+      EXPECT_EQ(spilledBytes, 0);
+    }
+  }
+
+  // How often a partial aggregation node flushed its groups ahead of the end.
+  static int64_t flushTimes(
+      const std::shared_ptr<exec::Task>& task,
+      const core::PlanNodeId& partialAggregationNodeId) {
+    const auto planStats = exec::toPlanStats(task->taskStats());
+    const auto& customStats =
+        planStats.at(partialAggregationNodeId).customStats;
+    const auto it = customStats.find("flushTimes");
+    return it == customStats.end() ? 0 : it->second.count;
+  }
+
   template <typename T>
   void testIntegralOverflow(const TypePtr& type) {
     const auto max = std::numeric_limits<T>::max();
@@ -270,39 +308,17 @@ TEST_F(SumAggregationTest, decimalOverflowReturnsNullAndNextInputReplacesSum) {
 }
 
 TEST_F(SumAggregationTest, decimalSpillGatePreservesOverflowHistory) {
-  auto runWithSpill = [](const core::PlanNodePtr& plan,
-                         const core::PlanNodeId& aggregationNodeId,
-                         const RowVectorPtr& expected,
-                         bool expectSpill) {
-    auto spillDirectory = exec::test::TempDirectoryPath::create();
-    exec::TestScopedSpillInjection scopedSpillInjection(100);
-    auto task = AssertQueryBuilder(plan)
-                    .config(core::QueryConfig::kSpillEnabled, true)
-                    .config(core::QueryConfig::kAggregationSpillEnabled, true)
-                    .spillDirectory(spillDirectory->getPath())
-                    .assertResults(expected);
-    const auto spilledBytes =
-        exec::toPlanStats(task->taskStats()).at(aggregationNodeId).spilledBytes;
-    if (expectSpill) {
-      ASSERT_GT(exec::injectedSpillCount(), 0);
-      ASSERT_GT(spilledBytes, 0);
-    } else {
-      EXPECT_EQ(exec::injectedSpillCount(), 0);
-      EXPECT_EQ(spilledBytes, 0);
-    }
-  };
-
   const auto decimalType = DECIMAL(38, 0);
   const std::vector<RowVectorPtr> decimalInput{
       makeRowVector(
-          {makeFlatVector<int64_t>({0}),
+          {makeFlatVector<int64_t>(std::vector<int64_t>{0}),
            makeNullableFlatVector<int128_t>(
                {DecimalUtil::kLongDecimalMax}, decimalType)}),
       makeRowVector(
           {makeFlatVector<int64_t>({0, 0}),
            makeNullableFlatVector<int128_t>({1, -1}, decimalType)})};
   const auto decimalExpected = makeRowVector(
-      {makeFlatVector<int64_t>({0}),
+      {makeFlatVector<int64_t>(std::vector<int64_t>{0}),
        makeFlatVector(std::vector<int128_t>{-1}, decimalType)});
   core::PlanNodeId decimalNodeId;
   const auto decimalPlan = PlanBuilder()
@@ -311,22 +327,158 @@ TEST_F(SumAggregationTest, decimalSpillGatePreservesOverflowHistory) {
                                .capturePlanNodeId(decimalNodeId)
                                .planNode();
   AssertQueryBuilder(decimalPlan).assertResults(decimalExpected);
-  runWithSpill(decimalPlan, decimalNodeId, decimalExpected, false);
+  assertSpill(decimalPlan, decimalNodeId, decimalExpected, false);
 
   const std::vector<RowVectorPtr> integralInput{
       makeRowVector(
-          {makeFlatVector<int64_t>({0}), makeFlatVector<int64_t>({1})}),
+          {makeFlatVector<int64_t>(std::vector<int64_t>{0}),
+           makeFlatVector<int64_t>(std::vector<int64_t>{1})}),
       makeRowVector(
           {makeFlatVector<int64_t>({0, 0}), makeFlatVector<int64_t>({2, 3})})};
   const auto integralExpected = makeRowVector(
-      {makeFlatVector<int64_t>({0}), makeFlatVector<int64_t>({6})});
+      {makeFlatVector<int64_t>(std::vector<int64_t>{0}),
+       makeFlatVector<int64_t>(std::vector<int64_t>{6})});
   core::PlanNodeId integralNodeId;
   const auto integralPlan = PlanBuilder()
                                 .values(integralInput)
                                 .singleAggregation({"c0"}, {"sum(c1)"})
                                 .capturePlanNodeId(integralNodeId)
                                 .planNode();
-  runWithSpill(integralPlan, integralNodeId, integralExpected, true);
+  assertSpill(integralPlan, integralNodeId, integralExpected, true);
+}
+
+// A floating-point sum is added row by row at the declared precision, so it
+// takes the same gate: no spill, and no subtotal of later rows. Row by row,
+// DOUBLE batches [1e16] and [-1e16, 1] give 1; added as a subtotal the second
+// batch rounds to -1e16 and the sum is 0. REAL batches [1e8] and [-1e8, 1]
+// behave the same way.
+TEST_F(SumAggregationTest, floatingPointSpillGatePreservesRowWiseSum) {
+  core::PlanNodeId doubleNodeId;
+  const auto doublePlan =
+      PlanBuilder()
+          .values(
+              {makeRowVector(
+                   {makeFlatVector<int64_t>(std::vector<int64_t>{0}),
+                    makeFlatVector<double>(std::vector<double>{1e16})}),
+               makeRowVector(
+                   {makeFlatVector<int64_t>({0, 0}),
+                    makeFlatVector<double>({-1e16, 1.0})})})
+          .singleAggregation({"c0"}, {"sum(c1)"})
+          .capturePlanNodeId(doubleNodeId)
+          .planNode();
+  const auto doubleExpected = makeRowVector(
+      {makeFlatVector<int64_t>(std::vector<int64_t>{0}),
+       makeFlatVector<double>(std::vector<double>{1.0})});
+  AssertQueryBuilder(doublePlan).assertResults(doubleExpected);
+  assertSpill(doublePlan, doubleNodeId, doubleExpected, false);
+
+  core::PlanNodeId realNodeId;
+  const auto realPlan =
+      PlanBuilder()
+          .values(
+              {makeRowVector(
+                   {makeFlatVector<int64_t>(std::vector<int64_t>{0}),
+                    makeFlatVector<float>(std::vector<float>{1e8f})}),
+               makeRowVector(
+                   {makeFlatVector<int64_t>({0, 0}),
+                    makeFlatVector<float>({-1e8f, 1.0f})})})
+          .singleAggregation({"c0"}, {"sum(c1)"})
+          .capturePlanNodeId(realNodeId)
+          .planNode();
+  const auto realExpected = makeRowVector(
+      {makeFlatVector<int64_t>(std::vector<int64_t>{0}),
+       makeFlatVector<float>(std::vector<float>{1.0f})});
+  AssertQueryBuilder(realPlan).assertResults(realExpected);
+  assertSpill(realPlan, realNodeId, realExpected, false);
+}
+
+// The companion function wraps the SUM aggregate, so the gate has to reach
+// the aggregate through the wrapper. States (sum, count) of DECIMAL(38, 0)
+// merged in a row: 10^38 - 1 and 1 overflow, and -1 replaces the null sum.
+TEST_F(SumAggregationTest, decimalCompanionSpillGatePreservesOverflowHistory) {
+  const auto decimalType = DECIMAL(38, 0);
+  auto states = [&](const std::vector<int128_t>& sums) {
+    return makeRowVector(
+        {makeFlatVector<int64_t>(std::vector<int64_t>(sums.size(), 0)),
+         makeRowVector(
+             {makeFlatVector(sums, decimalType),
+              makeFlatVector<int64_t>(std::vector<int64_t>(sums.size(), 1))})});
+  };
+  core::PlanNodeId nodeId;
+  const auto plan =
+      PlanBuilder()
+          .values({states({DecimalUtil::kLongDecimalMax}), states({1, -1})})
+          .singleAggregation({"c0"}, {"sum_merge_extract(c1)"})
+          .capturePlanNodeId(nodeId)
+          .planNode();
+  const auto expected = makeRowVector(
+      {makeFlatVector<int64_t>(std::vector<int64_t>{0}),
+       makeFlatVector(std::vector<int128_t>{-1}, decimalType)});
+  AssertQueryBuilder(plan).assertResults(expected);
+  assertSpill(plan, nodeId, expected, false);
+}
+
+// A partial aggregation flushes its groups when it reaches its memory limit,
+// which splits a group over two partial rows in the same way a spill does.
+// The gate covers the flush too: with the smallest memory limit, DECIMAL(38,
+// 0) batches [10^38 - 1] and [1, -1] still give -1 and the partial operator
+// does not flush. An integral sum keeps the flush: BIGINT batches [1] and [2,
+// 3] give 6, and the partial operator flushes at least once.
+TEST_F(SumAggregationTest, decimalPartialFlushGatePreservesOverflowHistory) {
+  auto run = [&](const RowVectorPtr& batch1,
+                 const RowVectorPtr& batch2,
+                 const std::string& aggregate,
+                 const RowVectorPtr& expected,
+                 bool expectFlush) {
+    core::PlanNodeId partialNodeId;
+    const auto plan = PlanBuilder()
+                          .values({batch1, batch2})
+                          .partialAggregation({"c0"}, {aggregate})
+                          .capturePlanNodeId(partialNodeId)
+                          .finalAggregation()
+                          .planNode();
+    auto builder = AssertQueryBuilder(plan);
+    // The smallest partial memory limit, and thresholds that give up on
+    // partial aggregation as soon as there is input: either one asks for a
+    // flush after the first batch.
+    builder.config(core::QueryConfig::kMaxPartialAggregationMemory, "1")
+        .config(core::QueryConfig::kAbandonPartialAggregationMinRows, "0")
+        .config(core::QueryConfig::kAbandonPartialAggregationMinPct, "0");
+    std::shared_ptr<exec::Task> task;
+    velox::test::assertEqualVectors(
+        expected, builder.copyResults(pool(), task));
+    const auto flushes = flushTimes(task, partialNodeId);
+    if (expectFlush) {
+      ASSERT_GE(flushes, 1);
+    } else {
+      EXPECT_EQ(0, flushes);
+    }
+  };
+
+  const auto decimalType = DECIMAL(38, 0);
+  run(makeRowVector(
+          {makeFlatVector<int64_t>(std::vector<int64_t>{0}),
+           makeFlatVector(
+               std::vector<int128_t>{DecimalUtil::kLongDecimalMax},
+               decimalType)}),
+      makeRowVector(
+          {makeFlatVector<int64_t>({0, 0}),
+           makeFlatVector(std::vector<int128_t>{1, -1}, decimalType)}),
+      "sum(c1)",
+      makeRowVector(
+          {makeFlatVector<int64_t>(std::vector<int64_t>{0}),
+           makeFlatVector(std::vector<int128_t>{-1}, decimalType)}),
+      false);
+  run(makeRowVector(
+          {makeFlatVector<int64_t>(std::vector<int64_t>{0}),
+           makeFlatVector<int64_t>(std::vector<int64_t>{1})}),
+      makeRowVector(
+          {makeFlatVector<int64_t>({0, 0}), makeFlatVector<int64_t>({2, 3})}),
+      "sum(c1)",
+      makeRowVector(
+          {makeFlatVector<int64_t>(std::vector<int64_t>{0}),
+           makeFlatVector<int64_t>(std::vector<int64_t>{6})}),
+      true);
 }
 
 TEST_F(SumAggregationTest, streamingAccumulatorRoundTrip) {
