@@ -237,7 +237,7 @@ class StatefulOperatorCheckpointTest : public exec::test::OperatorTestBase {
     planFragment.planNode = std::make_shared<core::ValuesNode>(
         core::PlanNodeId{"values"},
         std::vector<RowVectorPtr>{
-            makeRowVector({makeFlatVector<int64_t>({1})})});
+            makeRowVector({makeFlatVector<int64_t>(std::vector<int64_t>{1})})});
     executor_ = std::make_shared<folly::CPUThreadPoolExecutor>(1);
     task_ = StatefulTask::create(
         "StatefulOperatorCheckpointTest_task",
@@ -301,9 +301,15 @@ class StatefulOperatorCheckpointTest : public exec::test::OperatorTestBase {
     return keyed;
   }
 
-  // The one-row input every keyed spy keys on.
+  // The one-row input every keyed spy keys on. The explicit std::vector keeps
+  // the braced literal off the makeFlatVector<T>(size_t size) overload: {391}
+  // prefers that overload (a standard conversion beats the std::vector
+  // user-defined one) and builds 391 uninitialized rows, so the key the spies
+  // read and write is whatever the allocator handed out - stable enough to
+  // agree with itself in a debug build, different on every allocation in a
+  // release build, which makes the restored state unreadable.
   RowVectorPtr keyedInput() {
-    return makeRowVector({makeFlatVector<int64_t>({391})});
+    return makeRowVector({makeFlatVector<int64_t>(std::vector<int64_t>{391})});
   }
 
   std::shared_ptr<folly::CPUThreadPoolExecutor> executor_;

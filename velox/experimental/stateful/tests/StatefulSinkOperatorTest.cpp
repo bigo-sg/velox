@@ -313,8 +313,8 @@ TEST_F(StatefulSinkOperatorTest, realPlannerPathThreadsRowKindIntoDataSink) {
       connectorId, std::make_shared<CaptureInsertTableHandle>(true));
   auto source = std::make_shared<core::ValuesNode>(
       core::PlanNodeId{"vals"},
-      std::vector<RowVectorPtr>{
-          makeRowVector({"c"}, {makeFlatVector<int64_t>({1})})});
+      std::vector<RowVectorPtr>{makeRowVector(
+          {"c"}, {makeFlatVector<int64_t>(std::vector<int64_t>{1})})});
   auto tableWrite = std::make_shared<core::TableWriteNode>(
       core::PlanNodeId{"write"},
       ROW({"c"}, {BIGINT()}),
@@ -373,8 +373,8 @@ TEST_F(
       connectorId, std::make_shared<CaptureInsertTableHandle>(true));
   auto source = std::make_shared<core::ValuesNode>(
       core::PlanNodeId{"vals"},
-      std::vector<RowVectorPtr>{
-          makeRowVector({"_c0"}, {makeFlatVector<int64_t>({10})})});
+      std::vector<RowVectorPtr>{makeRowVector(
+          {"_c0"}, {makeFlatVector<int64_t>(std::vector<int64_t>{10})})});
   // Source column _c0 is written to the sink under the name user_c.
   auto tableWrite = std::make_shared<core::TableWriteNode>(
       core::PlanNodeId{"write"},
@@ -436,8 +436,8 @@ TEST_F(StatefulSinkOperatorTest, plannerSkipsRowKindWhenNotSupported) {
       connectorId, std::make_shared<CaptureInsertTableHandle>(false));
   auto source = std::make_shared<core::ValuesNode>(
       core::PlanNodeId{"vals"},
-      std::vector<RowVectorPtr>{
-          makeRowVector({"c"}, {makeFlatVector<int64_t>({1})})});
+      std::vector<RowVectorPtr>{makeRowVector(
+          {"c"}, {makeFlatVector<int64_t>(std::vector<int64_t>{1})})});
   auto tableWrite = std::make_shared<core::TableWriteNode>(
       core::PlanNodeId{"write"},
       ROW({"c"}, {BIGINT()}),
@@ -489,8 +489,8 @@ TEST_F(StatefulSinkOperatorTest, plannerAggregationPathWithRowKind) {
       connectorId, std::make_shared<CaptureInsertTableHandle>(true));
   auto source = std::make_shared<core::ValuesNode>(
       core::PlanNodeId{"vals"},
-      std::vector<RowVectorPtr>{
-          makeRowVector({"c"}, {makeFlatVector<int64_t>({1})})});
+      std::vector<RowVectorPtr>{makeRowVector(
+          {"c"}, {makeFlatVector<int64_t>(std::vector<int64_t>{1})})});
 
   // Global sum over "c"; the aggregation's declared input stays the original
   // N-column source (the planner passes aggregationNode through unchanged).

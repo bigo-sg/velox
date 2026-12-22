@@ -15,11 +15,6 @@
 name: Collect Build Metrics
 
 on:
-  pull_request:
-      paths:
-        - ".github/workflows/build-metrics.yml"
-        - "scripts/bm-report/**"
-
   workflow_dispatch:
     inputs:
       ref:
