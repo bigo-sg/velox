@@ -21,6 +21,7 @@
 #include "velox/functions/flinksql/aggregates/RegisterAggregateFunctions.h"
 #include "velox/functions/lib/aggregates/tests/utils/AggregationTestBase.h"
 #include "velox/functions/prestosql/aggregates/RegisterAggregateFunctions.h"
+#include "velox/type/DecimalUtil.h"
 #include "velox/vector/tests/utils/VectorTestBase.h"
 
 using namespace facebook::velox::exec::test;
@@ -386,6 +387,15 @@ TEST_F(AverageAggregationTest, avgDecimalSumOverflowReturnsNull) {
   assertSingleAggregation(
       {makeRowVector({makeNullableFlatVector<int128_t>(
           {k90E37, k90E37}, DECIMAL(38, 8))})},
+      {},
+      {"avg(c0)"},
+      expected);
+
+  // This sum exceeds DECIMAL(38) precision without overflowing int128_t.
+  const int128_t k60E37 = DecimalUtil::kPowersOfTen[37] * 6;
+  assertSingleAggregation(
+      {makeRowVector({makeNullableFlatVector<int128_t>(
+          {k60E37, k60E37}, DECIMAL(38, 8))})},
       {},
       {"avg(c0)"},
       expected);

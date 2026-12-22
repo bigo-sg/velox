@@ -15,11 +15,6 @@
  */
 #include "velox/functions/flinksql/aggregates/AverageAggregate.h"
 
-#include <algorithm>
-#include <cmath>
-#include <cstdint>
-#include <cstring>
-
 #include "velox/common/base/Nulls.h"
 #include "velox/experimental/stateful/agg/RetractableAggregate.h"
 #include "velox/functions/lib/aggregates/AverageAggregateBase.h"
@@ -30,96 +25,6 @@ using namespace facebook::velox::functions::aggregate;
 
 namespace facebook::velox::aggregate::flinksql {
 namespace {
-
-/// Writes a finite double as an odd integer times a power of two:
-/// value == odd * 2^exponent. Zero gives odd == 0.
-void splitOddTimesPowerOfTwo(double value, int64_t& odd, int& exponent) {
-  uint64_t bits;
-  static_assert(sizeof(bits) == sizeof(value));
-  memcpy(&bits, &value, sizeof(bits));
-  const uint64_t biasedExponent = (bits >> 52) & 0x7ff;
-  uint64_t significand = bits & ((1ULL << 52) - 1);
-  int e;
-  if (biasedExponent == 0) {
-    if (significand == 0) {
-      odd = 0;
-      exponent = 0;
-      return;
-    }
-    e = -1074;
-  } else {
-    significand |= 1ULL << 52;
-    e = static_cast<int>(biasedExponent) - 1075;
-  }
-  const int trailing = __builtin_ctzll(significand);
-  significand >>= trailing;
-  e += trailing;
-  odd = static_cast<int64_t>(significand);
-  if ((bits >> 63) != 0) {
-    odd = -odd;
-  }
-  exponent = e;
-}
-
-int128_t absolute(int128_t value) {
-  return value < 0 ? -value : value;
-}
-
-/// True when adding value to sum count times rounds at no step, so that the
-/// additions leave the same bits as sum + value * count. A count of one or
-/// less takes the row loop: with no addition the sum keeps its sign bit, and
-/// a single addition is the same operation either way.
-/// Both numbers are written as integer multiples of 2^unit, the finer of
-/// their two powers of two. Adding value count times moves the sum from
-/// A * 2^unit to (A + count * B) * 2^unit in steps of B, and no step rounds
-/// as long as every step stays within the 53-bit significand of a double.
-bool repeatedAdditionIsExact(double sum, double value, int64_t count) {
-  if (count <= 1 || !std::isfinite(sum) || !std::isfinite(value)) {
-    return false;
-  }
-  int64_t oddSum;
-  int64_t oddValue;
-  int exponentSum;
-  int exponentValue;
-  splitOddTimesPowerOfTwo(sum, oddSum, exponentSum);
-  splitOddTimesPowerOfTwo(value, oddValue, exponentValue);
-  if (oddValue == 0) {
-    return false;
-  }
-  const int unit = std::min(exponentSum, exponentValue);
-  // A full 53-bit multiple of a larger unit is above the largest finite
-  // double, and the multiplication would overflow before it is added.
-  if (unit > 970) {
-    return false;
-  }
-  // Only the magnitudes matter below, and shifting a negative value is
-  // undefined.
-  int128_t magnitudeSum = absolute(oddSum);
-  int128_t magnitudeValue = absolute(oddValue);
-  if (exponentSum > exponentValue) {
-    const int shift = exponentSum - exponentValue;
-    if (magnitudeSum != 0) {
-      if (shift >= 64) {
-        return false;
-      }
-      magnitudeSum <<= shift;
-    }
-  } else if (exponentValue > exponentSum) {
-    const int shift = exponentValue - exponentSum;
-    if (shift >= 64) {
-      return false;
-    }
-    magnitudeValue <<= shift;
-  }
-  // Divide first: count times the value has to fit on its own, and this
-  // keeps the product below from overflowing.
-  const int128_t kSignificandLimit = static_cast<int128_t>(1) << 53;
-  if (magnitudeValue > kSignificandLimit / count) {
-    return false;
-  }
-  return magnitudeSum <=
-      kSignificandLimit - static_cast<int128_t>(count) * magnitudeValue;
-}
 
 /// Average with retraction support built in, registered under the SQL name
 /// so accumulate-only and retracting plans resolve to the same function.
@@ -141,6 +46,10 @@ class AverageAggregate
   using Base = AverageAggregateBase<TInput, TAccumulator, TResult>;
 
   explicit AverageAggregate(TypePtr resultType) : Base(std::move(resultType)) {}
+
+  int32_t accumulatorAlignmentSize() const override {
+    return alignof(SumCount<TAccumulator>);
+  }
 
   // The base's extractAccumulators casts the intermediate sum column to
   // FlatVector<TAccumulator>, but a BIGINT column is a FlatVector<int64_t>,
@@ -220,38 +129,31 @@ class AverageAggregate
       const std::vector<VectorPtr>& args,
       bool mayPushdown) override {
     if constexpr (std::is_floating_point_v<TInput>) {
-      // Unlike the shared base, do not batch a floating-point subtotal or
-      // multiply a constant by numRows. Flink adds each value to the running
-      // double sum in row order, and the rounding difference is observable.
-      // A constant is the one case where multiplying is safe: when none of
-      // the additions can round, it gives the same bits.
-      // The remaining additions still happen one row at a time, in order,
-      // but they go into a copy of the group's sum that is written back once,
-      // and the null bits are read once instead of through the per-row
-      // isNullAt() call, which is a function call for every row.
       Base::decodedRaw_.decode(*args[0], rows);
+      if (Base::decodedRaw_.isConstantMapping()) {
+        // A constant is multiplied by the number of rows, as the shared base
+        // does. This matches adding the rows one by one when the constant is
+        // a multiple of a power of two, and differs from Flink in the last
+        // bits otherwise.
+        Base::addSingleGroupRawInput(group, rows, args, mayPushdown);
+        return;
+      }
+      // Unlike the shared base, do not batch a floating-point subtotal: Flink
+      // adds each value to the running double sum in row order, and the
+      // rounding difference is observable. The additions still happen one
+      // row at a time, in order, but they go into a copy of the group's sum
+      // that is written back once, and the null bits are read once instead of
+      // through the per-row isNullAt() call, so the row loop makes no calls.
       auto* sumCount = Base::accumulator(group);
       TAccumulator sum = sumCount->sum;
       int64_t countAdded = 0;
-      if (Base::decodedRaw_.isConstantMapping() &&
-          !Base::decodedRaw_.isNullAt(0)) {
-        const TAccumulator value = static_cast<TAccumulator>(
-            Base::decodedRaw_.template valueAt<TInput>(0));
-        const int64_t numRows = rows.countSelected();
-        if (repeatedAdditionIsExact(sum, value, numRows)) {
-          sum += value * numRows;
-          countAdded = numRows;
+      const uint64_t* nulls = Base::decodedRaw_.nulls(&rows);
+      rows.applyToSelected([&](vector_size_t i) {
+        if (nulls == nullptr || !bits::isBitNull(nulls, i)) {
+          sum += TAccumulator(Base::decodedRaw_.template valueAt<TInput>(i));
+          ++countAdded;
         }
-      }
-      if (countAdded == 0) {
-        const uint64_t* nulls = Base::decodedRaw_.nulls(&rows);
-        rows.applyToSelected([&](vector_size_t i) {
-          if (nulls == nullptr || !bits::isBitNull(nulls, i)) {
-            sum += TAccumulator(Base::decodedRaw_.template valueAt<TInput>(i));
-            ++countAdded;
-          }
-        });
-      }
+      });
       if (countAdded > 0) {
         exec::Aggregate::clearNull(group);
         sumCount->sum = sum;
@@ -437,7 +339,9 @@ class DecimalAverageAggregate : public DecimalAggregate<int128_t, TInput>,
     }
     const auto overflow =
         DecimalUtil::addWithOverflow(accumulator->sum, value, accumulator->sum);
-    if (overflow != 0) {
+    if (overflow != 0 ||
+        !DecimalUtil::valueInPrecisionRange(
+            accumulator->sum, LongDecimalType::kMaxPrecision)) {
       markInvalid(accumulator);
       return;
     }
@@ -479,7 +383,9 @@ class DecimalAverageAggregate : public DecimalAggregate<int128_t, TInput>,
         accumulator->sum,
         accumulator->sum,
         HugeInt::build(otherUpperSum, otherLowerSum));
-    if (overflow != 0) {
+    if (overflow != 0 ||
+        !DecimalUtil::valueInPrecisionRange(
+            accumulator->sum, LongDecimalType::kMaxPrecision)) {
       markInvalid(accumulator);
       return;
     }

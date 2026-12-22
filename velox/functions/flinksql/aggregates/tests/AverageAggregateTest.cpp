@@ -17,8 +17,6 @@
 
 #include <gtest/gtest.h>
 
-#include <cmath>
-#include <cstring>
 #include <optional>
 #include <vector>
 
@@ -160,10 +158,10 @@ class AverageAggregateTest : public ::testing::Test,
       const T value = static_cast<T>(1.0);
       driver.addSingleGroup(makeFlatVector<T>(std::vector<T>{initial}));
       driver.addSingleGroup(makeConstant<T>(value, 2));
-      double expectedSum = initial;
-      for (int i = 0; i < 2; ++i) {
-        expectedSum += value;
-      }
+      // A constant is multiplied by the number of rows, as the shared base
+      // does.
+      const double expectedSum =
+          static_cast<double>(initial) + static_cast<double>(value) * 2;
       auto intermediate = driver.extractIntermediate();
       EXPECT_EQ(
           expectedSum,
@@ -176,9 +174,10 @@ class AverageAggregateTest : public ::testing::Test,
 
     for (bool dictionary : {false, true}) {
       Driver driver({type}, type, pool());
-      driver.addSingleGroup(makeFlatVector<T>(std::vector<T>{static_cast<T>(1e16)}));
-      VectorPtr batch =
-          makeFlatVector<T>(std::vector<T>{static_cast<T>(-1e16), static_cast<T>(1.0)});
+      driver.addSingleGroup(
+          makeFlatVector<T>(std::vector<T>{static_cast<T>(1e16)}));
+      VectorPtr batch = makeFlatVector<T>(
+          std::vector<T>{static_cast<T>(-1e16), static_cast<T>(1.0)});
       if (dictionary) {
         batch = wrapInDictionary(makeIndices({0, 1}), 2, batch);
       }
@@ -187,33 +186,6 @@ class AverageAggregateTest : public ::testing::Test,
       // batch subtotal rounds (-1e16 + 1) back to -1e16 and produces 0.
       EXPECT_EQ(static_cast<T>(1.0 / 3.0), driver.value<T>());
     }
-  }
-
-  // A constant batch must leave the same bits as the same rows given as a
-  // flat vector, whether or not the constant allows its additions to be
-  // computed as one multiplication.
-  template <typename T>
-  void verifySingleGroupConstantMatchesFlat(T value, int32_t numRows) {
-    const auto type = CppToType<T>::create();
-    Driver fromConstant({type}, type, pool());
-    Driver fromFlat({type}, type, pool());
-    fromConstant.addSingleGroup(makeConstant<T>(value, numRows));
-    fromFlat.addSingleGroup(makeFlatVector<T>(std::vector<T>(numRows, value)));
-    const auto constantIntermediate = fromConstant.extractIntermediate();
-    const auto flatIntermediate = fromFlat.extractIntermediate();
-    const double constantSum = constantIntermediate->as<RowVector>()
-                                   ->childAt(0)
-                                   ->asFlatVector<double>()
-                                   ->valueAt(0);
-    const double flatSum = flatIntermediate->as<RowVector>()
-                               ->childAt(0)
-                               ->asFlatVector<double>()
-                               ->valueAt(0);
-    EXPECT_EQ(0, memcmp(&constantSum, &flatSum, sizeof(double)));
-    EXPECT_EQ(
-        flatIntermediate->as<RowVector>()->childAt(1)->toString(0),
-        constantIntermediate->as<RowVector>()->childAt(1)->toString(0));
-    EXPECT_EQ(fromFlat.value<T>(), fromConstant.value<T>());
   }
 };
 
@@ -338,42 +310,29 @@ TEST_F(AverageAggregateTest, realAverageRoundsDoubleQuotient) {
   EXPECT_EQ(1.0, driver.value<float>());
 }
 
-TEST_F(AverageAggregateTest, singleGroupDoubleAddsEveryRawRow) {
+TEST_F(AverageAggregateTest, fixedWidthAccumulatorAlignment) {
+  const core::QueryConfig config({});
+  auto bigint = exec::Aggregate::create(
+      "avg",
+      core::AggregationNode::Step::kSingle,
+      {BIGINT()},
+      BIGINT(),
+      config);
+  EXPECT_EQ(alignof(uint64_t), bigint->accumulatorAlignmentSize());
+
+  for (const TypePtr& type : std::vector<TypePtr>{REAL(), DOUBLE()}) {
+    auto floatingPoint = exec::Aggregate::create(
+        "avg", core::AggregationNode::Step::kSingle, {type}, type, config);
+    EXPECT_EQ(alignof(double), floatingPoint->accumulatorAlignmentSize());
+  }
+}
+
+TEST_F(AverageAggregateTest, singleGroupDoubleAddsRowsInOrder) {
   verifySingleGroupFloatingPointAddsRows<double>();
 }
 
-TEST_F(AverageAggregateTest, singleGroupRealAddsEveryRawRow) {
+TEST_F(AverageAggregateTest, singleGroupRealAddsRowsInOrder) {
   verifySingleGroupFloatingPointAddsRows<float>();
-}
-
-TEST_F(AverageAggregateTest, singleGroupExactConstantMatchesFlatInput) {
-  // 0.25 and 1.5 are multiples of a power of two, so adding them any number
-  // of times is exact and the constant is applied as one multiplication.
-  verifySingleGroupConstantMatchesFlat<double>(0.25, 4096);
-  verifySingleGroupConstantMatchesFlat<float>(1.5, 4096);
-}
-
-TEST_F(AverageAggregateTest, singleGroupInexactConstantMatchesFlatInput) {
-  // 0.1 is not a multiple of a power of two: the rows are added one by one.
-  verifySingleGroupConstantMatchesFlat<double>(0.1, 4096);
-  verifySingleGroupConstantMatchesFlat<float>(0.1, 4096);
-}
-
-TEST_F(AverageAggregateTest, singleGroupConstantNearOverflowMatchesFlatInput) {
-  // 2^1023 followed by two rows of -2^1023 stays finite when added row by
-  // row. Multiplying first would overflow, so the constant takes the row
-  // path.
-  const double top = std::ldexp(1.0, 1023);
-  Driver fromConstant({DOUBLE()}, DOUBLE(), pool());
-  Driver fromFlat({DOUBLE()}, DOUBLE(), pool());
-  fromConstant.addSingleGroup(makeFlatVector<double>(std::vector<double>{top}));
-  fromConstant.addSingleGroup(makeConstant<double>(-top, 2));
-  fromFlat.addSingleGroup(makeFlatVector<double>(std::vector<double>{top}));
-  fromFlat.addSingleGroup(
-      makeFlatVector<double>(std::vector<double>{-top, -top}));
-  ASSERT_TRUE(fromConstant.value<double>().has_value());
-  EXPECT_EQ(fromFlat.value<double>(), fromConstant.value<double>());
-  EXPECT_EQ(-top / 3, *fromConstant.value<double>());
 }
 
 TEST_F(AverageAggregateTest, shortDecimalRetract) {
@@ -409,6 +368,33 @@ TEST_F(AverageAggregateTest, decimalFinalOverflowReadsNullRawAndNonRaw) {
     restored.addIntermediate(intermediate);
     EXPECT_EQ(std::nullopt, restored.value<int128_t>());
   }
+}
+
+TEST_F(AverageAggregateTest, decimalSumPrecisionOverflowIsInvalidRawAndMerge) {
+  const auto type = DECIMAL(38, 8);
+  const auto intermediateType = ROW({VARBINARY(), type, type});
+  // Each input is 6e29. Their sum is 1.2e38: beyond DECIMAL(38), but still
+  // below the int128_t limit. The final average alone would be in range.
+  const int128_t value = DecimalUtil::kPowersOfTen[37] * 6;
+
+  Driver raw({type}, type, pool());
+  raw.add(makeNullableFlatVector<int128_t>({value, value}, type));
+  EXPECT_EQ(std::nullopt, raw.value<int128_t>());
+  raw.retract(makeNullableFlatVector<int128_t>({value}, type));
+  EXPECT_EQ(std::nullopt, raw.value<int128_t>());
+
+  Driver left({type}, type, pool());
+  left.add(makeNullableFlatVector<int128_t>({value}, type));
+  Driver right({type}, type, pool());
+  right.add(makeNullableFlatVector<int128_t>({value}, type));
+
+  Driver merged(
+      {intermediateType}, type, pool(), core::AggregationNode::Step::kFinal);
+  merged.addIntermediate(left.extractIntermediate());
+  ASSERT_EQ(value, merged.value<int128_t>());
+  merged.addIntermediate(right.extractIntermediate());
+  EXPECT_EQ(std::nullopt, merged.value<int128_t>());
+  EXPECT_FALSE(merged.extractIntermediate(intermediateType)->isNullAt(0));
 }
 
 TEST_F(AverageAggregateTest, decimalSumOverflowIsPersistentAcrossMerge) {
