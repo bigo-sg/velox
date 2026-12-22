@@ -118,8 +118,10 @@ class FileSystemWriteConfig {
     std::unordered_map<std::string, std::string> rawConfigs =
         config_->rawConfigsCopy();
     rawConfigs.insert(configs.begin(), configs.end());
+    // These table options select the writer format and INT96 convention.
     for (const auto* key :
-         {kConnector,
+         {kFormat,
+          kConnector,
           kHiveVersion,
           kWriteInt96Timestamp,
           kWriteInt96TimestampTimezone}) {

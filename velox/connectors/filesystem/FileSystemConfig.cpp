@@ -171,11 +171,25 @@ const bool FileSystemWriteConfig::writeInt96AsTimestamp() {
 
 std::string FileSystemWriteConfig::int96TimestampTimezone(
     const config::ConfigBase& sessionProperties) const {
-  if (auto timezone = config_->get<std::string>(kWriteInt96TimestampTimezone)) {
+  if (auto timezone = config_->get<std::string>(kWriteInt96TimestampTimezone);
+      timezone && !timezone->empty()) {
     return *timezone;
   }
+  if (!isHiveTable()) {
+    return "";
+  }
   const auto hiveVersion = config_->get<std::string>(kHiveVersion, "");
-  if (!isHiveTable() || hiveVersion.rfind("2.", 0) != 0) {
+  const bool isHive2 = hiveVersion.rfind("2.", 0) == 0;
+  const bool isHive3 = hiveVersion.rfind("3.", 0) == 0;
+  VELOX_USER_CHECK(
+      (isHive2 || isHive3) && hiveVersion.size() > 2 && hiveVersion[2] >= '0' &&
+          hiveVersion[2] <= '9',
+      "Hive INT96 writes require '{}' for Hive 2.x or 3.x, got '{}'. Set "
+      "'{}' explicitly to select the reader's timestamp convention.",
+      kHiveVersion,
+      hiveVersion,
+      kWriteInt96TimestampTimezone);
+  if (isHive3) {
     return "";
   }
   auto timezone = sessionProperties.get<std::string>(kJvmTimezone, "");

@@ -125,11 +125,11 @@ class FileSystemConnectorTest : public FileSystemConnectorTestBase {
     parquet::registerParquetWriterFactory();
     const auto unregister =
         folly::makeGuard([] { parquet::unregisterParquetWriterFactory(); });
-    // The shared fixture is configured for CSV at connector level.
     auto fsConnector = FileSystemConnectorFactory().newConnector(
         "test-parquet",
         std::make_shared<const config::ConfigBase>(
-            std::unordered_map<std::string, std::string>{}));
+            std::unordered_map<std::string, std::string>{
+                {FileSystemWriteConfig::kFormat, "csv"}}));
     auto queryCtx = createQueryCtx(sessionTimezone, true, sessionProperties);
     auto tableHandle =
         std::make_shared<connector::filesystem::FileSystemInsertTableHandle>(
@@ -263,13 +263,16 @@ TEST_F(FileSystemConnectorTest, testWriteConfigInt96Timestamp) {
           ->writeInt96AsTimestamp());
 
   const auto connectorDefaults = makeWriteConfig(
-      {{FileSystemWriteConfig::kWriteInt96Timestamp, "true"},
+      {{FileSystemWriteConfig::kFormat, "csv"},
+       {FileSystemWriteConfig::kWriteInt96Timestamp, "true"},
        {FileSystemWriteConfig::kWriteInt96TimestampTimezone, "UTC"}});
   const auto tableConfig =
       connectorDefaults->updateAndGetAllConfigs<FileSystemWriteConfig>(
-          {{FileSystemWriteConfig::kWriteInt96Timestamp, "false"},
+          {{FileSystemWriteConfig::kFormat, "parquet"},
+           {FileSystemWriteConfig::kWriteInt96Timestamp, "false"},
            {FileSystemWriteConfig::kWriteInt96TimestampTimezone,
             "Asia/Shanghai"}});
+  EXPECT_EQ(tableConfig->getFormat(), dwio::common::FileFormat::PARQUET);
   EXPECT_FALSE(tableConfig->writeInt96AsTimestamp());
   const config::ConfigBase sessionProperties(
       std::unordered_map<std::string, std::string>{
@@ -289,6 +292,37 @@ TEST_F(FileSystemConnectorTest, testWriteConfigInt96Timestamp) {
       "Hive 2.3.9 INT96 writes need the TaskManager JVM time zone");
 }
 
+TEST_F(FileSystemConnectorTest, testWriteConfigInt96HiveVersion) {
+  const config::ConfigBase sessionProperties(
+      std::unordered_map<std::string, std::string>{
+          {FileSystemWriteConfig::kJvmTimezone, "Asia/Shanghai"}});
+  std::unordered_map<std::string, std::string> tableParams{
+      {FileSystemWriteConfig::kConnector, "hive"},
+      {FileSystemWriteConfig::kFormat, "parquet"},
+  };
+  VELOX_ASSERT_THROW(
+      makeWriteConfig(tableParams)->int96TimestampTimezone(sessionProperties),
+      "Hive INT96 writes require 'hive-version' for Hive 2.x or 3.x, got ''");
+
+  for (const auto* version : {"1.2.2", "3.unknown"}) {
+    tableParams[FileSystemWriteConfig::kHiveVersion] = version;
+    VELOX_ASSERT_THROW(
+        makeWriteConfig(tableParams)->int96TimestampTimezone(sessionProperties),
+        "Hive INT96 writes require 'hive-version' for Hive 2.x or 3.x");
+  }
+
+  tableParams[FileSystemWriteConfig::kHiveVersion] = "3.1.3";
+  EXPECT_TRUE(makeWriteConfig(tableParams)
+                  ->int96TimestampTimezone(sessionProperties)
+                  .empty());
+
+  tableParams.erase(FileSystemWriteConfig::kHiveVersion);
+  tableParams[FileSystemWriteConfig::kWriteInt96TimestampTimezone] = "UTC";
+  EXPECT_EQ(
+      makeWriteConfig(tableParams)->int96TimestampTimezone(sessionProperties),
+      "UTC");
+}
+
 #ifdef VELOX_ENABLE_PARQUET
 TEST_F(FileSystemConnectorTest, testParquetTimestampInt96WriteReadRoundTrip) {
   const RowTypePtr schema = ROW({"event_time"}, {TIMESTAMP()});
@@ -300,6 +334,7 @@ TEST_F(FileSystemConnectorTest, testParquetTimestampInt96WriteReadRoundTrip) {
   tableParams[FileSystemWriteConfig::kPath] = dataPath;
   tableParams[FileSystemWriteConfig::kFormat] = "parquet";
   tableParams[FileSystemWriteConfig::kConnector] = "hive";
+  tableParams[FileSystemWriteConfig::kHiveVersion] = "3.1.3";
 
   const std::string targetFilePath =
       writeParquetViaDataSink(schema, input, tableParams);
@@ -403,6 +438,38 @@ TEST_F(FileSystemConnectorTest, testParquetTimestampInt96HiveTimezone) {
   const auto optInFile = writeParquetViaDataSink(schema, input, tableParams);
   assertParquetTimestampRoundTrip(
       optInFile, schema, expected, memoryPool.get());
+}
+
+TEST_F(
+    FileSystemConnectorTest,
+    testParquetTimestampInt96HiveTimezoneBoundaries) {
+  const auto schema = ROW({"event_time"}, {TIMESTAMP()});
+  // The input seconds encode local clock fields. Java Calendar in
+  // America/Los_Angeles shifts the spring gap forward and chooses
+  // the later instant in the fall overlap.
+  const auto input = makeRowVector({makeFlatVector<Timestamp>({
+      Timestamp(1'615'689'000, 0), // 2021-03-14 02:30:00
+      Timestamp(1'636'248'600, 0), // 2021-11-07 01:30:00
+      Timestamp(-86'401, 123'456'789), // 1969-12-30 23:59:59.123456789
+  })});
+  const auto expected = makeRowVector({makeFlatVector<Timestamp>({
+      Timestamp(1'615'717'800, 0), // 2021-03-14 10:30:00Z
+      Timestamp(1'636'277'400, 0), // 2021-11-07 09:30:00Z
+      Timestamp(-57'601, 123'456'789), // 1969-12-31 07:59:59.123456789Z
+  })});
+  const config::ConfigBase sessionProperties(
+      std::unordered_map<std::string, std::string>{
+          {FileSystemWriteConfig::kJvmTimezone, "America/Los_Angeles"}});
+  const auto file = writeParquetViaDataSink(
+      schema,
+      input,
+      {{FileSystemWriteConfig::kPath, dataPath},
+       {FileSystemWriteConfig::kFormat, "parquet"},
+       {FileSystemWriteConfig::kConnector, "hive"},
+       {FileSystemWriteConfig::kHiveVersion, "2.3.9"}},
+      "UTC",
+      &sessionProperties);
+  assertParquetTimestampRoundTrip(file, schema, expected, memoryPool.get());
 }
 #endif // VELOX_ENABLE_PARQUET
 

@@ -30,9 +30,6 @@ This guide is intended for Velox contributors and developers of Velox-based appl
     develop/timestamp
     develop/gluten_flink_parquet_int96
     develop/gluten_flink_session_timezone
-    develop/gluten_flink_timestamp_types
-    develop/gluten_flink_timestamp_golden_matrix
-    develop/gluten_flink_pr128_testing
     develop/testing
     develop/debugging
     develop/TpchBenchmark

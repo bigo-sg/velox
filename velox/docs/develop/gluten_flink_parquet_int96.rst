@@ -28,33 +28,30 @@ setting.
 Hive INT96 wall times
 ---------------------
 
-Gluten-Flink passes the Hive catalog version and the TaskManager's default
-JVM time zone to Velox. By default, a Hive 2 catalog Parquet sink interprets
-input timestamps as wall times in that JVM time zone and writes the
-corresponding UTC instants. Hive 2 readers using the same local time zone
-recover the original wall times.
+Gluten-Flink passes the Hive catalog version as ``hive-version`` and the
+TaskManager's default JVM time zone as ``jvm_timezone``. A Hive 2 catalog sink
+interprets input timestamps as local times in the JVM time zone and writes the
+corresponding UTC instants. A Hive 2 ``ParquetHiveSerDe`` reader using the same
+zone recovers the original local times.
 
-Hive 3 catalog sinks keep the input timestamp values, matching the Flink
-Hive 3 vectorized reader's wall-time convention. This is also the default
-for filesystem tables and when the planner supplies no Hive version.
+Hive 3 catalog sinks keep the input timestamp values, matching the Flink Hive 3
+vectorized writer and reader. Filesystem tables that opt into INT96 also keep the
+input values by default. Hive INT96 writes with an unavailable or unsupported
+Hive version require an explicit write time zone.
 ``table.local-time-zone`` controls Flink SQL session semantics independently
 of these write defaults.
 
 Set ``parquet.write.int96.timestamp.time-zone`` explicitly to override the
-default. For example, set ``Asia/Shanghai`` when writing for a Hive 2 reader
-in that time zone from a filesystem table or an older planner. An explicit
-value applies to both Hive tables and filesystem tables that opt in to INT96.
+default. Set ``Asia/Shanghai`` for a Hive 2 reader that uses that zone, or
+``UTC`` to preserve the input values. An explicit value applies to both Hive
+tables and filesystem tables that opt into INT96.
 
-INT96 carries no time zone metadata. Use the same reader convention across
-files in a table. Changing either setting affects new files only. Existing
-INT64 files still need to be rewritten if the chosen Hive reader cannot read
-them.
-
-Out of scope (see :doc:`gluten_flink_timestamp_types`)
--------------------------------------------------------
-
-SQL CAST between ``TIMESTAMP`` and ``TIMESTAMP_LTZ``, precision changes, and
-full Flink golden-matrix coverage are tracked under issue **#125** and Velox PR **#127**, not PR **#128**.
+INT96 carries no time zone metadata. Cross-engine readers can display the same
+file differently. For example, a reader that treats the stored value as a UTC
+instant displays a Hive 3 local time differently in a non-UTC session. Use the
+same reader convention across files in a table. Changing a write setting
+affects new files only. Rewrite existing INT64 files if the chosen Hive reader
+cannot read them.
 
 Tests
 -----
@@ -63,7 +60,20 @@ Tests
 * ``FileSystemConnectorTest.testParquetTimestampInt96WriteReadRoundTrip`` — sink write, INT96 metadata, read-back.
 * ``FileSystemConnectorTest.testParquetTimestampInt64WhenInt96Disabled`` — explicit INT64 path for Hive and the ordinary filesystem default.
 * ``FileSystemConnectorTest.testParquetTimestampInt96HiveTimezone`` — Hive 2 JVM-time-zone conversion, Hive 3 wall-time preservation, and explicit time-zone override for scalar and nested timestamps.
+* ``FileSystemConnectorTest.testParquetTimestampInt96HiveTimezoneBoundaries`` — Hive 2 DST gap and overlap handling and fractional nanoseconds before the epoch.
 * ``ColumnWriterTest.Int96NanosOfDayBeforeEpoch`` — Julian day and non-negative nanoseconds of day for negative epoch values.
 * ``TimeZoneMapTest.getTimeZoneID`` — named offsets with a minute component.
 
-See :doc:`gluten_flink_pr128_testing` for example ``ctest`` / binary invocations.
+From the Velox build directory, run the connector regressions with:
+
+.. code-block:: console
+
+   cmake --build . --target velox_filesystem_connector_test
+   ./velox/connectors/filesystem/tests/velox_filesystem_connector_test \
+     --gtest_filter='FileSystemConnectorTest.testWriteConfigInt96*:FileSystemConnectorTest.testParquetTimestamp*'
+
+For read-back validation, use a non-UTC TaskManager JVM time zone and a different
+Flink SQL session time zone. Compare the rows read by the Hive 2 SerDe and the
+Flink Hive 3 vectorized reader from files produced for their respective
+conventions. Include an explicit ``GMT+05:30`` override and a fractional
+timestamp before 1970.

@@ -8,19 +8,20 @@ Gluten-Flink maps this to Velox ``QueryConfig``:
 * ``session_timezone`` ← ``table.local-time-zone`` (IANA id, e.g. ``Asia/Shanghai``)
 * ``adjust_timestamp_to_session_timezone`` ← streaming default ``true`` for GFV
 
-These keys affect flinksql builtins such as ``from_unixtime``, ``unix_timestamp``,
-``cast(varchar AS timestamp)`` (via Presto cast hooks), and ``current_date``.
+The Flink SQL functions ``from_unixtime``, ``unix_timestamp``, and
+``current_date`` use the session time zone independently of the adjustment flag.
+The generic Velox ``cast(varchar AS timestamp)`` uses both settings.
 
-Regression tests: ``SessionTimezoneCompatibilityTest`` (Gluten config bundle) and
-``DateTimeFunctionsTest`` (function-level Flink goldens).
+``SessionTimezoneCompatibilityTest`` covers the native cast using these query
+settings directly. Function-level coverage lives in ``DateTimeFunctionsTest``
+and ``TemporalFunctionsTest``.
 
-Scope
------
+From the Velox build directory:
 
-PR **#128** pins the **pair** of session keys with ``from_unixtime``,
-``unix_timestamp``, ``cast(varchar AS timestamp)``, and ``current_date`` only.
-``TIMESTAMP_LTZ``, ``NOW`` / ``CURRENT_TIMESTAMP``, and CAST precision matrices
-are **#125** / **#127** (see :doc:`gluten_flink_timestamp_types`).
+.. code-block:: console
 
-Parquet Hive timestamp **encoding** is documented in :doc:`gluten_flink_parquet_int96`.
-How to run the PR tests: :doc:`gluten_flink_pr128_testing`.
+   cmake --build . --target velox_functions_flinksql_test
+   ./velox/functions/flinksql/tests/velox_functions_flinksql_test \
+     --gtest_filter='SessionTimezoneCompatibilityTest.*'
+
+See :doc:`gluten_flink_parquet_int96` for the separate Hive write-time setting.
