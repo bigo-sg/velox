@@ -329,15 +329,15 @@ StatefulOperatorPtr StatefulPlanner::transformStreamWindowAggregationOperator(
           planNode.node());
   VELOX_CHECK(windowAggNode, "Failed to cast to StreamWindowAggregationNode");
 
-  // Only TUMBLE windows are supported; the operator rejects the other
-  // window types at initialize() as well.
+  // Only TUMBLE and HOP windows are supported; the operator rejects the
+  // other window types at initialize() as well.
   const auto windowType = Window::getType(windowAggNode->windowType());
   VELOX_CHECK_NOT_NULL(
       windowAggNode->keyedStateSpec(),
       "StreamWindowAggregationNode must carry a StateKeySpec");
   VELOX_USER_CHECK(
-      windowType == WindowType::TUMBLE,
-      "StreamWindowAggregation supports only TUMBLE windows; HOP / "
+      windowType == WindowType::TUMBLE || windowType == WindowType::HOP,
+      "StreamWindowAggregation supports TUMBLE and HOP windows; "
       "SESSION / CUMULATE are not supported yet (windowType={})",
       windowAggNode->windowType());
 

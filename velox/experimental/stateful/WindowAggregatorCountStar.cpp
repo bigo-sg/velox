@@ -24,7 +24,8 @@ namespace facebook::velox::stateful {
 // < 0). A filtered COUNT(*) is not a count star: the empty-window check
 // stays disabled and zero-count windows emit.
 int32_t findCountStarIndex(
-    const std::vector<core::AggregationNode::Aggregate>& aggregates) {
+    const std::vector<core::AggregationNode::Aggregate>& aggregates,
+    bool requireCountStar) {
   int32_t index = -1;
   for (size_t i = 0; i < aggregates.size(); ++i) {
     const auto& aggregate = aggregates[i];
@@ -34,6 +35,11 @@ int32_t findCountStarIndex(
       index = static_cast<int32_t>(i);
       break;
     }
+  }
+  if (requireCountStar) {
+    VELOX_CHECK(
+        index >= 0,
+        "Hopping window requires a COUNT(*) in the aggregate functions.");
   }
   return index;
 }

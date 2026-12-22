@@ -36,6 +36,7 @@ velox_add_library(
   CombinedWatermarkStatus.cpp
   WindowAggregator.cpp
   WindowAggregatorCountStar.cpp
+  WindowAggregatorHopMerge.cpp
   LocalWindowAggregator.cpp
   window/WindowSliceAssigner.cpp
   GroupWindowAggregator.cpp
