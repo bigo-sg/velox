@@ -19,6 +19,7 @@
 
 #include <folly/init/Init.h>
 #include <gtest/gtest.h>
+#include <array>
 #include <stdexcept>
 
 #include "velox/common/base/tests/GTestUtils.h"
@@ -33,6 +34,8 @@
 #include "velox/experimental/stateful/StateKeySpec.h"
 #include "velox/experimental/stateful/StatefulOperator.h"
 #include "velox/experimental/stateful/StatefulPlanNode.h"
+#include "velox/experimental/stateful/StatefulPlanner.h"
+#include "velox/experimental/stateful/StatefulTask.h"
 #include "velox/experimental/stateful/StreamElement.h"
 #include "velox/experimental/stateful/state/CheckpointStream.h"
 #include "velox/experimental/stateful/state/StateBackend.h"
@@ -390,8 +393,53 @@ class WindowAggregatorTest : public exec::test::OperatorTestBase {
     return aggregate;
   }
 
+  // SUM(d) over the DOUBLE measure of the merge-order tests.
+  core::AggregationNode::Aggregate sumOfD() {
+    core::AggregationNode::Aggregate aggregate;
+    aggregate.call = std::make_shared<core::CallTypedExpr>(
+        DOUBLE(),
+        std::vector<core::TypedExprPtr>{
+            std::make_shared<core::FieldAccessTypedExpr>(DOUBLE(), "d")},
+        "sum");
+    aggregate.rawInputTypes = {DOUBLE()};
+    return aggregate;
+  }
+
+  StreamElementPtr doubleRecord(
+      const std::vector<int64_t>& tsMillis,
+      const std::vector<double>& values) {
+    std::vector<Timestamp> ts;
+    for (auto ms : tsMillis) {
+      ts.push_back(Timestamp::fromMillis(ms));
+    }
+    return std::make_shared<StreamRecord>(
+        "window-agg",
+        makeRowVector(
+            {"k", "ts", "d"},
+            {
+                makeFlatVector<int64_t>(
+                    std::vector<int64_t>(tsMillis.size(), 1)),
+                makeFlatVector<Timestamp>(ts),
+                makeFlatVector<double>(values),
+            }));
+  }
+
+  // A (window_start, window_end) pair.
+  static std::pair<int64_t, int64_t> bounds(int64_t start, int64_t end) {
+    return {start, end};
+  }
+
+  // [window_start, window_end) of a captured window result row.
+  std::pair<int64_t, int64_t> windowBounds(const RowVectorPtr& out) {
+    return {
+        out->childAt(1)->asFlatVector<Timestamp>()->valueAt(0).toMillis(),
+        out->childAt(2)->asFlatVector<Timestamp>()->valueAt(0).toMillis()};
+  }
+
   // Window type codes of the plan node (velox WindowType).
   static constexpr int kHop = 0;
+  std::vector<std::string> checkpoint_;
+  static constexpr int kSession = 2;
   static constexpr int kTumble = 1;
 
   std::string nextNodeId() {
@@ -434,7 +482,6 @@ class WindowAggregatorTest : public exec::test::OperatorTestBase {
   std::shared_ptr<exec::Driver> driver_;
   std::unique_ptr<exec::DriverCtx> driverCtx_;
   std::unique_ptr<HashMapStateBackend> taskBackend_;
-  std::vector<std::string> checkpoint_;
 };
 
 // The same (key, window) fed across two input batches fires exactly once
@@ -1182,14 +1229,424 @@ TEST_F(WindowAggregatorTest, testPlanValidationFailsLoud) {
     VELOX_ASSERT_THROW(aggregator->initialize(), "Distinct");
   }
   {
-    auto node = makeNode({sumOfC()}, 5000, /*step=*/2000, kHop);
+    auto node =
+        makeNode({countStarOfC(), sumOfC()}, 5000, /*step=*/2000, kSession);
     std::vector<StatefulOperatorPtr> targets;
     targets.push_back(
         std::make_unique<CaptureTarget>(driverCtx_.get(), nextNodeId()));
     auto aggregator = std::make_unique<WindowAggregator>(
         std::move(targets), node, driverCtx_.get());
-    VELOX_ASSERT_THROW(aggregator->initialize(), "supports only TUMBLE");
+    VELOX_ASSERT_THROW(aggregator->initialize(), "supports TUMBLE and HOP");
   }
+}
+
+// Serde round-trip: the window namespace frames survive a serialize/
+// deserialize cycle byte-identically (snapshot plane compatibility).
+// ---- HOP ----
+
+// A HOP window (size 4000, slide 2000) covers two slices: [-2000, 2000)
+// holds the first row, [0, 4000) both, [2000, 6000) the second one alone.
+TEST_F(WindowAggregatorTest, testHopMultiSliceMerge) {
+  auto capture =
+      std::make_unique<CaptureTarget>(driverCtx_.get(), nextNodeId());
+  auto* capturePtr = capture.get();
+  auto aggregator = makeAggregator(
+      makeNode({countStarOfC(), sumOfC()}, /*size=*/4000, /*step=*/2000, kHop),
+      std::move(capture));
+
+  aggregator->addInput(windowRecord({1, 1}, {1000, 3000}, {10, 20}));
+  aggregator->advance();
+  for (int64_t watermark : {2000, 4000, 6000, 8000}) {
+    aggregator->processWatermark(watermark);
+  }
+
+  struct Expected {
+    int64_t start;
+    int64_t end;
+    int64_t count;
+    int64_t sum;
+  };
+  const std::vector<Expected> expected{
+      {-2000, 2000, 1, 10}, {0, 4000, 2, 30}, {2000, 6000, 1, 20}};
+  ASSERT_EQ(capturePtr->records().size(), expected.size());
+  for (size_t i = 0; i < expected.size(); ++i) {
+    const auto out = capturePtr->records()[i];
+    EXPECT_EQ(
+        windowBounds(out), std::make_pair(expected[i].start, expected[i].end))
+        << "record " << i;
+    EXPECT_EQ(
+        out->childAt(3)->asFlatVector<int64_t>()->valueAt(0), expected[i].count)
+        << "record " << i;
+    EXPECT_EQ(
+        out->childAt(4)->asFlatVector<int64_t>()->valueAt(0), expected[i].sum)
+        << "record " << i;
+  }
+  aggregator->close();
+}
+
+// A wide window (size 12000, slide 2000) folds six slices in one batched
+// merge per aggregate.
+TEST_F(WindowAggregatorTest, testHopBatchedMergeWideWindow) {
+  auto capture =
+      std::make_unique<CaptureTarget>(driverCtx_.get(), nextNodeId());
+  auto* capturePtr = capture.get();
+  auto aggregator = makeAggregator(
+      makeNode({countStarOfC(), sumOfC()}, /*size=*/12000, /*step=*/2000, kHop),
+      std::move(capture));
+
+  // One row per covered slice of [0, 12000): the slices end at
+  // 2000 .. 12000.
+  aggregator->addInput(windowRecord(
+      {1, 1, 1, 1, 1, 1},
+      {1000, 3000, 5000, 7000, 9000, 11000},
+      {2, 4, 6, 8, 10, 12}));
+  aggregator->advance();
+  for (int64_t watermark = 2000; watermark <= 14000; watermark += 2000) {
+    aggregator->processWatermark(watermark);
+  }
+
+  bool sawWide = false;
+  for (const auto& out : capturePtr->records()) {
+    if (windowBounds(out) == bounds(0, 12000)) {
+      sawWide = true;
+      EXPECT_EQ(out->childAt(3)->asFlatVector<int64_t>()->valueAt(0), 6);
+      EXPECT_EQ(out->childAt(4)->asFlatVector<int64_t>()->valueAt(0), 42);
+    }
+  }
+  EXPECT_TRUE(sawWide) << "the [0, 12000) window must fire";
+  aggregator->close();
+}
+
+// A row in the first slice of a window reaches the later windows that
+// cover the slice through the chain of timers, without new data.
+TEST_F(WindowAggregatorTest, testHopChainContinuationFromFirstSliceOnly) {
+  auto capture =
+      std::make_unique<CaptureTarget>(driverCtx_.get(), nextNodeId());
+  auto* capturePtr = capture.get();
+  auto aggregator = makeAggregator(
+      makeNode({countStarOfC(), sumOfC()}, 4000, 2000, kHop),
+      std::move(capture));
+
+  aggregator->addInput(windowRecord({1}, {1000}, {10}));
+  aggregator->advance();
+  aggregator->processWatermark(2000);
+  aggregator->processWatermark(4000);
+  aggregator->processWatermark(8000);
+
+  // [-2000, 2000) fires from the only slice; [0, 4000) fires through the
+  // chain with the same slice's data; the next windows have no slice and
+  // the chain stops.
+  ASSERT_EQ(capturePtr->records().size(), 2);
+  EXPECT_EQ(windowBounds(capturePtr->records()[0]), bounds(-2000, 2000));
+  EXPECT_EQ(windowBounds(capturePtr->records()[1]), bounds(0, 4000));
+  for (const auto& out : capturePtr->records()) {
+    EXPECT_EQ(out->childAt(3)->asFlatVector<int64_t>()->valueAt(0), 1);
+    EXPECT_EQ(out->childAt(4)->asFlatVector<int64_t>()->valueAt(0), 10);
+  }
+  aggregator->close();
+}
+
+// A row of a slice whose first window fired still belongs to the later
+// windows covering the slice: it is not late.
+TEST_F(WindowAggregatorTest, testHopLatePartialAccumulatesIntoUnfiredWindow) {
+  auto capture =
+      std::make_unique<CaptureTarget>(driverCtx_.get(), nextNodeId());
+  auto* capturePtr = capture.get();
+  auto aggregator = makeAggregator(
+      makeNode({countStarOfC(), sumOfC()}, 4000, 2000, kHop),
+      std::move(capture));
+
+  aggregator->addInput(windowRecord({1}, {1000}, {10}));
+  aggregator->advance();
+  // Fires [-2000, 2000) only.
+  aggregator->processWatermark(2000);
+
+  // ts = 1500: the slice [0, 2000) has fired its first window, but
+  // [0, 4000) has not fired: the row lands in that window.
+  aggregator->addInput(windowRecord({1}, {1500}, {5}));
+  aggregator->advance();
+  EXPECT_EQ(aggregator->lateDroppedRows(), 0);
+
+  aggregator->processWatermark(4000);
+  ASSERT_EQ(capturePtr->records().size(), 2);
+  EXPECT_EQ(windowBounds(capturePtr->records()[0]), bounds(-2000, 2000));
+  EXPECT_EQ(
+      capturePtr->records()[0]->childAt(4)->asFlatVector<int64_t>()->valueAt(0),
+      10);
+  EXPECT_EQ(windowBounds(capturePtr->records()[1]), bounds(0, 4000));
+  EXPECT_EQ(
+      capturePtr->records()[1]->childAt(3)->asFlatVector<int64_t>()->valueAt(0),
+      2);
+  EXPECT_EQ(
+      capturePtr->records()[1]->childAt(4)->asFlatVector<int64_t>()->valueAt(0),
+      15);
+  aggregator->close();
+}
+
+// Flink requires a COUNT(*) in a hopping window: it is the only way to
+// tell an empty merged result.
+TEST_F(WindowAggregatorTest, testHopRequiresCountStar) {
+  auto node = makeNode({sumOfC()}, 4000, 2000, kHop);
+  std::vector<StatefulOperatorPtr> targets;
+  targets.push_back(
+      std::make_unique<CaptureTarget>(driverCtx_.get(), nextNodeId()));
+  auto aggregator = std::make_unique<WindowAggregator>(
+      std::move(targets), node, driverCtx_.get());
+  VELOX_ASSERT_THROW(
+      aggregator->initialize(), "Hopping window requires a COUNT");
+}
+
+// The chain registers a window while the dispatch is still draining the
+// timers queued behind it. The windows still fire in the order of their
+// ends, and the slice the chained window needs is still there: with one
+// watermark at 18000 the [10000, 16000) window must not lose the row of
+// the slice ending at 12000 to the [12000, 18000) window.
+TEST_F(WindowAggregatorTest, testHopChainedWindowsFireInDueOrder) {
+  auto capture =
+      std::make_unique<CaptureTarget>(driverCtx_.get(), nextNodeId());
+  auto* capturePtr = capture.get();
+  auto aggregator = makeAggregator(
+      makeNode({countStarOfC(), sumOfC()}, /*size=*/6000, /*step=*/2000, kHop),
+      std::move(capture));
+
+  // The slices end at 12000, 14000 and 18000; the slice ending at 16000
+  // stays empty, so no timer is registered for the window ending there.
+  aggregator->addInput(
+      windowRecord({1, 1, 1}, {11000, 13000, 17000}, {10, 30, 20}));
+  aggregator->advance();
+  EXPECT_TRUE(capturePtr->records().empty());
+  aggregator->processWatermark(18000);
+
+  struct Expected {
+    int64_t start;
+    int64_t end;
+    int64_t count;
+    int64_t sum;
+  };
+  const std::vector<Expected> expected{
+      {6000, 12000, 1, 10},
+      {8000, 14000, 2, 40},
+      {10000, 16000, 2, 40},
+      {12000, 18000, 2, 50}};
+  ASSERT_EQ(capturePtr->records().size(), expected.size());
+  for (size_t i = 0; i < expected.size(); ++i) {
+    const auto out = capturePtr->records()[i];
+    EXPECT_EQ(
+        windowBounds(out), std::make_pair(expected[i].start, expected[i].end))
+        << "record " << i;
+    EXPECT_EQ(
+        out->childAt(3)->asFlatVector<int64_t>()->valueAt(0), expected[i].count)
+        << "record " << i;
+    EXPECT_EQ(
+        out->childAt(4)->asFlatVector<int64_t>()->valueAt(0), expected[i].sum)
+        << "record " << i;
+  }
+  aggregator->close();
+}
+
+// Flink merges the covered slices into new accumulators, latest slice
+// first. Floating-point sums depend on that order: the two arrangements
+// below differ in the result for each order.
+class WindowAggregatorHopMergeOrderTest
+    : public WindowAggregatorTest,
+      public testing::WithParamInterface<std::array<double, 3>> {};
+
+// The parameter lists the measures of the slices from the oldest to the
+// latest slice; the expectations follow Flink's order: the latest slice is
+// added first and the oldest last.
+INSTANTIATE_TEST_SUITE_P(
+    MergeOrders,
+    WindowAggregatorHopMergeOrderTest,
+    testing::Values(
+        std::array<double, 3>{1, 1e16, -1e16},
+        std::array<double, 3>{-1e16, 1e16, 1}));
+
+TEST_P(WindowAggregatorHopMergeOrderTest, testHopMergeFollowsFlinksOrder) {
+  const auto& measures = GetParam();
+  double expected = 0;
+  for (auto it = measures.rbegin(); it != measures.rend(); ++it) {
+    expected += *it;
+  }
+  // The opposite order gives another result, otherwise the test proves
+  // nothing.
+  double opposite = 0;
+  for (auto measure : measures) {
+    opposite += measure;
+  }
+  ASSERT_NE(expected, opposite);
+
+  auto capture =
+      std::make_unique<CaptureTarget>(driverCtx_.get(), nextNodeId());
+  auto* capturePtr = capture.get();
+  auto aggregator = makeAggregator(
+      makeNode(
+          {countStarOfC(), sumOfD()},
+          /*size=*/6000,
+          /*step=*/2000,
+          kHop,
+          ROW({"k", "ts", "d"}, {BIGINT(), TIMESTAMP(), DOUBLE()}),
+          /*isEventTime=*/true,
+          /*rowtimeIndex=*/1,
+          ROW({"k", "w_start", "w_end", "cnt", "sum"},
+              {BIGINT(), TIMESTAMP(), TIMESTAMP(), BIGINT(), DOUBLE()})),
+      std::move(capture));
+
+  aggregator->addInput(doubleRecord(
+      {1000, 3000, 5000}, {measures[0], measures[1], measures[2]}));
+  aggregator->advance();
+  aggregator->processWatermark(6000);
+
+  bool sawWhole = false;
+  for (const auto& out : capturePtr->records()) {
+    if (windowBounds(out) == bounds(0, 6000)) {
+      sawWhole = true;
+      EXPECT_EQ(out->childAt(3)->asFlatVector<int64_t>()->valueAt(0), 3);
+      EXPECT_EQ(out->childAt(4)->asFlatVector<double>()->valueAt(0), expected);
+    }
+  }
+  EXPECT_TRUE(sawWhole) << "the [0, 6000) window must fire";
+  aggregator->close();
+}
+
+// The slices a fired HOP window leaves behind are in the checkpoint. After
+// a restore the window that already fired must not fire again: the
+// progress rides along in the checkpoint records.
+TEST_F(WindowAggregatorTest, testHopRestoreSkipsFiredWindows) {
+  // The checkpoint records are routed by plan node id, so the restored
+  // operator carries the id of the operator that took the snapshot. A
+  // task holds one operator per node id, hence a second task.
+  const std::string nodeId = nextNodeId();
+  auto makeHopNode = [&] {
+    return makeNode(
+        {countStarOfC(), sumOfC()},
+        4000,
+        2000,
+        kHop,
+        ROW({"k", "ts", "c"}, {BIGINT(), TIMESTAMP(), BIGINT()}),
+        true,
+        1,
+        {},
+        {0},
+        {BIGINT()},
+        "",
+        -1,
+        -1,
+        nodeId);
+  };
+  {
+    auto aggregatorA = makeAggregator(
+        makeHopNode(),
+        std::make_unique<CaptureTarget>(driverCtx_.get(), nextNodeId()));
+    aggregatorA->addInput(windowRecord({1}, {1000}, {10}));
+    aggregatorA->advance();
+    // Fires [-2000, 2000); the slice ending at 2000 stays for [0, 4000).
+    aggregatorA->processWatermark(2000);
+    checkpoint_ = aggregatorA->snapshotState(1);
+    aggregatorA->close();
+  }
+
+  core::PlanFragment taskFragment;
+  taskFragment.planNode = std::make_shared<core::ValuesNode>(
+      core::PlanNodeId{"values"}, std::vector<RowVectorPtr>{});
+  auto executor = std::make_shared<folly::CPUThreadPoolExecutor>(1);
+  auto task = exec::Task::create(
+      "restored",
+      std::move(taskFragment),
+      0,
+      core::QueryCtx::create(executor.get()),
+      exec::Task::ExecutionMode::kParallel);
+  auto driver = exec::Driver::testingCreate();
+  auto driverCtx = std::make_unique<exec::DriverCtx>(task, 0, 0, 0, 0);
+  driverCtx->driver = driver.get();
+  std::vector<StatefulOperatorPtr> targets;
+  targets.push_back(
+      std::make_unique<CaptureTarget>(driverCtx.get(), nextNodeId()));
+  auto* capturePtr = static_cast<CaptureTarget*>(targets[0].get());
+  auto aggregatorB = std::make_unique<WindowAggregator>(
+      std::move(targets), makeHopNode(), driverCtx.get());
+  aggregatorB->initialize();
+  aggregatorB->initializeStateBackend(taskBackend_.get());
+  aggregatorB->beginRestore();
+  aggregatorB->restoreState(checkpoint_);
+  aggregatorB->completeRestore();
+  checkpoint_.clear();
+
+  aggregatorB->processWatermark(4000);
+  ASSERT_EQ(capturePtr->records().size(), 1)
+      << "only the window ending at 4000 fires";
+  EXPECT_EQ(windowBounds(capturePtr->records()[0]), bounds(0, 4000));
+  EXPECT_EQ(
+      capturePtr->records()[0]->childAt(3)->asFlatVector<int64_t>()->valueAt(0),
+      1);
+  EXPECT_EQ(
+      capturePtr->records()[0]->childAt(4)->asFlatVector<int64_t>()->valueAt(0),
+      10);
+
+  // A row of the restored slice whose windows all fired is late.
+  aggregatorB->addInput(windowRecord({1}, {1500}, {5}));
+  aggregatorB->advance();
+  EXPECT_EQ(aggregatorB->lateDroppedRows(), 1);
+
+  aggregatorB->close();
+}
+
+// The planner builds the operator for a HOP node, and the built operator
+// computes the windows: its output goes to the task, as for an operator
+// that is the last one of a task.
+TEST_F(WindowAggregatorTest, testPlannerBuildsHopOperator) {
+  core::PlanFragment taskFragment;
+  taskFragment.planNode = std::make_shared<StatefulPlanNode>(
+      std::make_shared<core::ValuesNode>(
+          core::PlanNodeId{"values"}, std::vector<RowVectorPtr>{}),
+      std::vector<core::PlanNodePtr>{});
+  auto executor = std::make_shared<folly::CPUThreadPoolExecutor>(1);
+  auto task = StatefulTask::create(
+      "planner-hop",
+      std::move(taskFragment),
+      core::QueryCtx::create(executor.get()));
+  auto driver = exec::Driver::testingCreate();
+  auto driverCtx = std::make_unique<exec::DriverCtx>(task, 0, 0, 0, 0);
+  driverCtx->driver = driver.get();
+
+  core::PlanFragment planFragment;
+  planFragment.planNode = std::make_shared<StatefulPlanNode>(
+      makeNode({countStarOfC(), sumOfC()}, 4000, 2000, kHop),
+      std::vector<core::PlanNodePtr>{});
+  auto aggregator =
+      StatefulPlanner::plan(planFragment, driverCtx.get(), taskBackend_.get());
+  aggregator->initialize();
+  aggregator->initializeStateBackend(taskBackend_.get());
+  aggregator->beginRestore();
+  aggregator->completeRestore();
+
+  aggregator->addInput(windowRecord({1, 1}, {1000, 3000}, {10, 20}));
+  aggregator->advance();
+  for (int64_t watermark : {2000, 4000, 6000, 8000}) {
+    aggregator->processWatermark(watermark);
+  }
+
+  // The task also receives the watermarks; only the records count.
+  // The task also receives the watermarks; only the records count. The
+  // task's own plan is an empty source, so next() ends on its own.
+  task->init();
+  std::vector<std::pair<int64_t, int64_t>> windows;
+  int32_t retCode = 0;
+  while (auto element = task->next(retCode)) {
+    if (!element->isRecord()) {
+      continue;
+    }
+    const auto record =
+        std::static_pointer_cast<StreamRecord>(element)->record();
+    windows.push_back(windowBounds(record));
+    EXPECT_EQ(
+        record->childAt(3)->asFlatVector<int64_t>()->valueAt(0),
+        windows.size() == 2 ? 2 : 1);
+  }
+  const std::vector<std::pair<int64_t, int64_t>> expected{
+      {-2000, 2000}, {0, 4000}, {2000, 6000}};
+  EXPECT_EQ(windows, expected);
+  aggregator->close();
+  task->finish();
 }
 
 // Serde round-trip: the window namespace frames survive a serialize/

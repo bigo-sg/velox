@@ -41,8 +41,16 @@ WindowAggregator::WindowAggregator(
       node_(std::move(node)) {
   planOperator_ = static_cast<WindowAggPlanOperator*>(op().get());
   planOperator_->setProgressAccessors(
-      [this] { return currentProgress_; },
-      [this](int64_t progress) { currentProgress_ = progress; });
+      [this] {
+        return node_->isEventTime() ? currentProgress_ : procTimeProgress_;
+      },
+      [this](int64_t progress) {
+        if (node_->isEventTime()) {
+          currentProgress_ = progress;
+        } else {
+          procTimeProgress_ = progress;
+        }
+      });
 }
 
 WindowAggregator::~WindowAggregator() {
@@ -56,12 +64,22 @@ WindowAggregator::~WindowAggregator() {
 
 void WindowAggregator::initialize() {
   StatefulOperator::initialize();
-  // Every window type but TUMBLE accumulates per window instead of per
-  // slice.
-  VELOX_CHECK_EQ(
-      node_->windowType(),
-      static_cast<int>(WindowType::TUMBLE),
-      "WindowAggregator supports only TUMBLE windows");
+  const auto windowType = static_cast<WindowType>(node_->windowType());
+  VELOX_CHECK(
+      windowType == WindowType::TUMBLE || windowType == WindowType::HOP,
+      "WindowAggregator supports TUMBLE and HOP windows, got window type {}",
+      node_->windowType());
+  isHop_ = windowType == WindowType::HOP;
+  sliceSize_ = isHop_ ? node_->step() : node_->size();
+  if (isHop_) {
+    VELOX_CHECK_GT(sliceSize_, 0, "HOP window slide must be positive");
+    VELOX_CHECK_EQ(
+        node_->size() % sliceSize_,
+        0,
+        "HOP window size must be a multiple of the slide (size={}, slide={})",
+        node_->size(),
+        sliceSize_);
+  }
   const auto* aggNode = std::dynamic_pointer_cast<const core::AggregationNode>(
                             node_->aggregation())
                             .get();
@@ -109,8 +127,10 @@ void WindowAggregator::initialize() {
       numLeadingColumns_ >= 0 || aggNode->aggregates().empty(),
       "No output column left for aggregates in {}",
       outputType->toString());
-  // Count star detection (Flink indexOfCountStar).
-  countStarIndex_ = findCountStarIndex(aggNode->aggregates());
+  // Count star detection (Flink indexOfCountStar). A HOP window needs
+  // one: the empty check runs after the covered slices merged, and only
+  // a count star tells an empty merge result.
+  countStarIndex_ = findCountStarIndex(aggNode->aggregates(), isHop_);
   aggregates_ = makeAggregateInfos(
       aggNode->aggregates(),
       inputType,
@@ -137,7 +157,7 @@ void WindowAggregator::initializeStateBackend(StateBackend* stateBackend) {
   keySerializer_ = keySelector_->keySerializer();
 
   sliceAssigner_ = std::make_unique<WindowSliceAssigner>(
-      node_->size(), node_->offset(), node_->rowtimeIndex(), tz_);
+      sliceSize_, node_->offset(), node_->rowtimeIndex(), tz_);
 
   // One accumulator per aggregate function in the state row. The state
   // wires each function to its accumulator column (allocator and row
@@ -213,9 +233,16 @@ void WindowAggregator::advance() {
     // (a TUMBLE window is one slice).
     SliceEndNs ns(sliceEnd);
 
-    // Late check (Flink isWindowFired): a row of a window that already
-    // fired is dropped and counted.
-    if (node_->isEventTime() && isWindowFired(sliceEnd)) {
+    // Late check (Flink isWindowFired, event time only): a row whose
+    // every owning window already fired is dropped and counted. For TUMBLE
+    // the slice is the window; for HOP a slice is owned by the windows
+    // ending at the slice end and at each following multiple of the slide
+    // up to the window size. A processing-time row is never late: it is
+    // assigned to the slice of the moment it arrives in.
+    const auto fireWindowEnd = node_->isEventTime()
+        ? firstUnfiredWindowEnd(sliceEnd)
+        : std::optional<int64_t>(sliceEnd);
+    if (!fireWindowEnd.has_value()) {
       lateDroppedRows_ += sliceData->size();
       continue;
     }
@@ -276,10 +303,17 @@ void WindowAggregator::advance() {
           false /* mayPushdown */);
     }
 
-    // Register the fire of the slice window for every key that received
-    // data.
+    // Register the fire of the first window that still owes this slice a
+    // result, for every key that received data. A HOP slice stays behind
+    // for the later windows that cover it, so the fire path needs to know
+    // it holds data.
     for (vector_size_t d = 0; d < sliceNumDistinct; ++d) {
-      registerFire(distinctKeys[d], sliceEnd);
+      if (isHop_) {
+        slicesWithData_.insert(FireKey{
+            SerializedStateKey(keySerializer_->serialize(distinctKeys[d])),
+            sliceEnd});
+      }
+      registerFire(distinctKeys[d], *fireWindowEnd);
     }
   }
 
@@ -289,8 +323,16 @@ void WindowAggregator::advance() {
   // after the batch; the rest fire from the task-thread tick
   // (checkWatermarkStatus).
   if (!node_->isEventTime()) {
-    wakeUpScheduler_->runDue(WindowTimezoneUtil::getCurrentProcessingTime());
+    runDueProcessingTimeTimers(WindowTimezoneUtil::getCurrentProcessingTime());
   }
+}
+
+void WindowAggregator::runDueProcessingTimeTimers(int64_t now) {
+  procTimeProgress_ = now;
+  inTimerDispatch_ = true;
+  wakeUpScheduler_->runDue(now);
+  inTimerDispatch_ = false;
+  flushPendingTimers();
 }
 
 void WindowAggregator::processWatermark(int64_t timestamp) {
@@ -298,23 +340,28 @@ void WindowAggregator::processWatermark(int64_t timestamp) {
   // window is never fired by a watermark. Only a watermark ahead of the
   // current progress advances (Flink ignores outdated watermarks).
   if (node_->isEventTime() && timestamp > currentProgress_) {
-    // Dispatches every due event-time timer to onEventTime (fire
-    // first, Flink WindowAggOperator.processWatermark order).
-    timerService_->advanceWatermark(timestamp);
     currentProgress_ = timestamp;
+    dispatchEventTimeTimers(timestamp);
   }
   // Propagate watermark downstream (after fire, matching Flink order). An
   // outdated watermark is forwarded as the last one seen: Flink's
-  // WindowAggOperator.processWatermark forwards its current watermark
-  // when the incoming one is not ahead of it.
+  // WindowAggOperator.processWatermark forwards its current watermark when
+  // the incoming one is not ahead of it.
   if (timestamp > lastWatermark_) {
     lastWatermark_ = timestamp;
   }
   StatefulOperator::processWatermark(lastWatermark_);
 }
 
-bool WindowAggregator::isWindowFired(int64_t windowEnd) const {
-  return WindowTimezoneUtil::isWindowFired(windowEnd, currentProgress_, tz_);
+void WindowAggregator::dispatchEventTimeTimers(int64_t watermark) {
+  // Dispatches every due event-time timer to onEventTime (fire first,
+  // Flink WindowAggOperator.processWatermark order). The dispatch holds
+  // the timer service's mutex until it returns, which is why the HOP
+  // fire chain cannot register into the service while it runs.
+  inTimerDispatch_ = true;
+  timerService_->advanceWatermark(watermark);
+  inTimerDispatch_ = false;
+  flushPendingTimers();
 }
 
 void WindowAggregator::onEventTime(
@@ -336,7 +383,7 @@ void WindowAggregator::checkWatermarkStatus(int64_t now) {
   // and the timer service is pumped here, on the thread that owns the
   // operator state.
   if (!node_->isEventTime() && wakeUpScheduler_) {
-    wakeUpScheduler_->runDue(now);
+    runDueProcessingTimeTimers(now);
   }
   StatefulOperator::checkWatermarkStatus(now);
 }
@@ -352,7 +399,7 @@ void WindowAggregator::close() {
       // trailing event-time windows of a bounded input. Processing-time
       // windows that have not reached their end are not flushed (Flink
       // WindowAggOperator.close() does not flush them either).
-      timerService_->advanceWatermark(std::numeric_limits<int64_t>::max());
+      dispatchEventTimeTimers(std::numeric_limits<int64_t>::max());
       timerService_->close(); // closes the deferring scheduler as well
       timerService_.reset();
       wakeUpScheduler_ = nullptr;
@@ -387,20 +434,27 @@ void WindowAggregator::releaseState() noexcept {
   keySelector_.reset();
   keySerializer_.reset();
   pendingFires_.clear();
+  slicesWithData_.clear();
+  deferredTimers_.clear();
   lateDroppedRows_ = 0;
 }
 
 void WindowAggregator::fireWindow(
     const SerializedStateKey& key,
     int64_t windowEnd) {
-  const FireKey fireKey{key, windowEnd};
-  // A window without a pending fire has no state entry to emit.
-  if (pendingFires_.find(fireKey) == pendingFires_.end()) {
+  // A window without a pending fire has no timer left to answer.
+  if (pendingFires_.find(FireKey{key, windowEnd}) == pendingFires_.end()) {
     return;
   }
-  // The state key is constructed again from the timer key's bytes and the
-  // accumulator row is looked up again: neither is kept across batches.
+  pendingFires_.erase(FireKey{key, windowEnd});
+  // The state key is constructed again from the timer key's bytes: it is
+  // not kept across batches.
   const StateKeyHandle stateKey = keySerializer_->deserialize(key.bytes());
+  if (isHop_) {
+    fireHopWindow(stateKey, windowEnd);
+    return;
+  }
+  // The accumulator row is looked up again as well.
   char* row = state_->row(stateKey, SliceEndNs(windowEnd));
   // Empty-window suppression (Flink WindowIsEmptySupplier): a window
   // whose count star reads 0 emits nothing. Cleanup still runs (Flink
@@ -411,10 +465,128 @@ void WindowAggregator::fireWindow(
     emitWindowResult(stateKey, windowStart(windowEnd), windowEnd, row);
   }
   state_->remove(stateKey, SliceEndNs(windowEnd));
-  pendingFires_.erase(fireKey);
+}
+
+void WindowAggregator::fireHopWindow(
+    const StateKeyHandle& key,
+    int64_t windowEnd) {
+  // A window without any slice is empty: Flink mergeSlices finds nothing
+  // to merge, emits nothing and does not continue the chain.
+  const SerializedStateKey serialized(keySerializer_->serialize(key));
+  if (!hopWindowHasData(serialized, windowEnd)) {
+    return;
+  }
+
+  // Flink merge(): a fresh accumulator takes the covered slices'
+  // accumulators, latest slice first; the result lives outside the state.
+  const int64_t firstSliceEnd = windowStart(windowEnd) + sliceSize_;
+  char* merged = state_->row(key, SliceEndNs(kMergeScratchSliceEnd));
+  hopMergeSourceRows_.clear();
+  for (int64_t sliceEnd = windowEnd; sliceEnd >= firstSliceEnd;
+       sliceEnd -= sliceSize_) {
+    if (slicesWithData_.count(FireKey{serialized, sliceEnd}) > 0) {
+      hopMergeSourceRows_.push_back(state_->row(key, SliceEndNs(sliceEnd)));
+    }
+  }
+  mergeAccumulatorRowsBatch(
+      merged,
+      hopMergeSourceRows_.data(),
+      hopMergeSourceRows_.size(),
+      aggregates_,
+      hopMergeScratchColumns_,
+      memoryPool());
+  // Empty-window suppression on the merged result (Flink checks the
+  // empty supplier after the merge).
+  const bool empty =
+      countStarIndex_ >= 0 &&
+      countStarIsZero(
+          *aggregates_[countStarIndex_].function, merged, memoryPool());
+  if (!empty) {
+    emitWindowResult(key, windowStart(windowEnd), windowEnd, merged);
+  }
+  state_->remove(key, SliceEndNs(kMergeScratchSliceEnd));
+
+  // Flink expiredSlices: only the first slice of the fired window is
+  // dropped; the other slices are still covered by later windows.
+  const FireKey firstSlice{serialized, firstSliceEnd};
+  if (slicesWithData_.count(firstSlice) > 0) {
+    state_->remove(key, SliceEndNs(firstSliceEnd));
+    slicesWithData_.erase(firstSlice);
+  }
+
+  // Flink nextTriggerWindow: a window that emitted a result registers the
+  // next window, whose slices may all be older ones that no row reached
+  // again. A next window without any slice is empty and stops the chain.
+  if (!empty && hopWindowHasData(serialized, windowEnd + sliceSize_)) {
+    registerHopChainFire(key, serialized, windowEnd + sliceSize_);
+  }
+}
+
+bool WindowAggregator::hopWindowHasData(
+    const SerializedStateKey& key,
+    int64_t windowEnd) const {
+  for (int64_t sliceEnd = windowEnd - node_->size() + sliceSize_;
+       sliceEnd <= windowEnd;
+       sliceEnd += sliceSize_) {
+    if (slicesWithData_.count(FireKey{key, sliceEnd}) > 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
+std::optional<int64_t> WindowAggregator::firstUnfiredWindowEnd(
+    int64_t sliceEnd) const {
+  if (!isHop_) {
+    return isWindowFired(sliceEnd) ? std::nullopt : std::optional(sliceEnd);
+  }
+  // The windows owning the slice end at sliceEnd, at sliceEnd + slide,
+  // ..., up to sliceEnd + size - slide.
+  int64_t windowEnd = sliceEnd;
+  const int64_t lastWindowEnd = sliceEnd + node_->size() - sliceSize_;
+  while (windowEnd < lastWindowEnd && isWindowFired(windowEnd)) {
+    windowEnd += sliceSize_;
+  }
+  return isWindowFired(windowEnd) ? std::nullopt : std::optional(windowEnd);
+}
+
+bool WindowAggregator::isWindowFired(int64_t windowEnd) const {
+  const int64_t due =
+      WindowTimezoneUtil::toEpochMillsForTimer(windowEnd - 1, tz_);
+  return (node_->isEventTime() ? currentProgress_ : procTimeProgress_) >= due;
+}
+
+void WindowAggregator::registerHopChainFire(
+    const StateKeyHandle& key,
+    const SerializedStateKey& serialized,
+    int64_t windowEnd) {
+  // A pending timer fires in due order within the dispatch.
+  if (pendingFires_.count(FireKey{serialized, windowEnd}) > 0) {
+    return;
+  }
+  if (!inTimerDispatch_) {
+    registerFireTimer(serialized, windowEnd);
+    return;
+  }
+  if (isWindowFired(windowEnd)) {
+    // Due already: fired here, before the dispatch goes on with the
+    // timers queued behind it (Flink's dispatch loop picks a timer
+    // registered during a callback up before those).
+    fireHopWindow(key, windowEnd);
+  } else {
+    deferredTimers_.push_back(FireKey{serialized, windowEnd});
+  }
+}
+
+void WindowAggregator::flushPendingTimers() {
+  for (const auto& pending : deferredTimers_) {
+    registerFireTimer(pending.key, pending.windowEnd);
+  }
+  deferredTimers_.clear();
 }
 
 namespace {
+
 // Flink's AVG over an integer type keeps the integer type: the value is
 // the integer quotient of sum and count (truncated toward zero). velox's
 // avg yields DOUBLE, so the quotient is truncated into the declared column.
@@ -523,17 +695,22 @@ int64_t WindowAggregator::windowStart(int64_t windowEnd) const {
 void WindowAggregator::registerFire(
     const StateKeyHandle& key,
     int64_t windowEnd) {
+  registerFireTimer(
+      SerializedStateKey(keySerializer_->serialize(key)), windowEnd);
+}
+
+void WindowAggregator::registerFireTimer(
+    const SerializedStateKey& key,
+    int64_t windowEnd) {
   // Due timestamp = window_end - 1 (matching Flink's maxTimestamp).
   const int64_t dueTs =
       WindowTimezoneUtil::toEpochMillsForTimer(windowEnd - 1, tz_);
-  const SerializedStateKey timerKey(keySerializer_->serialize(key));
-  pendingFires_.insert(FireKey{timerKey, windowEnd});
+  pendingFires_.insert(FireKey{key, windowEnd});
   if (node_->isEventTime()) {
-    timerService_->registerEventTimeTimer(
-        timerKey, SliceEndNs(windowEnd), dueTs);
+    timerService_->registerEventTimeTimer(key, SliceEndNs(windowEnd), dueTs);
   } else {
     timerService_->registerProcessingTimeTimer(
-        timerKey, SliceEndNs(windowEnd), dueTs);
+        key, SliceEndNs(windowEnd), dueTs);
   }
 }
 
@@ -561,11 +738,20 @@ void WindowAggregator::mergeRow(
 }
 
 void WindowAggregator::rebuildFireIndex() {
-  // One timer per live (key, window) state entry. The timers are not
-  // persisted, and the first watermark after the restore fires every
-  // window whose due time it passes.
+  // The timers are not persisted: one is registered for every live slice,
+  // for the first window that still owes the slice a result. A HOP slice
+  // whose earlier windows fired before the checkpoint keeps only those
+  // windows' later owners, which the restored progress tells apart.
   state_->forEachEntry([this](const StateKeyHandle& key, const SliceEndNs& ns) {
-    registerFire(key, ns.sliceEnd());
+    if (!isHop_) {
+      registerFire(key, ns.sliceEnd());
+      return;
+    }
+    const SerializedStateKey serialized(keySerializer_->serialize(key));
+    slicesWithData_.insert(FireKey{serialized, ns.sliceEnd()});
+    if (const auto windowEnd = firstUnfiredWindowEnd(ns.sliceEnd())) {
+      registerFireTimer(serialized, *windowEnd);
+    }
   });
 }
 

@@ -40,6 +40,7 @@
 #include "velox/experimental/stateful/TimerHeapInternalTimer.h"
 #include "velox/experimental/stateful/Triggerable.h"
 #include "velox/experimental/stateful/TypeSerializer.h"
+#include "velox/experimental/stateful/WindowAggregatorHopMerge.h"
 #include "velox/experimental/stateful/state/Namespace.h"
 #include "velox/experimental/stateful/state/State.h"
 #include "velox/experimental/stateful/state/StateKeyHandle.h"
@@ -156,9 +157,9 @@ struct HeapTimerHasher<SerializedStateKey, N> {
 
 /// The plan-side operator of WindowAggregator. Besides standing in for the
 /// wrapped operator, it carries the operator's firing progress in the
-/// checkpoint records: the progress is not part of the keyed state, and a
-/// restore needs it to tell a window that already fired from the ones
-/// still pending, so that a late row does not bring a fired window back.
+/// checkpoint records: the keyed state keeps the slices a fired HOP
+/// window leaves behind, and a restore needs the progress to tell the
+/// windows that already fired from the ones still pending.
 /// A scale-down restore hands this operator the records of several former
 /// subtasks; the progress is a watermark, so the largest of them is the
 /// restored progress.
@@ -211,11 +212,13 @@ class WindowAggPlanOperator : public EmptyOperator {
   std::function<void(int64_t)> progressWriter_;
 };
 
-/// Streaming window TVF aggregation (TUMBLE) over the keyed state
-/// backend, the counterpart of Flink's WindowAggOperator with a TUMBLE
-/// window assigner. The grouping key row is the state key and the window
-/// end is the state namespace, as in Flink. A window that received data
-/// registers one timer per (key, window): event-time timers are
+/// Streaming window TVF aggregation (TUMBLE / HOP) over the keyed state
+/// backend, the counterpart of Flink's WindowAggOperator with a tumbling
+/// or hopping window assigner. The grouping key row is the state key and
+/// the slice end is the state namespace, as in Flink. A TUMBLE window is
+/// one slice; a HOP window covers several slices that merge when the
+/// window fires. A window that received data registers one timer per
+/// (key, window): event-time timers are
 /// dispatched by InternalTimerService::advanceWatermark to onEventTime(),
 /// processing-time timers to onProcessingTime() on the task thread. The
 /// timers are not persisted; completeRestore() re-registers them from the
@@ -302,8 +305,8 @@ class WindowAggregator : public StatefulOperator,
   }
 
  private:
-  /// One window with a pending fire timer: the serialized state key and
-  /// the window end.
+  /// A (key, slice end) or (key, window end) pair: the identity of a
+  /// slice with data and of a window with a pending timer.
   struct FireKey {
     SerializedStateKey key;
     int64_t windowEnd;
@@ -320,18 +323,65 @@ class WindowAggregator : public StatefulOperator,
   };
 
   /// Fires the window ending at 'windowEnd' of 'key': constructs the state
-  /// key from the timer key's bytes, looks the accumulator row up in the
-  /// state, emits the result unless the window is empty, then drops the
-  /// state entry. A window without a pending fire is a no-op.
+  /// key from the timer key's bytes, emits the result unless the window is
+  /// empty, then drops what the fired window no longer needs (its only
+  /// slice for TUMBLE, its first slice for HOP). A window without a
+  /// pending fire is a no-op.
   void fireWindow(const SerializedStateKey& key, int64_t windowEnd);
+
+  /// Fires the HOP window ending at 'windowEnd' of 'key' (Flink
+  /// SliceSharedWindowAggProcessor#fireWindow): merges the accumulators of
+  /// the covered slices into a fresh accumulator, emits unless the window
+  /// is empty, drops the window's first slice (Flink expiredSlices) and
+  /// continues the chain into the next window when that one has data
+  /// (Flink nextTriggerWindow). A window without any slice is empty: no
+  /// emission and no chain.
+  void fireHopWindow(const StateKeyHandle& key, int64_t windowEnd);
+
+  /// The first window at or after 'sliceEnd' that has not fired yet, or
+  /// nullopt when every window owning the slice fired. Event time only:
+  /// the late check of a row and the timer rebuild after a restore use it.
+  /// A TUMBLE slice owns one window.
+  std::optional<int64_t> firstUnfiredWindowEnd(int64_t sliceEnd) const;
 
   /// True when the window ending at 'windowEnd' has fired: its due time
   /// (window_end - 1) is not behind the progress.
   bool isWindowFired(int64_t windowEnd) const;
 
+  /// True when the HOP window ending at 'windowEnd' of 'key' has a slice
+  /// with data.
+  bool hopWindowHasData(const SerializedStateKey& key, int64_t windowEnd) const;
+
+  /// Registers the fire of 'windowEnd' for 'key' unless a timer for it is
+  /// pending already. While a dispatch is running a registration cannot
+  /// enter the timer service (the dispatch holds its mutex): a window
+  /// that is due already fires right away, so that it does not end up
+  /// behind the timers still queued; a later one is registered once the
+  /// dispatch is over.
+  void registerHopChainFire(
+      const StateKeyHandle& key,
+      const SerializedStateKey& serialized,
+      int64_t windowEnd);
+
+  /// Registers the timer of 'windowEnd' for the serialized key and
+  /// remembers it as pending.
+  void registerFireTimer(const SerializedStateKey& key, int64_t windowEnd);
+
+  /// Applies the timer registrations that were deferred by a dispatch.
+  /// Called when the dispatch is over.
+  void flushPendingTimers();
+
   /// Releases the keyed state and closes the backend. Runs on both ways
   /// out of close(), including the way of an exception.
   void releaseState() noexcept;
+
+  /// Dispatches the event-time timers that 'watermark' makes due, with
+  /// the HOP chain's re-registrations handled (see registerHopChainFire).
+  void dispatchEventTimeTimers(int64_t watermark);
+
+  /// Runs the processing-time timers due at 'now' on the task thread,
+  /// with the HOP chain's re-registrations handled the same way.
+  void runDueProcessingTimeTimers(int64_t now);
 
   /// Emits the result row: the key columns, window_start and window_end
   /// and the aggregate values, each at the position the output
@@ -378,6 +428,24 @@ class WindowAggregator : public StatefulOperator,
   /// stays valid only until the next rows()/row() call or the next
   /// commit()/reclaim() on the backend.
   std::unordered_set<FireKey, FireKeyHash> pendingFires_;
+  /// The slices that hold data (HOP only): the fire path asks which of a
+  /// window's slices exist without creating state entries. Rebuilt with
+  /// the timers on restore.
+  std::unordered_set<FireKey, FireKeyHash> slicesWithData_;
+  /// Timer registrations deferred by a dispatch (see
+  /// registerHopChainFire).
+  std::vector<FireKey> deferredTimers_;
+  /// True while a timer dispatch is on the call stack.
+  bool inTimerDispatch_{false};
+  WindowAggPlanOperator* planOperator_ = nullptr;
+  /// Source rows of one HOP fire merge, latest slice first (Flink's
+  /// merge order).
+  std::vector<const char*> hopMergeSourceRows_;
+  std::vector<VectorPtr> hopMergeScratchColumns_;
+  /// The namespace of a HOP fire's fresh accumulator: an entry no window
+  /// uses, created and dropped again for every fire.
+  static constexpr int64_t kMergeScratchSliceEnd =
+      std::numeric_limits<int64_t>::min();
   /// Ownership of state_.
   std::shared_ptr<TypedAggregatingState<SliceEndNs>> stateHandle_;
   std::unique_ptr<InternalTimerService<SerializedStateKey, SliceEndNs>>
@@ -400,16 +468,23 @@ class WindowAggregator : public StatefulOperator,
   /// no shift, plain UTC window math).
   const tzdb::time_zone* tz_ = nullptr;
 
-  /// Event-time progress: the last watermark the operator saw, starting
-  /// at Long.MIN_VALUE (Flink currentProgress). It is carried in the
-  /// checkpoint records: after a restore a late row must still find the
-  /// windows that fired before the checkpoint fired.
+  /// The progress tells a fired window from a pending one (Flink
+  /// isWindowFired): event-time progress is the last watermark the
+  /// operator saw (Flink currentProgress), processing-time progress is
+  /// the latest time the task-thread timers ran at. Both start at
+  /// Long.MIN_VALUE. The progress is carried in the checkpoint records:
+  /// the slices a fired HOP window leaves behind are still in the keyed
+  /// state after a restore, and the rebuilt timers must not fire those
+  /// windows again.
   int64_t currentProgress_ = std::numeric_limits<int64_t>::min();
+  int64_t procTimeProgress_ = std::numeric_limits<int64_t>::min();
   /// The last watermark forwarded downstream. An outdated watermark never
   /// moves it backwards (Flink forwards the current watermark instead).
   int64_t lastWatermark_ = std::numeric_limits<int64_t>::min();
   bool closed_{false};
-  WindowAggPlanOperator* planOperator_ = nullptr;
+  /// The slice interval: the window size for TUMBLE, the slide for HOP.
+  int64_t sliceSize_{0};
+  bool isHop_{false};
   uint64_t lateDroppedRows_ = 0;
   int32_t numLeadingColumns_ = 0;
   RowVectorPtr input_;
@@ -431,8 +506,10 @@ class WindowAggregator : public StatefulOperator,
 };
 
 /// Count-star helpers implemented in WindowAggregatorCountStar.cpp.
+/// 'requireCountStar' fails loud when there is no count star.
 int32_t findCountStarIndex(
-    const std::vector<core::AggregationNode::Aggregate>& aggregates);
+    const std::vector<core::AggregationNode::Aggregate>& aggregates,
+    bool requireCountStar = false);
 /// Empty-window check through the count star's aggregate function (Flink
 /// WindowIsEmptySupplier): true when the count reads 0. Backend-agnostic -
 /// reads the value the way a result row does instead of a raw accumulator
