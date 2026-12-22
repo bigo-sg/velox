@@ -1354,15 +1354,21 @@ TEST_F(WatermarkGeneratorTest, terminalWatermarkRequiresEndOfInput) {
           std::static_pointer_cast<Watermark>(output)->timestamp());
     } else {
       task->addOutput(std::move(output));
-      task->finish();
+      task->cancel();
     }
     EXPECT_EQ(nullptr, task->next(code));
     EXPECT_EQ(1, code);
+    EXPECT_EQ(exec::TaskState::kFinished, task->state());
+    VELOX_ASSERT_THROW(task->snapshotState(1), "no active operator chain");
   }
 }
 
 TEST_F(WatermarkGeneratorTest, checkpointCallbacksAfterEndOfInput) {
-  auto task = makeWatermarkTask(1, 50, 100);
+  auto task = makeWatermarkTask(
+      1,
+      50,
+      100,
+      core::QueryConfig{{{StatefulTask::kRetainAfterEndOfInput, "true"}}});
   task->init();
   auto closeTask = folly::makeGuard([&] { task->finish(); });
 
@@ -1378,6 +1384,20 @@ TEST_F(WatermarkGeneratorTest, checkpointCallbacksAfterEndOfInput) {
   EXPECT_TRUE(task->notifyCheckpointComplete(1).empty());
   EXPECT_NO_THROW(task->notifyCheckpointAborted(2));
   EXPECT_FALSE(task->statefulTaskStats().pipelineStats.empty());
+  EXPECT_EQ(nullptr, task->next(code));
+  EXPECT_EQ(1, code);
+}
+
+TEST_F(WatermarkGeneratorTest, finishReportsUnreadOutput) {
+  auto task = makeWatermarkTask(1, 50, 100);
+  task->init();
+  int32_t code;
+  auto output = task->next(code);
+  ASSERT_TRUE(output && output->isRecord());
+  task->addOutput(std::move(output));
+
+  VELOX_ASSERT_THROW(
+      task->finish(), "Cannot finish a task with 1 unread outputs");
   EXPECT_EQ(nullptr, task->next(code));
   EXPECT_EQ(1, code);
 }

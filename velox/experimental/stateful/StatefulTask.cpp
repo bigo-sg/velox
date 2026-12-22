@@ -54,6 +54,9 @@ StatefulTask::StatefulTask(
           nullptr),
       yieldAfterSourceBatch_(this->queryCtx()->queryConfig().get<bool>(
           kYieldAfterSourceBatch,
+          false)),
+      retainAfterEndOfInput_(this->queryCtx()->queryConfig().get<bool>(
+          kRetainAfterEndOfInput,
           false)) {}
 
 StatefulTask::~StatefulTask() {
@@ -140,47 +143,43 @@ StreamElementPtr StatefulTask::next(ContinueFuture* future, int32_t& retCode) {
   retCode = 0;
   if (!pendings_.empty()) {
     return popOutput();
-  } else if (inputFinished_ || state() == exec::TaskState::kFinished) {
+  }
+  if (state() == exec::TaskState::kFinished) {
     retCode = 1;
     return nullptr;
   }
-  if (sourceBatchPendingYield_) {
-    sourceBatchPendingYield_ = false;
-    return nullptr;
-  }
+  if (!inputFinished_) {
+    VELOX_CHECK_EQ(
+        state(),
+        exec::TaskState::kRunning,
+        "Task has already finished processing.");
+    if (sourceBatchPendingYield_) {
+      sourceBatchPendingYield_ = false;
+      return nullptr;
+    }
 
-  // Run operators one by one. If an operator has output, run its downstream
-  // operators. If the last operator has output, return the output. If source
-  // operator has no output, check whether it is finished. If source is
-  // finished, return null and 1 for rerCode, else return null and 0 for
-  // retCode.
-  // TODO: only support operators in a sequence mode.
-  VELOX_CHECK_EQ(
-      state(),
-      exec::TaskState::kRunning,
-      "Task has already finished processing.");
-
-  operatorChain_->advanceWithFuture(future);
-  // Apply timer callbacks on the driver thread even when input keeps
-  // producing output. Any new watermark follows the output already queued.
-  checkWatermarkStatus(TimeWindowUtil::getCurrentProcessingTime());
-  if (!pendings_.empty()) {
-    sourceBatchPendingYield_ = yieldAfterSourceBatch_;
-    return popOutput();
-  }
-  if (future != nullptr && future->valid()) {
-    return nullptr;
-  }
-  if (operatorChain_->isFinished()) {
+    operatorChain_->advanceWithFuture(future);
+    // Apply timer callbacks on the driver thread even when input keeps
+    // producing output. Any new watermark follows the output already queued.
+    checkWatermarkStatus(TimeWindowUtil::getCurrentProcessingTime());
+    if (!pendings_.empty()) {
+      sourceBatchPendingYield_ = yieldAfterSourceBatch_;
+      return popOutput();
+    }
+    if ((future != nullptr && future->valid()) ||
+        !operatorChain_->isFinished()) {
+      return nullptr;
+    }
     operatorChain_->finish();
-    // Flink may still snapshot or complete a checkpoint after end of input.
-    // Keep the operators and driver alive until the embedding layer closes.
     inputFinished_ = true;
     if (!pendings_.empty()) {
       return popOutput();
     }
-    retCode = 1;
   }
+  if (!retainAfterEndOfInput_) {
+    finish();
+  }
+  retCode = 1;
   return nullptr;
 }
 
@@ -258,16 +257,25 @@ void StatefulTask::initializeState(
 
 std::vector<std::string> StatefulTask::snapshotState(int64_t checkpointId) {
   // TODO: this is a synchronous call now, maybe need to use async.
-  return operatorChain_->snapshotState(checkpointId);
+  return checkpointOperators().snapshotState(checkpointId);
 }
 
 std::vector<std::string> StatefulTask::notifyCheckpointComplete(
     int64_t checkpointId) {
-  return operatorChain_->notifyCheckpointComplete(checkpointId);
+  return checkpointOperators().notifyCheckpointComplete(checkpointId);
 }
 
 void StatefulTask::notifyCheckpointAborted(int64_t checkpointId) {
-  operatorChain_->notifyCheckpointAborted(checkpointId);
+  checkpointOperators().notifyCheckpointAborted(checkpointId);
+}
+
+StatefulOperator& StatefulTask::checkpointOperators() const {
+  VELOX_USER_CHECK_NOT_NULL(
+      operatorChain_,
+      "The stateful task has no active operator chain. Set '{}' to retain "
+      "operators for checkpoint callbacks after end of input.",
+      kRetainAfterEndOfInput);
+  return *operatorChain_;
 }
 
 StreamElementPtr StatefulTask::popOutput() {
@@ -277,9 +285,22 @@ StreamElementPtr StatefulTask::popOutput() {
 }
 
 void StatefulTask::finish() {
-  // Native task destruction uses this entry point for failures and
-  // cancellation. Discard unpublished output before releasing the operators.
+  if (!pendings_.empty()) {
+    const auto unread = pendings_.size();
+    // Legacy JNI callers also use finish() during teardown. Release the
+    // driver on this error path so its references cannot keep the task alive.
+    cancel();
+    VELOX_FAIL("Cannot finish a task with {} unread outputs", unread);
+  }
+  closeOperators();
+}
+
+void StatefulTask::cancel() {
   pendings_.clear();
+  closeOperators();
+}
+
+void StatefulTask::closeOperators() {
   if (operatorChain_) {
     operatorChain_->close();
     // TODO: update operator stats

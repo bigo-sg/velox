@@ -39,6 +39,10 @@ class StatefulTask : public exec::Task {
   static constexpr const char* kYieldAfterSourceBatch =
       "streaming_yield_after_source_batch";
 
+  /// Opt in when an embedding engine takes checkpoints after end of input.
+  static constexpr const char* kRetainAfterEndOfInput =
+      "streaming_retain_after_end_of_input";
+
   /// Creates a stateful task to execute a plan fragment, but doesn't start
   /// execution until StatefulTask::next() method is called.
   /// @param taskId Unique task identifier.
@@ -64,8 +68,8 @@ class StatefulTask : public exec::Task {
   ///
   /// The caller is required to add all the necessary splits, and signal
   /// no-more-splits before calling 'next' for the first time.
-  /// After consuming the output and handling final checkpoint callbacks,
-  /// the caller must call finish() to release the task.
+  /// End of input releases the task by default. An embedding that opts into
+  /// post-input checkpoints releases the task by calling finish() afterward.
   StreamElementPtr next(int32_t& retCode);
 
   StreamElementPtr next(ContinueFuture* future, int32_t& retCode);
@@ -95,8 +99,11 @@ class StatefulTask : public exec::Task {
 
   void init();
 
-  // Release the task after checkpoint callbacks are done, or on cancellation.
+  // Release a drained task after normal completion.
   void finish();
+
+  // Release the task and discard unread output after failure or cancellation.
+  void cancel();
 
   // get stats for stateful task.
   exec::TaskStats statefulTaskStats();
@@ -121,8 +128,13 @@ class StatefulTask : public exec::Task {
 
   StreamElementPtr popOutput();
 
+  void closeOperators();
+
+  StatefulOperator& checkpointOperators() const;
+
   std::unique_ptr<StatefulOperator> operatorChain_;
   const bool yieldAfterSourceBatch_;
+  const bool retainAfterEndOfInput_;
   bool inputFinished_{false};
   bool sourceBatchPendingYield_{false};
 
