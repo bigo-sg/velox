@@ -204,6 +204,17 @@ class TypedListState : public State {
     storage_->add(key, ns, eraseType(value));
   }
 
+  /// Replaces all elements for the key and namespace. Empty clears the list.
+  void
+  update(const StateKeyHandle& key, const N& ns, const std::vector<T>& values) {
+    std::vector<std::shared_ptr<const void>> handles;
+    handles.reserve(values.size());
+    for (const auto& value : values) {
+      handles.push_back(eraseType<T>(value));
+    }
+    storage_->update(key, ns, std::move(handles));
+  }
+
   void remove(const StateKeyHandle& key, const N& ns) {
     storage_->remove(key, ns);
   }
@@ -217,13 +228,28 @@ class TypedListState : public State {
 };
 
 /// The typed MapState<N, UK, UV> over an engine's MapStateStorage.
-/// entries() builds the ordered std::map from the storage's pairs.
+/// entries() builds a std::map using the storage's key comparison.
 /// get(): nullopt when the user key is absent; an engaged optional -
 /// possibly holding a null pointer - when it is present. Independent of
 /// the legacy MapState.
 template <typename N, typename UK, typename UV>
 class TypedMapState : public State {
  public:
+  class KeyLess {
+   public:
+    explicit KeyLess(TypeSerializerPtr serializer)
+        : serializer_(std::move(serializer)) {}
+
+    bool operator()(const UK& left, const UK& right) const {
+      return serializer_->lessTypeErased(viewType(left), viewType(right));
+    }
+
+   private:
+    TypeSerializerPtr serializer_;
+  };
+
+  using Entries = std::map<UK, UV, KeyLess>;
+
   TypedMapState(
       std::shared_ptr<MapStateStorage> storage,
       TypeSerializerPtr userKeySerializer,
@@ -267,8 +293,8 @@ class TypedMapState : public State {
     storage_->remove(key, ns, viewType(userKey));
   }
 
-  std::map<UK, UV> entries(const StateKeyHandle& key, const N& ns) {
-    std::map<UK, UV> result;
+  Entries entries(const StateKeyHandle& key, const N& ns) {
+    Entries result(KeyLess{storage_->userKeySerializer()});
     for (auto& [userKey, value] : storage_->entries(key, ns)) {
       // A null handle is a stored null value (pointer-like UV only).
       result.emplace(
@@ -300,6 +326,34 @@ class TypedAggregatingState : public State {
     const auto& meta = storage_->metadata();
     checkStorageFamily(meta, StateKind::AGGREGATING, name);
     checkStorageNamespace<N>(meta, name);
+  }
+
+  bool get(
+      const StateKeyHandle& key,
+      const N& ns,
+      const AggregatingState::RowCallback& read) {
+    return storage_->get(key, ns, read);
+  }
+
+  void add(
+      const StateKeyHandle& key,
+      const N& ns,
+      const AggregatingState::RowCallback& update) {
+    storage_->add(key, ns, update);
+  }
+
+  void mergeNamespaces(
+      const StateKeyHandle& key,
+      const N& target,
+      const std::vector<N>& sources,
+      const AggregatingState::MergeOperatorColumn& mergeOperatorColumn = {}) {
+    std::vector<const Namespace*> namespaces;
+    namespaces.reserve(sources.size());
+    for (const auto& source : sources) {
+      namespaces.push_back(&source);
+    }
+    storage_->mergeNamespaces(
+        key, target, {namespaces.data(), namespaces.size()}, mergeOperatorColumn);
   }
 
   /// Batch lookup of value row handles under namespace 'ns' (see

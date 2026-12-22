@@ -21,6 +21,7 @@
 
 #include <optional>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "velox/common/base/BitUtil.h"
@@ -31,6 +32,7 @@
 #include "velox/exec/Driver.h"
 #include "velox/exec/Values.h"
 #include "velox/exec/tests/utils/OperatorTestBase.h"
+#include "velox/exec/tests/utils/TempDirectoryPath.h"
 #include "velox/experimental/stateful/KeySelector.h"
 #include "velox/experimental/stateful/StateKeySpec.h"
 #include "velox/experimental/stateful/StatefulTask.h"
@@ -42,6 +44,7 @@
 #include "velox/experimental/stateful/state/StateDescriptor.h"
 #include "velox/experimental/stateful/state/TypedState.h"
 #include "velox/experimental/stateful/state/heap/HashMapStateBackend.h"
+#include "velox/experimental/stateful/state/rocksdb/RocksDBStateBackend.h"
 
 namespace facebook::velox::stateful::test {
 namespace {
@@ -180,7 +183,7 @@ class KeyedSpyOperator : public StatefulOperator {
 
   void initializeStateBackend(StateBackend* stateBackend) override {
     keyedBackend_ = stateBackend->createKeyedStateBackend(
-        StateKeySpec({0}, {BIGINT()}), pool_);
+        StateKeySpec({0}, {BIGINT()}), pool_, getPlanNodeId());
     value_ = keyedBackend_->getOrCreateValueState<VoidNamespace, Value>(
         ValueStateDescriptor<Value>("value", serializer_, pool_));
     StatefulOperator::initializeStateBackend(stateBackend);
@@ -409,6 +412,52 @@ TEST_F(StatefulOperatorCheckpointTest, keyedStreamRoundTripsThroughTheWalk) {
       records,
       dynamic_cast<CheckpointSpyOperator*>(restored->op().get())
           ->restoredRecords());
+}
+
+TEST_F(StatefulOperatorCheckpointTest, sharedRocksDBOmitsKeyedRecord) {
+  const auto directory = exec::test::TempDirectoryPath::create();
+  rocksdb::Options options;
+  options.create_if_missing = true;
+  rocksdb::DB* rawDB = nullptr;
+  const auto status = rocksdb::DB::Open(options, directory->getPath(), &rawDB);
+  ASSERT_TRUE(status.ok()) << status.ToString();
+  std::unique_ptr<rocksdb::DB> db(rawDB);
+  const rocksdb::ReadOptions readOptions;
+  const rocksdb::WriteOptions writeOptions;
+  auto parameters = std::make_shared<RocksDBKeyedStateBackendParameters>(
+      StateBackendType::ROCKSDB,
+      "job",
+      "operator",
+      reinterpret_cast<int64_t>(db.get()),
+      reinterpret_cast<int64_t>(&readOptions),
+      reinterpret_cast<int64_t>(&writeOptions),
+      std::unordered_map<std::string, int64_t>{
+          {"value", reinterpret_cast<int64_t>(db->DefaultColumnFamily())}});
+  RocksDBStateBackend stateBackend(parameters);
+  auto keyed =
+      std::make_unique<KeyedSpyOperator>(driverCtx_.get(), "keyed", pool());
+  auto sibling =
+      std::make_unique<KeyedSpyOperator>(driverCtx_.get(), "sibling", pool());
+  keyed->initializeStateBackend(&stateBackend);
+  sibling->initializeStateBackend(&stateBackend);
+  keyed->store(keyedInput(), 0, 7);
+  EXPECT_EQ(std::nullopt, sibling->read(keyedInput()));
+  sibling->store(keyedInput(), 0, 11);
+  EXPECT_EQ(11, sibling->read(keyedInput()));
+  const auto records = keyed->snapshotState(1);
+  EXPECT_EQ((std::vector<std::string>{"keyed-record"}), records);
+  EXPECT_EQ(7, keyed->read(keyedInput()));
+  VELOX_ASSERT_THROW(
+      keyed->initializeStateBackend(&stateBackend),
+      "A RocksDB keyed backend already owns operator 'keyed'");
+
+  keyed.reset();
+  sibling.reset();
+  RocksDBStateBackend restoredBackend(parameters);
+  auto restored =
+      std::make_unique<KeyedSpyOperator>(driverCtx1_.get(), "keyed", pool());
+  restored->initializeStateBackend(&restoredBackend);
+  EXPECT_EQ(7, restored->read(keyedInput()));
 }
 
 // Restore routes by the envelope: records without the magic - other legs'

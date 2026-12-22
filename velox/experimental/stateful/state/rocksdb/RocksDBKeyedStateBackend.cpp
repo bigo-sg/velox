@@ -13,134 +13,70 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-#include <cstdint>
+#include "velox/experimental/stateful/state/rocksdb/RocksDBKeyedStateBackend.h"
 
+#include <cstdint>
 #include <memory>
+
 #include "velox/common/memory/MemoryPool.h"
 #include "velox/experimental/stateful/TypeSerializer.h"
-#include "velox/experimental/stateful/state/State.h"
-#include "velox/experimental/stateful/state/rocksdb/RocksDBKeyedStateBackend.h"
-#include "velox/experimental/stateful/state/rocksdb/RocksDBState.h"
-#include "velox/type/Type.h"
-#include "velox/vector/ComplexVector.h"
+#include "velox/experimental/stateful/state/rocksdb/RocksDBAggregatingState.h"
+#include "velox/experimental/stateful/state/rocksdb/RocksDBStateBackend.h"
+#include "velox/experimental/stateful/state/rocksdb/RocksDBStateKeySpace.h"
+#include "velox/experimental/stateful/state/rocksdb/RocksDBStateStorage.h"
 
 namespace facebook::velox::stateful {
 
+namespace {
+
+StateMeta withNamespaceKeySchema(
+    StateMeta meta,
+    const NamespaceSerializer& serializer) {
+  VELOX_CHECK(
+      serializer.hasCanonicalKeyEncoding(),
+      "RocksDB state '{}' requires a canonical namespace key encoding",
+      meta.name);
+  meta.namespaceKeySchemaId = serializer.keyEqualitySchemaId();
+  VELOX_CHECK(
+      !meta.namespaceKeySchemaId.empty(),
+      "RocksDB state '{}' has an empty namespace key schema",
+      meta.name);
+  return meta;
+}
+
+} // namespace
+
 RocksDBKeyedStateBackend::RocksDBKeyedStateBackend(
-    rocksdb::DB* db,
-    const rocksdb::ReadOptions* readOptions,
-    const rocksdb::WriteOptions* writeOptions,
-    const std::set<std::string>& states,
-    const std::unordered_map<std::string, rocksdb::ColumnFamilyHandle*>&
-        stateColumnFamilies,
-    const std::unordered_map<std::string, std::string>& stateOperators,
-    const std::unordered_map<std::string, TypePtr>& stateKeys,
-    const std::unordered_map<std::string, TypePtr>& stateNamespaces,
-    const std::unordered_map<std::string, TypePtr>& stateValues)
-    : KeyedStateBackend(),
-      db_(db),
-      readOptions_(readOptions),
-      writeOptions_(writeOptions),
-      states_(states),
-      stateKeys_(stateKeys),
-      stateNamespaces_(stateNamespaces),
-      stateValues_(stateValues),
-      stateOperators_(stateOperators),
-      stateColumnFamilies_(stateColumnFamilies) {
-  VELOX_CHECK(db_ != nullptr, "rocksdb can not be null");
-  VELOX_CHECK(readOptions_ != nullptr, "rocksdb read options can not be null");
-  VELOX_CHECK(
-      writeOptions_ != nullptr, "rocksdb write options can not be null");
-}
-
-void RocksDBKeyedStateBackend::checkValidState(const std::string& stateName) {
-  VELOX_CHECK(
-      states_.count(stateName),
-      "The rocksdb state {} is not registered",
-      stateName);
-  VELOX_CHECK(
-      stateColumnFamilies_.count(stateName),
-      "No column family related to rocksdb state {}",
-      stateName);
-  VELOX_CHECK(
-      stateKeys_.count(stateName),
-      "No state key related to rocksdb state {}",
-      stateName);
-  VELOX_CHECK(
-      stateNamespaces_.count(stateName),
-      "No state namespace related to rocksdb state {}",
-      stateName);
-  VELOX_CHECK(
-      stateValues_.count(stateName),
-      "No state value related to rocksdb state {}",
-      stateName);
-}
-
-RowTypePtr combineToRowType(const TypePtr& keyType, const TypePtr& valueType) {
-  std::vector<std::string> names;
-  std::vector<TypePtr> types;
-  if (keyType->kind() == TypeKind::ROW) {
-    auto keyRowType = std::dynamic_pointer_cast<const RowType>(keyType);
-    names.reserve(keyRowType->size());
-    types.reserve(keyRowType->size());
-    for (size_t i = 0; i < keyRowType->size(); ++i) {
-      names.push_back(keyRowType->nameOf(i));
-      types.push_back(keyRowType->childAt(i));
-    }
-  } else {
-    names.push_back("key");
-    types.push_back(keyType);
-  }
-
-  if (valueType->kind() == TypeKind::ROW) {
-    auto valueRowType = std::dynamic_pointer_cast<const RowType>(valueType);
-    names.reserve(valueRowType->size() + names.size());
-    types.reserve(valueRowType->size() + types.size());
-    for (size_t i = 0; i < valueRowType->size(); ++i) {
-      names.push_back(valueRowType->nameOf(i));
-      types.push_back(valueRowType->childAt(i));
-    }
-  } else {
-    names.push_back("value");
-    types.push_back(valueType);
-  }
-  return std::make_shared<RowType>(std::move(names), std::move(types));
+    const std::vector<TypePtr>& keyTypes,
+    const RocksDBKeyedStateBackendParameters& parameters,
+    memory::MemoryPool* pool,
+    std::string_view operatorId)
+    : keySpace_(std::make_shared<RocksDBStateKeySpace>(
+          keyTypes,
+          parameters.getMaxParallelism(),
+          pool)),
+      flinkOperatorId_(parameters.getOperatorIdentifier()),
+      operatorId_(operatorId),
+      maxParallelism_(parameters.getMaxParallelism()),
+      startKeyGroup_(parameters.getStartKeyGroup()),
+      numKeyGroups_(parameters.getNumKeyGroups()),
+      db_(parameters.getDB()),
+      readOptions_(parameters.getReadOptions()),
+      writeOptions_(parameters.getWriteOptions()),
+      columnFamilies_(parameters.getColumnFamilies()) {
+  VELOX_CHECK_GT(numKeyGroups_, 0);
+  // Flink reserves the high bit of the first key byte for snapshot metadata.
+  VELOX_CHECK_LE(maxParallelism_, 32768, "Flink RocksDB key-group limit");
+  VELOX_CHECK_LE(
+      static_cast<uint64_t>(startKeyGroup_) + numKeyGroups_,
+      maxParallelism_,
+      "Invalid RocksDB key-group range");
 }
 
 std::shared_ptr<ValueState<int64_t, int64_t, RowVectorPtr>>
 RocksDBKeyedStateBackend::getOrCreateValueState(
-    StateDescriptor& stateDescriptor) {
-  const std::string stateName = stateDescriptor.name();
-  checkValidState(stateName);
-  const std::string operatorId = stateDescriptor.operatorId();
-  if (!operatorId.empty() && stateOperators_[stateName] != operatorId) {
-    VELOX_FAIL(
-        "The rocksdb state {} is not matched with the operatorId: {}",
-        stateName,
-        operatorId);
-  }
-  memory::MemoryPool* pool = stateDescriptor.memoryPool();
-  std::shared_ptr<ValueSerializer<int64_t>> keySerializer =
-      std::dynamic_pointer_cast<ValueSerializer<int64_t>>(createSerializer(
-          std::make_shared<ScalarType<TypeKind::BIGINT>>(), false, pool));
-  std::shared_ptr<ValueSerializer<int64_t>> namespaceSerializer =
-      std::dynamic_pointer_cast<ValueSerializer<int64_t>>(
-          createSerializer(stateNamespaces_[stateName], false, pool));
-  const TypePtr& keyType = stateKeys_[stateName];
-  const TypePtr& valueType = stateValues_[stateName];
-  std::shared_ptr<ComplexVectorSerializer<RowVectorPtr>> valueSerializer =
-      std::dynamic_pointer_cast<ComplexVectorSerializer<RowVectorPtr>>(
-          createSerializer(combineToRowType(keyType, valueType), false, pool));
-  return std::make_shared<RocksDBValueState<int64_t, int64_t, RowVectorPtr>>(
-      *db_,
-      *readOptions_,
-      *writeOptions_,
-      *stateColumnFamilies_[stateName],
-      keySerializer,
-      namespaceSerializer,
-      valueSerializer,
-      nullptr,
-      pool);
+    StateDescriptor& /*stateDescriptor*/) {
+  VELOX_UNSUPPORTED("Use the typed ValueState API with RocksDB");
 }
 
 std::shared_ptr<ListState<uint32_t, int64_t, RowVectorPtr>>
@@ -192,79 +128,152 @@ RocksDBKeyedStateBackend::createGroupWindowAggTimerService(
 }
 
 StateKeySpace& RocksDBKeyedStateBackend::keySpace() {
-  // TODO: implement this with the engine
-  VELOX_NYI("RocksDBKeyedStateBackend does not have a key space yet");
+  return *keySpace_;
 }
 
 uint32_t RocksDBKeyedStateBackend::maxParallelism() const {
-  // TODO: implement this with the engine
-  VELOX_NYI("RocksDBKeyedStateBackend does not have a key space yet");
+  return maxParallelism_;
 }
 
 uint32_t RocksDBKeyedStateBackend::startKeyGroup() const {
-  // TODO: implement this with the engine
-  VELOX_NYI("RocksDBKeyedStateBackend does not have a key space yet");
+  return startKeyGroup_;
 }
 
 uint32_t RocksDBKeyedStateBackend::numKeyGroups() const {
-  // TODO: implement this with the engine
-  VELOX_NYI("RocksDBKeyedStateBackend does not have a key space yet");
+  return numKeyGroups_;
 }
 
 void RocksDBKeyedStateBackend::onSnapshot(CheckpointSink& /*sink*/) {
-  // TODO: implement this with the engine
-  VELOX_NYI("RocksDBKeyedStateBackend does not support snapshot yet");
+  // Flink owns the checkpoint of this shared RocksDB instance. Commit staged
+  // native writes before Flink snapshots the database, without emitting a
+  // second Velox checkpoint stream.
+  commit();
+  reclaim();
 }
 
 void RocksDBKeyedStateBackend::onRestore(CheckpointSource& /*source*/) {
-  // TODO: implement this with the engine
-  VELOX_NYI("RocksDBKeyedStateBackend does not support restore yet");
+  VELOX_UNSUPPORTED(
+      "Flink must restore the shared RocksDB instance before native initialization");
+}
+
+void RocksDBKeyedStateBackend::onClose() {
+  registry_.clear();
+  keySpace_.reset();
+}
+
+RocksDBEntries RocksDBKeyedStateBackend::makeEntries(
+    const StateMeta& meta,
+    const std::shared_ptr<NamespaceSerializer>& nsSerializer) {
+  // Velox operators can share Flink's column family. Their entry keys carry
+  // the Velox operator ID so the state name is local to each operator.
+  const auto it = columnFamilies_.find(meta.name);
+  VELOX_CHECK(
+      it != columnFamilies_.end() && it->second != nullptr,
+      "RocksDB state '{}' needs a column family registered with Flink",
+      meta.name);
+  return RocksDBEntries(
+      *db_,
+      *it->second,
+      *readOptions_,
+      *writeOptions_,
+      flinkOperatorId_,
+      operatorId_,
+      meta,
+      keySpace_,
+      nsSerializer,
+      startKeyGroup_,
+      numKeyGroups_);
 }
 
 std::shared_ptr<AggregatingState>
 RocksDBKeyedStateBackend::getOrCreateAggregatingStateStorage(
-    const AggregatingStateDescriptor& /*descriptor*/,
-    std::shared_ptr<NamespaceSerializer> /*nsSerializer*/) {
-  // TODO: implement this with the engine
-  VELOX_NYI("RocksDBKeyedStateBackend does not support aggregating state yet");
+    const AggregatingStateDescriptor& descriptor,
+    std::shared_ptr<NamespaceSerializer> nsSerializer) {
+  auto meta = withNamespaceKeySchema(
+      StateMeta::aggregating(
+          descriptor, *nsSerializer, "presto-lossless:presto-agg"),
+      *nsSerializer);
+  return registry_.getOrCreate<AggregatingState>(
+      std::move(meta), [&](const StateMeta& meta) {
+        return std::make_shared<RocksDBAggregatingState>(
+            meta, makeEntries(meta, nsSerializer), descriptor, nsSerializer);
+      });
 }
 
 std::shared_ptr<ValueStateStorage>
 RocksDBKeyedStateBackend::getOrCreateValueStateStorage(
-    const StateDescriptor& /*descriptor*/,
-    TypeSerializerPtr /*valueSerializer*/,
-    std::shared_ptr<NamespaceSerializer> /*nsSerializer*/) {
-  // TODO: implement this with the engine
-  VELOX_NYI("RocksDBKeyedStateBackend does not support value state yet");
+    const StateDescriptor& descriptor,
+    TypeSerializerPtr valueSerializer,
+    std::shared_ptr<NamespaceSerializer> nsSerializer) {
+  return registry_.getOrCreate<ValueStateStorage>(
+      withNamespaceKeySchema(
+          StateMeta::value(descriptor, *nsSerializer, valueSerializer),
+          *nsSerializer),
+      [&](const StateMeta& meta) {
+        return std::make_shared<RocksDBValueStateStorage>(
+            meta,
+            makeEntries(meta, nsSerializer),
+            valueSerializer,
+            nsSerializer);
+      });
 }
 
 std::shared_ptr<ListStateStorage>
 RocksDBKeyedStateBackend::getOrCreateListStateStorage(
-    const StateDescriptor& /*descriptor*/,
-    TypeSerializerPtr /*elementSerializer*/,
-    std::shared_ptr<NamespaceSerializer> /*nsSerializer*/) {
-  // TODO: implement this with the engine
-  VELOX_NYI("RocksDBKeyedStateBackend does not support list state yet");
+    const StateDescriptor& descriptor,
+    TypeSerializerPtr elementSerializer,
+    std::shared_ptr<NamespaceSerializer> nsSerializer) {
+  return registry_.getOrCreate<ListStateStorage>(
+      withNamespaceKeySchema(
+          StateMeta::list(descriptor, *nsSerializer, elementSerializer),
+          *nsSerializer),
+      [&](const StateMeta& meta) {
+        return std::make_shared<RocksDBListStateStorage>(
+            meta,
+            makeEntries(meta, nsSerializer),
+            elementSerializer,
+            nsSerializer);
+      });
 }
 
 std::shared_ptr<MapStateStorage>
 RocksDBKeyedStateBackend::getOrCreateMapStateStorage(
-    const StateDescriptor& /*descriptor*/,
-    TypeSerializerPtr /*userKeySerializer*/,
-    TypeSerializerPtr /*userValueSerializer*/,
-    std::shared_ptr<NamespaceSerializer> /*nsSerializer*/) {
-  // TODO: implement this with the engine
-  VELOX_NYI("RocksDBKeyedStateBackend does not support map state yet");
+    const StateDescriptor& descriptor,
+    TypeSerializerPtr userKeySerializer,
+    TypeSerializerPtr userValueSerializer,
+    std::shared_ptr<NamespaceSerializer> nsSerializer) {
+  auto meta = withNamespaceKeySchema(
+      StateMeta::map(
+          descriptor, *nsSerializer, userKeySerializer, userValueSerializer),
+      *nsSerializer);
+  meta.mapKeyEqualitySchemaId = userKeySerializer->keyEqualitySchemaId();
+  meta.canonicalMapKeyEncoding = userKeySerializer->hasCanonicalKeyEncoding();
+  VELOX_CHECK(
+      !meta.mapKeyEqualitySchemaId.empty(),
+      "MapState '{}' has an empty key equality schema",
+      meta.name);
+  return registry_.getOrCreate<MapStateStorage>(
+      std::move(meta), [&](const StateMeta& meta) {
+        return std::make_shared<RocksDBMapStateStorage>(
+            meta,
+            makeEntries(meta, nsSerializer),
+            userKeySerializer,
+            userValueSerializer,
+            nsSerializer);
+      });
 }
 
 void RocksDBKeyedStateBackend::commit() {
-  // TODO: implement this
-  VELOX_NYI("RocksDBKeyedStateBackend does not support commit yet");
+  for (const auto& state : registry_.statesByName()) {
+    if (auto* aggregating =
+            dynamic_cast<RocksDBAggregatingState*>(state.get())) {
+      aggregating->commit();
+    }
+  }
 }
 
 void RocksDBKeyedStateBackend::reclaim() {
-  // TODO: implement this
-  VELOX_NYI("RocksDBKeyedStateBackend does not support reclaim yet");
+  keySpace_->reclaim();
 }
 
 void RocksDBKeyedStateBackend::notifyCheckpointComplete(int64_t checkpointId) {}

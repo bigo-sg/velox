@@ -41,7 +41,8 @@ class HashMapStateBackend : public StateBackend {
   /// this task backend's header stays free of any engine's wiring.
   std::unique_ptr<KeyedStateBackend> doCreateKeyedStateBackend(
       const StateKeySpec& spec,
-      memory::MemoryPool* pool) const override;
+      memory::MemoryPool* pool,
+      std::string_view operatorId) const override;
 };
 
 } // namespace facebook::velox::stateful

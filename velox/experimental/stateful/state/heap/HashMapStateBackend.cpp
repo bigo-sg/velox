@@ -26,7 +26,8 @@ HashMapStateBackend::HashMapStateBackend(
 std::unique_ptr<KeyedStateBackend>
 HashMapStateBackend::doCreateKeyedStateBackend(
     const StateKeySpec& spec,
-    memory::MemoryPool* pool) const {
+    memory::MemoryPool* pool,
+    std::string_view /*operatorId*/) const {
   return std::make_unique<HeapKeyedStateBackend>(
       spec.keyTypes(),
       parameters_->getMaxParallelism(),

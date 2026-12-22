@@ -198,12 +198,10 @@ class HeapKeyedStateBackend : public KeyedStateBackend {
       const AggregatingStateDescriptor& descriptor,
       std::shared_ptr<NamespaceSerializer> nsSerializer) override {
     return registry_.getOrCreate<AggregatingState>(
-        StateMeta::aggregating(
-            descriptor,
-            *nsSerializer,
-            HeapAggregatingState::valueSchemaIdOf(descriptor)),
-        [&](const StateMeta&) {
+        StateMeta::aggregating(descriptor, *nsSerializer, "presto-agg"),
+        [&](const StateMeta& meta) {
           return std::make_shared<HeapAggregatingState>(
+              meta,
               std::make_shared<StateTable<char*>>(
                   startKeyGroup_, numKeyGroups_, keySpace_->keyLifecycle()),
               descriptor,

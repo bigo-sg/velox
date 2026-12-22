@@ -28,6 +28,7 @@
 #include <vector>
 
 #include <folly/Range.h>
+#include <folly/ScopeGuard.h>
 
 #include "velox/common/base/Exceptions.h"
 #include "velox/common/memory/ByteStream.h"
@@ -45,7 +46,6 @@
 #include "velox/experimental/stateful/state/StateKeyHandle.h"
 #include "velox/experimental/stateful/state/StateKeySpace.h"
 #include "velox/experimental/stateful/state/StateRegistry.h"
-#include "velox/experimental/stateful/state/heap/HeapAggregatingState.h"
 #include "velox/serializers/PrestoSerializer.h"
 #include "velox/type/Type.h"
 #include "velox/vector/BaseVector.h"
@@ -488,6 +488,16 @@ class ByteListStateStorage : public ListStateStorage {
     entries_.put(ns, key, encode(list));
   }
 
+  void update(const StateKeyHandle& key, const Namespace& ns, List values)
+      override {
+    checkNamespace(ns);
+    if (values.empty()) {
+      entries_.erase(ns, key);
+      return;
+    }
+    entries_.put(ns, key, encode(values));
+  }
+
   void remove(const StateKeyHandle& key, const Namespace& ns) override {
     checkNamespace(ns);
     entries_.erase(ns, key);
@@ -557,6 +567,10 @@ class ByteMapStateStorage : public MapStateStorage {
   };
 
   using Map = std::map<UserKey, UserValue, ErasedLess>;
+
+  const TypeSerializerPtr& userKeySerializer() const override {
+    return userKeySerializer_;
+  }
 
   ByteMapStateStorage(
       StateMeta meta,
@@ -749,6 +763,65 @@ class ByteAggregatingState : public AggregatingState {
     setMeta(std::move(meta));
   }
 
+  bool get(
+      const StateKeyHandle& key,
+      const Namespace& ns,
+      const RowCallback& read) override {
+    checkNamespace(ns);
+    const auto id = ByteEntries::idOf(nsSerializer_->serialize(ns), key);
+    if (auto it = staged_.find(id); it != staged_.end()) {
+      read(it->second.row);
+      return true;
+    }
+    const auto* entry = entries_.findById(id);
+    if (!entry) {
+      return false;
+    }
+    char* row = newOperatorRow();
+    SCOPE_EXIT {
+      staging_->eraseRows({&row, 1});
+    };
+    materialize(row, entry->payload);
+    read(row);
+    return true;
+  }
+
+  void add(
+      const StateKeyHandle& key,
+      const Namespace& ns,
+      const RowCallback& update) override {
+    checkNamespace(ns);
+    const auto id = ByteEntries::idOf(nsSerializer_->serialize(ns), key);
+    char* row = newOperatorRow();
+    SCOPE_EXIT {
+      staging_->eraseRows({&row, 1});
+    };
+    if (auto it = staged_.find(id); it != staged_.end()) {
+      materialize(row, serializeRow(it->second.row));
+    } else if (const auto* entry = entries_.findById(id)) {
+      materialize(row, entry->payload);
+    } else {
+      initializeRows_(&row, 1);
+    }
+    update(row);
+    entries_.put(ns, key, serializeRow(row));
+    dropStaged(id);
+  }
+
+  void mergeNamespaces(
+      const StateKeyHandle& /*key*/,
+      const Namespace& target,
+      folly::Range<const Namespace* const*> sources,
+      const MergeOperatorColumn& /*mergeOperatorColumn*/) override {
+    // Every valid source is the same void namespace as the target.
+    checkNamespace(target);
+    for (const auto* source : sources) {
+      if (source) {
+        checkNamespace(*source);
+      }
+    }
+  }
+
   void rows(
       folly::Range<const StateKeyHandle*> keys,
       const Namespace& ns,
@@ -818,17 +891,17 @@ class ByteAggregatingState : public AggregatingState {
 
   int64_t readOperatorColumn(const char* row, int32_t column) const override {
     checkOperatorColumn(column);
-    return *reinterpret_cast<const int64_t*>(
-        row + operatorColumnOffsets_[column]);
+    return loadOperatorColumn(row, operatorColumnOffsets_[column]);
   }
 
   void writeOperatorColumn(char* row, int32_t column, int64_t value) override {
     checkOperatorColumn(column);
-    *reinterpret_cast<int64_t*>(row + operatorColumnOffsets_[column]) = value;
-    // An operator column is never null: the write makes it non-null.
-    bits::clearBit(
-        row + operatorColumnNullBytes_[column],
-        operatorColumnNullMasks_[column]);
+    storeOperatorColumn(
+        row,
+        operatorColumnOffsets_[column],
+        operatorColumnNullBytes_[column],
+        operatorColumnNullMasks_[column],
+        value);
   }
 
   /// Writes the staged rows into the entry map and drops the staging rows:
@@ -1114,10 +1187,7 @@ class ByteKeyedStateBackend : public KeyedStateBackend {
       const AggregatingStateDescriptor& descriptor,
       std::shared_ptr<NamespaceSerializer> nsSerializer) override {
     return registry_.getOrCreate<AggregatingState>(
-        StateMeta::aggregating(
-            descriptor,
-            *nsSerializer,
-            HeapAggregatingState::valueSchemaIdOf(descriptor)),
+        StateMeta::aggregating(descriptor, *nsSerializer, "presto-agg"),
         [&](const StateMeta& meta) {
           return std::make_shared<ByteAggregatingState>(
               meta, index_, descriptor, nsSerializer);
