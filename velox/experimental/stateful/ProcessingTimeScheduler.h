@@ -107,6 +107,12 @@ class SystemProcessingTimeScheduler : public ProcessingTimeScheduler {
     if (timestamp > getCurrentProcessingTime()) {
       return registerTimerAsync(timestamp, std::move(task));
     }
+    {
+      std::lock_guard<std::mutex> lock(registryMutex_);
+      if (closed_) {
+        return std::nullopt;
+      }
+    }
     auto taskName = generateTimerTaskName(timestamp);
     task();
     return taskName;
@@ -119,6 +125,9 @@ class SystemProcessingTimeScheduler : public ProcessingTimeScheduler {
     const auto delay = timestamp > now ? timestamp - now : 0;
     auto taskName = generateTimerTaskName(timestamp);
     std::lock_guard<std::mutex> lock(registryMutex_);
+    if (closed_) {
+      return std::nullopt;
+    }
     executor_->addFunctionOnce(
         std::move(task), taskName, std::chrono::milliseconds(delay));
     registry_.emplace(taskName);
@@ -127,21 +136,27 @@ class SystemProcessingTimeScheduler : public ProcessingTimeScheduler {
 
   void cancel(const std::string& task) override {
     std::lock_guard<std::mutex> lock(registryMutex_);
-    if (registry_.erase(task)) {
+    if (!closed_ && registry_.erase(task)) {
       executor_->cancelFunction(task);
     }
   }
 
   void close() override {
-    if (executor_) {
-      executor_->shutdown();
+    {
+      std::lock_guard<std::mutex> lock(registryMutex_);
+      if (closed_) {
+        return;
+      }
+      closed_ = true;
+      registry_.clear();
     }
-    std::lock_guard<std::mutex> lock(registryMutex_);
-    registry_.clear();
+    // A running callback may need the registry lock before it can exit.
+    executor_->shutdown();
   }
 
  private:
   std::unique_ptr<folly::FunctionScheduler> executor_;
+  bool closed_{false};
 };
 
 } // namespace facebook::velox::stateful

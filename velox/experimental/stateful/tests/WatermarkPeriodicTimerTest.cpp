@@ -143,6 +143,46 @@ TEST(WatermarkPeriodicTimerTest, overdueTimerCanRearmOnSchedulerThread) {
   EXPECT_FALSE(timer.scheduleAt(now, [](int64_t) {}));
 }
 
+TEST(ProcessingTimeSchedulerTest, cancelAndCloseWhileCallbackCanRearm) {
+  std::promise<void> callbackStarted;
+  auto started = callbackStarted.get_future();
+  std::promise<void> resumeCallback;
+  auto resume = resumeCallback.get_future();
+  std::promise<std::optional<std::string>> rearmed;
+  auto nextTimer = rearmed.get_future();
+  SystemProcessingTimeScheduler scheduler;
+  const auto now = scheduler.getCurrentProcessingTime();
+  constexpr int64_t kFutureDelayMs = 60'000;
+
+  auto pending = scheduler.registerTimerAsync(
+      now + kFutureDelayMs,
+      ProcessingTimerTask(
+          now + kFutureDelayMs, [](int64_t) { ADD_FAILURE(); }));
+  ASSERT_TRUE(pending);
+  ASSERT_TRUE(scheduler.registerTimerAsync(
+      now, ProcessingTimerTask(now, [&](int64_t) {
+        callbackStarted.set_value();
+        resume.wait();
+        const auto deadline =
+            scheduler.getCurrentProcessingTime() + kFutureDelayMs;
+        rearmed.set_value(scheduler.registerTimerAsync(
+            deadline,
+            ProcessingTimerTask(deadline, [](int64_t) { ADD_FAILURE(); })));
+      })));
+
+  const auto status = started.wait_for(std::chrono::seconds(5));
+  std::thread cancellation([&] { scheduler.cancel(*pending); });
+  std::thread shutdown([&] { scheduler.close(); });
+  resumeCallback.set_value();
+  cancellation.join();
+  shutdown.join();
+  ASSERT_EQ(std::future_status::ready, status);
+  ASSERT_EQ(
+      std::future_status::ready, nextTimer.wait_for(std::chrono::seconds(1)));
+  EXPECT_FALSE(scheduler.registerTimerAsync(
+      now, ProcessingTimerTask(now, [](int64_t) { ADD_FAILURE(); })));
+}
+
 } // namespace
 } // namespace facebook::velox::stateful::test
 

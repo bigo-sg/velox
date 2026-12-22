@@ -21,8 +21,10 @@ add_executable(velox_stateful_combined_watermark_status_test
 add_executable(velox_stateful_watermark_idle_tracker_test
                WatermarkIdleTrackerTest.cpp ../WatermarkIdleTracker.cpp)
 
-add_executable(velox_stateful_idle_timer_manager_test IdleTimerManagerTest.cpp
-                                                      ../IdleTimerManager.cpp)
+add_executable(
+  velox_stateful_idle_timer_manager_test
+  IdleTimerManagerTest.cpp ../IdleTimerManager.cpp
+  ../WatermarkPeriodicTimer.cpp)
 
 add_executable(velox_stateful_watermark_periodic_timer_test
                WatermarkPeriodicTimerTest.cpp ../WatermarkPeriodicTimer.cpp)

@@ -89,7 +89,8 @@ int64_t extractWatermark(
         : timestamps.valueAt<int64_t>(i);
     if (timestamp > currentWatermark) {
       currentWatermark = timestamp;
-      if (currentWatermark - lastEmitted > watermarkInterval) {
+      if (static_cast<__int128_t>(currentWatermark) - lastEmitted >
+          watermarkInterval) {
         emitFn(currentWatermark, i);
         lastEmitted = currentWatermark;
       }

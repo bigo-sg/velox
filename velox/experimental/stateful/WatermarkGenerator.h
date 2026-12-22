@@ -102,6 +102,10 @@ class WatermarkGenerator {
     return watermarkInterval_;
   }
 
+  WatermarkIdleTracker& idleTracker() {
+    return idleTracker_;
+  }
+
   /// Notifies the tracker that input data has arrived. Returns true if the
   /// tracker was previously idle (caller should emit WatermarkStatus.ACTIVE).
   bool onRecord(int64_t now) {

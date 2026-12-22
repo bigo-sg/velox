@@ -229,14 +229,15 @@ TEST_F(StreamRecordTimestampInserterTest, emitsNoOutputWithoutInput) {
   EXPECT_TRUE(spyPtr->timestamps().empty());
 }
 
-TEST_F(StreamRecordTimestampInserterTest, DISABLED_rejectsNullRowtime) {
+TEST_F(StreamRecordTimestampInserterTest, rejectsNullRowtime) {
   auto spy = std::make_unique<SpyStatefulOperator>(driverCtx_.get());
   auto inserter = makeInserter(std::move(spy), /*rowtimeFieldIndex=*/0);
 
   inserter->addInput(std::make_shared<StreamRecord>(
       "input", nullableTsBatch({100, std::nullopt, 2000})));
   VELOX_ASSERT_THROW(
-      inserter->advance(), "RowTime field should not have nulls");
+      inserter->advance(),
+      "RowTime field should not be null, please convert it to a non-null long value.");
 }
 
 TEST_F(StreamRecordTimestampInserterTest, handlesSingleRowBatch) {

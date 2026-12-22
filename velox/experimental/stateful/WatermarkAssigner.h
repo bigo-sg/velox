@@ -18,11 +18,8 @@
 #include <cstdint>
 #include <memory>
 
-#include "velox/experimental/stateful/IdleTimerManager.h"
-#include "velox/experimental/stateful/StatefulOperator.h"
 #include "velox/experimental/stateful/StreamElement.h"
-#include "velox/experimental/stateful/WatermarkIdleTracker.h"
-#include "velox/experimental/stateful/WatermarkPeriodicTimer.h"
+#include "velox/experimental/stateful/WatermarkOperator.h"
 
 namespace facebook::velox::stateful {
 
@@ -35,7 +32,7 @@ namespace facebook::velox::stateful {
 ///    watermarkInterval wall-clock tick.
 /// When an idle timeout is configured, it also detects idle input and emits
 /// WatermarkStatus.IDLE / ACTIVE downstream.
-class WatermarkAssigner : public StatefulOperator {
+class WatermarkAssigner : public WatermarkOperator {
  public:
   WatermarkAssigner(
       std::unique_ptr<exec::Operator> op,
@@ -43,8 +40,6 @@ class WatermarkAssigner : public StatefulOperator {
       const int64_t idleTimeout,
       const int rowtimeFieldIndex,
       const int64_t watermarkInterval);
-
-  ~WatermarkAssigner() override;
 
   void addInput(StreamElementPtr input) override;
 
@@ -61,52 +56,28 @@ class WatermarkAssigner : public StatefulOperator {
   void processWatermarkStatus(bool idle) override;
   void processWatermarkStatus(bool idle, int32_t index) override;
 
-  /// Invoked by the driver thread (via StatefulTask::next) after each drain
-  /// attempt. Performs periodic watermark advance (when requested by the
-  /// processing-time timer), idle detection, and timer re-arming.
-  void checkWatermarkStatus(int64_t now) override;
-
-  /// Driver-thread hook mirroring Flink onProcessingTime for the watermark
-  /// emit path. Used by tests and by the periodic timer wake-up drain.
-  void notifyProcessingTime(int64_t now);
-
   std::string name() const override {
     return "WatermarkAssigner";
   }
 
  private:
-  void advancePendingWatermark();
+  bool needsFinishDrain() const override {
+    return true;
+  }
 
-  void emitDownstreamWatermark(int64_t watermark);
+  WatermarkIdleTracker& idleTracker() override {
+    return idleTracker_;
+  }
 
-  /// Emits Flink MAX_WATERMARK once if not already at end-of-event-time.
-  void emitMaxWatermarkIfNeeded();
-
-  void ensurePeriodicTimerStarted();
-
-  void schedulePeriodicWatermarkTimer(int64_t now);
-
-  /// Schedules a one-shot idle-detection timer on the background
-  /// processing-time scheduler. When the timer fires it wakes the Java mailbox
-  /// via the native callback bridge so the driver thread can drain any emitted
-  /// WatermarkStatus event.
-  void scheduleIdleTimer(int64_t now);
-
-  void shutdownScheduler();
+  void advancePendingWatermark() override;
 
   RowVectorPtr input_;
   const int rowtimeFieldIndex_;
-  const int64_t watermarkInterval_;
 
   int64_t currentWatermark = 0;
   int64_t lastWatermark = 0;
 
   WatermarkIdleTracker idleTracker_;
-  IdleTimerManager idleTimerManager_;
-  WatermarkPeriodicTimer periodicTimer_;
-  std::atomic<bool> periodicAdvancePending_{false};
-  bool periodicTimerStarted_{false};
-  bool maxWatermarkEmitted_{false};
 };
 
 } // namespace facebook::velox::stateful
