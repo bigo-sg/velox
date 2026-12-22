@@ -71,6 +71,31 @@ TEST_F(DateTimeFunctionsTest, fromUnixtimeDefaultFormat) {
   EXPECT_EQ("9999-12-31 23:59:59", fromUnixtime(253402300799));
 }
 
+TEST_F(DateTimeFunctionsTest, fromUnixtimeLowerMillisecondBoundary) {
+  // 1152921504606846976 * 1000 wraps to the smallest millisecond value. Such
+  // instants lie beyond the date library's year range; Flink formats them
+  // with the zone's standard offset.
+  setSessionTimezone("UTC");
+  EXPECT_EQ("292269055-12-02 16:47:04", fromUnixtime(1152921504606846976L));
+  EXPECT_EQ("292278994-08-17 07:12:55", fromUnixtime(9223372036854775L));
+
+  setSessionTimezone("Asia/Shanghai");
+  EXPECT_EQ("292269055-12-03 00:47:04", fromUnixtime(1152921504606846976L));
+
+  setSessionTimezone("America/New_York");
+  EXPECT_EQ("292269055-12-02 11:47:04", fromUnixtime(1152921504606846976L));
+  EXPECT_EQ("292278994-08-17 02:12:55", fromUnixtime(9223372036854775L));
+}
+
+TEST_F(DateTimeFunctionsTest, fromUnixtimeBeforeGregorianCutover) {
+  // Java's calendar renders instants before 1582-10-15 in the Julian calendar.
+  setSessionTimezone("UTC");
+  EXPECT_EQ("1582-10-15 00:00:00", fromUnixtime(-12219292800L));
+  EXPECT_EQ("1582-10-04 23:59:59", fromUnixtime(-12219292801L));
+  EXPECT_EQ("0001-01-03 00:00:00", fromUnixtime(-62135596800L));
+  EXPECT_EQ("0999-12-27 00:00:00", fromUnixtime(-30610224000L));
+}
+
 TEST_F(DateTimeFunctionsTest, fromUnixtimeOutOfRangeWrapsLikeFlink) {
   // Flink's `unixtime * 1000` overflows silently: the extremes wrap to -1000 ms
   // and 0 ms instead of failing the job.
