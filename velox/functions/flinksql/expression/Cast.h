@@ -51,8 +51,7 @@ inline bool castStringToBoolean(std::string_view text) {
   text = trimCastString(text);
   return text.size() == 4 && (text[0] == 't' || text[0] == 'T') &&
       (text[1] == 'r' || text[1] == 'R') &&
-      (text[2] == 'u' || text[2] == 'U') &&
-      (text[3] == 'e' || text[3] == 'E');
+      (text[2] == 'u' || text[2] == 'U') && (text[3] == 'e' || text[3] == 'E');
 }
 
 template <typename T>
@@ -89,7 +88,7 @@ bool castStringToFloatingPoint(std::string_view text, T& value) {
   }
   if (unsignedText == "Infinity") {
     value = text.front() == '-' ? -std::numeric_limits<T>::infinity()
-                               : std::numeric_limits<T>::infinity();
+                                : std::numeric_limits<T>::infinity();
     return true;
   }
 

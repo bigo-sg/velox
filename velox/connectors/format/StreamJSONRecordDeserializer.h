@@ -184,10 +184,8 @@ struct ParseError {
 namespace detail {
 
 template <typename T>
-FOLLY_ALWAYS_INLINE bool take(
-    simdjson::simdjson_result<T> result,
-    T& out,
-    ParseError& error) {
+FOLLY_ALWAYS_INLINE bool
+take(simdjson::simdjson_result<T> result, T& out, ParseError& error) {
   const auto code = result.error();
   if (FOLLY_UNLIKELY(code)) {
     return error.fail(code);
@@ -197,19 +195,17 @@ FOLLY_ALWAYS_INLINE bool take(
 }
 
 /// Assign from simdjson_result; on error record and return false from caller.
-#define VELOX_SJ_ASSIGN(out, expr, error)                         \
-  do {                                                            \
-    auto _sj_result = (expr);                                     \
-    if (FOLLY_UNLIKELY(_sj_result.error())) {                     \
-      return (error).fail(_sj_result.error());                    \
-    }                                                             \
-    (out) = std::move(_sj_result).value_unsafe();                 \
+#define VELOX_SJ_ASSIGN(out, expr, error)         \
+  do {                                            \
+    auto _sj_result = (expr);                     \
+    if (FOLLY_UNLIKELY(_sj_result.error())) {     \
+      return (error).fail(_sj_result.error());    \
+    }                                             \
+    (out) = std::move(_sj_result).value_unsafe(); \
   } while (0)
 
-inline bool readJsonNumber(
-    JSONValue& value,
-    std::string_view& text,
-    ParseError& error) {
+inline bool
+readJsonNumber(JSONValue& value, std::string_view& text, ParseError& error) {
   // Check the JSON grammar without narrowing to an integer or double.
   text = value.raw_json_token();
   const auto last = text.find_last_not_of(" \t\r\n");
@@ -386,10 +382,8 @@ inline bool validateSkippedValue(JSONValue& value, ParseError& error) {
   return error.fail(simdjson::TAPE_ERROR);
 }
 
-inline bool failFieldRead(
-    JSONValue& value,
-    simdjson::error_code code,
-    ParseError& error) {
+inline bool
+failFieldRead(JSONValue& value, simdjson::error_code code, ParseError& error) {
   if (error.ignoreConversionErrors) {
     // These failures leave the value unread. Validate its syntax before
     // treating the failure as a type or range mismatch.
@@ -573,11 +567,8 @@ FOLLY_NOINLINE bool writeNumberFallback(
 }
 
 template <typename T>
-FOLLY_ALWAYS_INLINE bool writeNumber(
-    JSONValue& e,
-    size_t index,
-    VectorPtr& vec,
-    ParseError& error) {
+FOLLY_ALWAYS_INLINE bool
+writeNumber(JSONValue& e, size_t index, VectorPtr& vec, ParseError& error) {
   auto native = [&]() {
     if constexpr (std::is_same_v<T, bool>) {
       return e.get_bool();
@@ -735,7 +726,6 @@ FOLLY_ALWAYS_INLINE bool writeValue(
   return true;
 }
 
-
 } // namespace detail
 
 struct StreamStringDeserializer : public StreamJSONDeserializer {
@@ -843,7 +833,8 @@ struct StreamRowDeserializer : public StreamJSONDeserializer {
   }
 
  private:
-  FOLLY_ALWAYS_INLINE bool findField(std::string_view key, size_t& index) const {
+  FOLLY_ALWAYS_INLINE bool findField(std::string_view key, size_t& index)
+      const {
     if (FOLLY_LIKELY(!useMap_)) {
       for (size_t i = 0; i < fieldNames_.size(); ++i) {
         if (fieldNames_[i] == key) {
@@ -1081,7 +1072,8 @@ struct StreamMapDeserializer : StreamJSONDeserializer {
     };
     vector_size_t count = 0;
     bool invalidKey = false;
-    folly::F14FastMap<uint64_t, folly::small_vector<vector_size_t, 4>> keyIndices;
+    folly::F14FastMap<uint64_t, folly::small_vector<vector_size_t, 4>>
+        keyIndices;
     for (auto field : jsonObject) {
       std::string_view key;
       JSONValue value;
@@ -1142,10 +1134,7 @@ struct StreamMapDeserializer : StreamJSONDeserializer {
 
  private:
   template <typename T>
-  static bool parseNumber(
-      std::string_view text,
-      T& value,
-      ParseError& error) {
+  static bool parseNumber(std::string_view text, T& value, ParseError& error) {
     const auto [end, ec] =
         std::from_chars(text.data(), text.data() + text.size(), value);
     if (ec != std::errc{} || end != text.data() + text.size()) {
@@ -1163,8 +1152,8 @@ struct StreamMapDeserializer : StreamJSONDeserializer {
       ParseError& error) {
     const auto [precision, scale] = getDecimalPrecisionScale(*type);
     std::optional<T> unscaled;
-    const auto status =
-        functions::flinksql::castStringToDecimal(text, precision, scale, unscaled);
+    const auto status = functions::flinksql::castStringToDecimal(
+        text, precision, scale, unscaled);
     if (!status.ok()) {
       return error.failConversionFmt(
           "Invalid JSON map key '{}': {}", text, status.message());
@@ -1320,10 +1309,8 @@ class StreamJSONRecordDeserializer : public RecordDeserializer {
       VectorPtr& vec) override;
 
  private:
-  bool deserializeImpl(
-      const std::string& message,
-      size_t index,
-      VectorPtr& vec);
+  bool
+  deserializeImpl(const std::string& message, size_t index, VectorPtr& vec);
 
   void ensureJsonBuffer(size_t messageSize);
 

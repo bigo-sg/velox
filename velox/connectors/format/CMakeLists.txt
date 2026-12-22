@@ -21,8 +21,8 @@ if(NOT DEFINED VELOX_FOLLY_LIBUNWIND)
   )
 endif()
 
-velox_add_library(velox_connector_format OBJECT
-                  JSONRecordDeserializer.cpp StreamJSONRecordDeserializer.cpp)
+velox_add_library(velox_connector_format OBJECT JSONRecordDeserializer.cpp
+                  StreamJSONRecordDeserializer.cpp)
 
 velox_link_libraries(
   velox_connector_format

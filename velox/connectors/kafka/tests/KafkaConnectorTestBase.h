@@ -16,10 +16,10 @@
 
 #pragma once
 
+#include <cppkafka/cppkafka.h>
+#include <unistd.h>
 #include <climits>
 #include <cstdlib>
-#include <unistd.h>
-#include <cppkafka/cppkafka.h>
 #include <fstream>
 #include "velox/connectors/kafka/KafkaConfig.h"
 #include "velox/connectors/kafka/KafkaConnector.h"
@@ -91,8 +91,7 @@ class KafkaConnectorTestBase : public exec::test::OperatorTestBase {
     if (getcwd(currentPath, sizeof(currentPath)) == nullptr) {
       VELOX_FAIL("Failed to get curent path");
     }
-    const std::string kafkaConfPath =
-        std::string(currentPath) + "/kafka.conf";
+    const std::string kafkaConfPath = std::string(currentPath) + "/kafka.conf";
     std::ifstream kafkaConfFile(kafkaConfPath);
     if (!kafkaConfFile.is_open()) {
       return;

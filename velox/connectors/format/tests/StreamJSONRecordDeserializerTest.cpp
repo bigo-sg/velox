@@ -14,11 +14,11 @@
  * limitations under the License.
  */
 
+#include "velox/connectors/format/StreamJSONRecordDeserializer.h"
 #include <gtest/gtest.h>
 #include <limits>
 #include "velox/common/base/tests/GTestUtils.h"
 #include "velox/common/memory/Memory.h"
-#include "velox/connectors/format/StreamJSONRecordDeserializer.h"
 #include "velox/type/TimestampConversion.h"
 
 namespace facebook::velox::connector::format::test {
@@ -26,49 +26,50 @@ namespace facebook::velox::connector::format::test {
 class StreamJSONRecordDeserializerTest : public testing::Test {
  protected:
   memory::MemoryManager memoryManager_;
-  const std::shared_ptr<memory::MemoryPool> pool_ = memoryManager_.addLeafPool();
+  const std::shared_ptr<memory::MemoryPool> pool_ =
+      memoryManager_.addLeafPool();
 };
 
 TEST_F(StreamJSONRecordDeserializerTest, testDeserializeFlinkHiveTypes) {
-  auto nestedRow = ROW(
-      {"id", "name", "score", "ts"},
-      {BIGINT(), VARCHAR(), DOUBLE(), TIMESTAMP()});
+  auto nestedRow =
+      ROW({"id", "name", "score", "ts"},
+          {BIGINT(), VARCHAR(), DOUBLE(), TIMESTAMP()});
   auto arrayRow = ROW({"a", "b"}, {INTEGER(), VARCHAR()});
-  auto type = ROW(
-      {"flag",
-       "tiny",
-       "small",
-       "integer",
-       "big",
-       "real",
-       "doubleValue",
-       "decimalValue",
-       "text",
-       "binaryValue",
-       "dateValue",
-       "timestampValue",
-       "arrayInt",
-       "arrayString",
-       "mapValue",
-       "rowValue",
-       "arrayRow"},
-      {BOOLEAN(),
-       TINYINT(),
-       SMALLINT(),
-       INTEGER(),
-       BIGINT(),
-       REAL(),
-       DOUBLE(),
-       DECIMAL(20, 6),
-       VARCHAR(),
-       VARBINARY(),
-       DATE(),
-       TIMESTAMP(),
-       ARRAY(INTEGER()),
-       ARRAY(VARCHAR()),
-       MAP(VARCHAR(), INTEGER()),
-       nestedRow,
-       ARRAY(arrayRow)});
+  auto type =
+      ROW({"flag",
+           "tiny",
+           "small",
+           "integer",
+           "big",
+           "real",
+           "doubleValue",
+           "decimalValue",
+           "text",
+           "binaryValue",
+           "dateValue",
+           "timestampValue",
+           "arrayInt",
+           "arrayString",
+           "mapValue",
+           "rowValue",
+           "arrayRow"},
+          {BOOLEAN(),
+           TINYINT(),
+           SMALLINT(),
+           INTEGER(),
+           BIGINT(),
+           REAL(),
+           DOUBLE(),
+           DECIMAL(20, 6),
+           VARCHAR(),
+           VARBINARY(),
+           DATE(),
+           TIMESTAMP(),
+           ARRAY(INTEGER()),
+           ARRAY(VARCHAR()),
+           MAP(VARCHAR(), INTEGER()),
+           nestedRow,
+           ARRAY(arrayRow)});
   StreamJSONRecordDeserializer deserializer(type, pool_.get());
   VectorPtr vector = RowVector::createEmpty(type, pool_.get());
   vector->resize(2);
@@ -93,7 +94,8 @@ TEST_F(StreamJSONRecordDeserializerTest, testDeserializeFlinkHiveTypes) {
       row->childAt(7)->asFlatVector<int128_t>()->valueAt(0),
       static_cast<int128_t>(123456789012LL));
   ASSERT_EQ(row->childAt(7)->asFlatVector<int128_t>()->valueAt(1), -1);
-  ASSERT_EQ(row->childAt(8)->asFlatVector<StringView>()->valueAt(0).str(), "hello");
+  ASSERT_EQ(
+      row->childAt(8)->asFlatVector<StringView>()->valueAt(0).str(), "hello");
   ASSERT_EQ(
       row->childAt(9)->asFlatVector<StringView>()->valueAt(0).str(),
       std::string("\x01\x02\x03\x04", 4));
@@ -121,7 +123,8 @@ TEST_F(StreamJSONRecordDeserializerTest, testDeserializeFlinkHiveTypes) {
 
   auto nested = std::dynamic_pointer_cast<RowVector>(row->childAt(15));
   ASSERT_EQ(nested->childAt(0)->asFlatVector<int64_t>()->valueAt(0), 1000);
-  ASSERT_DOUBLE_EQ(nested->childAt(2)->asFlatVector<double>()->valueAt(0), 99.9);
+  ASSERT_DOUBLE_EQ(
+      nested->childAt(2)->asFlatVector<double>()->valueAt(0), 99.9);
   ASSERT_TRUE(nested->isNullAt(1));
 
   auto rows = std::dynamic_pointer_cast<ArrayVector>(row->childAt(16));
@@ -130,7 +133,8 @@ TEST_F(StreamJSONRecordDeserializerTest, testDeserializeFlinkHiveTypes) {
   auto elements = std::dynamic_pointer_cast<RowVector>(rows->elements());
   ASSERT_EQ(elements->childAt(0)->asFlatVector<int32_t>()->valueAt(0), 1);
   ASSERT_TRUE(elements->isNullAt(1));
-  ASSERT_EQ(elements->childAt(1)->asFlatVector<StringView>()->valueAt(2).str(), "y");
+  ASSERT_EQ(
+      elements->childAt(1)->asFlatVector<StringView>()->valueAt(2).str(), "y");
 }
 
 TEST_F(StreamJSONRecordDeserializerTest, testHugeInt) {
@@ -164,36 +168,36 @@ TEST_F(StreamJSONRecordDeserializerTest, testDecimalWithJsonWhitespace) {
 }
 
 TEST_F(StreamJSONRecordDeserializerTest, validatesEntireRecord) {
-  const auto type = ROW(
-      {"a", "items", "values", "decimal", "flag", "text"},
-      {INTEGER(),
-       ARRAY(INTEGER()),
-       MAP(VARCHAR(), INTEGER()),
-       DECIMAL(30, 0),
-       BOOLEAN(),
-       VARCHAR()});
+  const auto type =
+      ROW({"a", "items", "values", "decimal", "flag", "text"},
+          {INTEGER(),
+           ARRAY(INTEGER()),
+           MAP(VARCHAR(), INTEGER()),
+           DECIMAL(30, 0),
+           BOOLEAN(),
+           VARCHAR()});
   StreamJSONRecordDeserializer strict(type, pool_.get());
   StreamJSONRecordDeserializer ignoring(type, pool_.get(), true);
   VectorPtr vector = RowVector::createEmpty(type, pool_.get());
   vector->resize(1);
 
-  for (const std::string message : {
-           R"({"a":nullX})",
-           R"({"flag":nullX})",
-           R"({"text":nullX})",
-           R"({"items":[nullX]})",
-           R"({"values":{"k":nullX}})",
-           R"({"a":1,"extra":truX})",
-           R"({"extra":{"nested":[0,{"invalid":"\q"}]}})",
-           R"({"extra":[01]})",
-           R"({"extra":[1e+]})",
-           R"({"decimal":01})",
-           R"({"a":{"x":[truX]}})",
-           R"({"items":["bad",truX]})",
-           R"({"a":"\q"})",
-           R"({"text":"\q"})",
-           R"({"values":{"k":{"invalid":truX}}})",
-           R"({"a":1} {"a":2})"}) {
+  for (const std::string message :
+       {R"({"a":nullX})",
+        R"({"flag":nullX})",
+        R"({"text":nullX})",
+        R"({"items":[nullX]})",
+        R"({"values":{"k":nullX}})",
+        R"({"a":1,"extra":truX})",
+        R"({"extra":{"nested":[0,{"invalid":"\q"}]}})",
+        R"({"extra":[01]})",
+        R"({"extra":[1e+]})",
+        R"({"decimal":01})",
+        R"({"a":{"x":[truX]}})",
+        R"({"items":["bad",truX]})",
+        R"({"a":"\q"})",
+        R"({"text":"\q"})",
+        R"({"values":{"k":{"invalid":truX}}})",
+        R"({"a":1} {"a":2})"}) {
     SCOPED_TRACE(message);
     std::vector<vector_size_t> invalidRows;
     VELOX_ASSERT_THROW(
@@ -226,11 +230,11 @@ TEST_F(StreamJSONRecordDeserializerTest, validatesEntireRecord) {
 }
 
 TEST_F(StreamJSONRecordDeserializerTest, handlesDecimalConversionErrors) {
-  const auto type = ROW(
-      {"decimal", "longKeys", "shortKeys"},
-      {DECIMAL(38, 0),
-       MAP(DECIMAL(38, 0), INTEGER()),
-       MAP(DECIMAL(10, 2), INTEGER())});
+  const auto type =
+      ROW({"decimal", "longKeys", "shortKeys"},
+          {DECIMAL(38, 0),
+           MAP(DECIMAL(38, 0), INTEGER()),
+           MAP(DECIMAL(10, 2), INTEGER())});
   StreamJSONRecordDeserializer strict(type, pool_.get());
   StreamJSONRecordDeserializer ignoring(type, pool_.get(), true);
   VectorPtr vector = RowVector::createEmpty(type, pool_.get());
@@ -264,8 +268,8 @@ TEST_F(StreamJSONRecordDeserializerTest, handlesDecimalConversionErrors) {
   EXPECT_EQ(strict.getDeserializeFailed(), 0);
   EXPECT_EQ(ignoring.getDeserializeFailed(), 0);
 
-  ASSERT_FALSE(ignoring.deserialize(
-      R"({"longKeys":{"bad":1,"2":truX}})", 0, vector));
+  ASSERT_FALSE(
+      ignoring.deserialize(R"({"longKeys":{"bad":1,"2":truX}})", 0, vector));
 
   ASSERT_TRUE(ignoring.deserialize(
       R"({"decimal":1e2,"longKeys":{"2e1":7},)"
@@ -276,7 +280,8 @@ TEST_F(StreamJSONRecordDeserializerTest, handlesDecimalConversionErrors) {
   const auto* longKeys = row->childAt(1)->as<MapVector>();
   ASSERT_EQ(longKeys->sizeAt(0), 1);
   EXPECT_EQ(
-      longKeys->mapKeys()->asFlatVector<int128_t>()->valueAt(longKeys->offsetAt(0)),
+      longKeys->mapKeys()->asFlatVector<int128_t>()->valueAt(
+          longKeys->offsetAt(0)),
       20);
   const auto* shortKeys = row->childAt(2)->as<MapVector>();
   ASSERT_EQ(shortKeys->sizeAt(0), 3);
@@ -345,13 +350,13 @@ TEST_F(StreamJSONRecordDeserializerTest, coercesFlinkPrimitiveStrings) {
       row->childAt(6)->asFlatVector<double>()->valueAt(0),
       std::numeric_limits<double>::infinity());
 
-  for (const std::string message : {
-           R"({"tiny":"128","flag":true})",
-           R"({"small":"-32769","flag":true})",
-           R"({"integer":"1.5","flag":true})",
-           R"({"big":"9223372036854775808","flag":true})",
-           R"({"real":"1e+","flag":true})",
-           R"({"double":"invalid","flag":true})"}) {
+  for (const std::string message :
+       {R"({"tiny":"128","flag":true})",
+        R"({"small":"-32769","flag":true})",
+        R"({"integer":"1.5","flag":true})",
+        R"({"big":"9223372036854775808","flag":true})",
+        R"({"real":"1e+","flag":true})",
+        R"({"double":"invalid","flag":true})"}) {
     SCOPED_TRACE(message);
     VELOX_ASSERT_THROW(
         strict.deserialize(message, 0, vector), "Failed to deserialize JSON");
@@ -391,17 +396,19 @@ TEST_F(StreamJSONRecordDeserializerTest, usesFlinkDateAndDecimalConversions) {
     EXPECT_EQ(row->childAt(0)->asFlatVector<int32_t>()->valueAt(0), 0);
     EXPECT_EQ(row->childAt(2)->asFlatVector<int64_t>()->valueAt(0), -99);
     ASSERT_TRUE(deserializer->deserialize(
-        R"({"date":"+999999999-01-01","decimal":"1.00","rounded":5})", 0, vector));
+        R"({"date":"+999999999-01-01","decimal":"1.00","rounded":5})",
+        0,
+        vector));
     EXPECT_EQ(row->childAt(0)->asFlatVector<int32_t>()->valueAt(0), 169559947);
     EXPECT_EQ(row->childAt(1)->asFlatVector<int64_t>()->valueAt(0), 100);
     EXPECT_EQ(row->childAt(2)->asFlatVector<int64_t>()->valueAt(0), 5);
   }
 
-  for (const std::string message : {
-           R"({"date":"2025-9-3","rounded":5})",
-           R"({"date":"2025-02-29","rounded":5})",
-           R"({"date":" 2025-09-03 ","rounded":5})",
-           R"({"decimal":" not-a-number ","rounded":5})"}) {
+  for (const std::string message :
+       {R"({"date":"2025-9-3","rounded":5})",
+        R"({"date":"2025-02-29","rounded":5})",
+        R"({"date":" 2025-09-03 ","rounded":5})",
+        R"({"decimal":" not-a-number ","rounded":5})"}) {
     SCOPED_TRACE(message);
     VELOX_ASSERT_THROW(
         strict.deserialize(message, 0, vector), "Failed to deserialize JSON");
@@ -468,8 +475,7 @@ TEST_F(StreamJSONRecordDeserializerTest, coercesJsonValuesToFlinkVarchar) {
       ASSERT_TRUE(deserializer->deserialize(json, 0, vector));
       const auto* row = vector->as<RowVector>();
       ASSERT_FALSE(row->childAt(0)->isNullAt(0));
-      const auto got =
-          row->childAt(0)->asFlatVector<StringView>()->valueAt(0);
+      const auto got = row->childAt(0)->asFlatVector<StringView>()->valueAt(0);
       EXPECT_EQ(std::string(got.data(), got.size()), expected);
     }
   };
@@ -523,7 +529,9 @@ TEST_F(StreamJSONRecordDeserializerTest, coercesJsonValuesToFlinkVarchar) {
   }
 }
 
-TEST_F(StreamJSONRecordDeserializerTest, preservesDuplicateKeyOrderInWideObjects) {
+TEST_F(
+    StreamJSONRecordDeserializerTest,
+    preservesDuplicateKeyOrderInWideObjects) {
   const auto type = ROW({"v", "tail"}, {VARCHAR(), INTEGER()});
   StreamJSONRecordDeserializer deserializer(type, pool_.get());
   auto output = BaseVector::create(type, 1, pool_.get());
@@ -558,7 +566,9 @@ TEST_F(StreamJSONRecordDeserializerTest, compactsContainerTextInVarcharArray) {
   EXPECT_EQ(values->valueAt(offset + 4).str(), R"({"y":"second long value"})");
 }
 
-TEST_F(StreamJSONRecordDeserializerTest, narrowsJsonFractionalNumbersToIntegral) {
+TEST_F(
+    StreamJSONRecordDeserializerTest,
+    narrowsJsonFractionalNumbersToIntegral) {
   const auto intType = ROW({"v"}, {INTEGER()});
   StreamJSONRecordDeserializer strict(intType, pool_.get());
   StreamJSONRecordDeserializer ignoring(intType, pool_.get(), true);
@@ -764,12 +774,12 @@ TEST_F(StreamJSONRecordDeserializerTest, keepsValidValuesOnConversionErrors) {
 }
 
 TEST_F(StreamJSONRecordDeserializerTest, reusesOutputRowAfterPartialWrite) {
-  const auto type = ROW(
-      {"id", "items", "metrics", "tail"},
-      {INTEGER(),
-       ARRAY(ROW({"value", "extra"}, {INTEGER(), INTEGER()})),
-       MAP(VARCHAR(), ARRAY(INTEGER())),
-       INTEGER()});
+  const auto type =
+      ROW({"id", "items", "metrics", "tail"},
+          {INTEGER(),
+           ARRAY(ROW({"value", "extra"}, {INTEGER(), INTEGER()})),
+           MAP(VARCHAR(), ARRAY(INTEGER())),
+           INTEGER()});
   StreamJSONRecordDeserializer deserializer(type, pool_.get(), true);
   const auto messages = std::vector<std::string>{
       R"({"id":9,"items":[{"value":90,"extra":900}],"metrics":{"old":[901]},"tail":nullX})",
@@ -800,7 +810,8 @@ TEST_F(StreamJSONRecordDeserializerTest, reusesOutputRowAfterPartialWrite) {
     EXPECT_EQ(ids->valueAt(i), i + 1);
     ASSERT_EQ(items->sizeAt(i), 1);
     EXPECT_EQ(
-        elements->childAt(0)->asFlatVector<int32_t>()->valueAt(items->offsetAt(i)),
+        elements->childAt(0)->asFlatVector<int32_t>()->valueAt(
+            items->offsetAt(i)),
         (i + 1) * 10);
     ASSERT_EQ(metrics->sizeAt(i), 1);
     const auto metricOffset = metrics->offsetAt(i);
@@ -814,7 +825,8 @@ TEST_F(StreamJSONRecordDeserializerTest, reusesOutputRowAfterPartialWrite) {
   }
   EXPECT_TRUE(elements->childAt(1)->isNullAt(items->offsetAt(0)));
   EXPECT_EQ(
-      elements->childAt(1)->asFlatVector<int32_t>()->valueAt(items->offsetAt(1)),
+      elements->childAt(1)->asFlatVector<int32_t>()->valueAt(
+          items->offsetAt(1)),
       200);
 }
 
@@ -904,9 +916,12 @@ TEST_F(StreamJSONRecordDeserializerTest, testIgnoreJsonParseErrors) {
 }
 
 TEST_F(StreamJSONRecordDeserializerTest, testEscapedFieldsAndDuplicateMapKeys) {
-  auto type = ROW(
-      {"a", "b", "mapValue", "nested"},
-      {INTEGER(), INTEGER(), MAP(VARCHAR(), INTEGER()), ROW({"a"}, {INTEGER()})});
+  auto type =
+      ROW({"a", "b", "mapValue", "nested"},
+          {INTEGER(),
+           INTEGER(),
+           MAP(VARCHAR(), INTEGER()),
+           ROW({"a"}, {INTEGER()})});
   StreamJSONRecordDeserializer deserializer(type, pool_.get());
   VectorPtr vector = RowVector::createEmpty(type, pool_.get());
   vector->resize(2);
@@ -916,9 +931,7 @@ TEST_F(StreamJSONRecordDeserializerTest, testEscapedFieldsAndDuplicateMapKeys) {
       0,
       vector);
   deserializer.deserialize(
-      R"({"a":4,"a":5,"mapValue":{"k":null,"k":7},"nested":null})",
-      1,
-      vector);
+      R"({"a":4,"a":5,"mapValue":{"k":null,"k":7},"nested":null})", 1, vector);
 
   auto row = std::dynamic_pointer_cast<RowVector>(vector);
   ASSERT_EQ(row->childAt(0)->asFlatVector<int32_t>()->valueAt(0), 1);
@@ -937,12 +950,12 @@ TEST_F(StreamJSONRecordDeserializerTest, testEscapedFieldsAndDuplicateMapKeys) {
 }
 
 TEST_F(StreamJSONRecordDeserializerTest, testTypedMapKeys) {
-  auto type = ROW(
-      {"intMap", "boolMap", "decimalMap", "dateMap"},
-      {MAP(INTEGER(), VARCHAR()),
-       MAP(BOOLEAN(), INTEGER()),
-       MAP(DECIMAL(20, 6), INTEGER()),
-       MAP(DATE(), INTEGER())});
+  auto type =
+      ROW({"intMap", "boolMap", "decimalMap", "dateMap"},
+          {MAP(INTEGER(), VARCHAR()),
+           MAP(BOOLEAN(), INTEGER()),
+           MAP(DECIMAL(20, 6), INTEGER()),
+           MAP(DATE(), INTEGER())});
   StreamJSONRecordDeserializer deserializer(type, pool_.get());
   VectorPtr vector = RowVector::createEmpty(type, pool_.get());
   vector->resize(1);
@@ -955,7 +968,8 @@ TEST_F(StreamJSONRecordDeserializerTest, testTypedMapKeys) {
   auto ints = std::dynamic_pointer_cast<MapVector>(row->childAt(0));
   ASSERT_EQ(ints->sizeAt(0), 2);
   ASSERT_EQ(ints->mapKeys()->asFlatVector<int32_t>()->valueAt(0), 1);
-  ASSERT_EQ(ints->mapValues()->asFlatVector<StringView>()->valueAt(0).str(), "last");
+  ASSERT_EQ(
+      ints->mapValues()->asFlatVector<StringView>()->valueAt(0).str(), "last");
   ASSERT_EQ(ints->mapKeys()->asFlatVector<int32_t>()->valueAt(1), -2);
 
   auto bools = std::dynamic_pointer_cast<MapVector>(row->childAt(1));

@@ -14,8 +14,7 @@
 
 add_executable(
   velox_kafka_connector_test
-  KafkaConnectorTest.cpp
-  KafkaConnectorBrokerTest.cpp
+  KafkaConnectorTest.cpp KafkaConnectorBrokerTest.cpp
   KafkaConnectorTestMain.cpp)
 
 # Broker tests require a running Kafka; run them via integration script or
@@ -52,6 +51,6 @@ if(${VELOX_ENABLE_KAFKA_INTEGRATION_TESTS})
     COMMAND
       bash ${CMAKE_CURRENT_SOURCE_DIR}/run_kafka_connector_integration_test.sh
       ${CMAKE_BINARY_DIR})
-  set_tests_properties(velox_kafka_connector_integration_test PROPERTIES
-                       LABELS integration)
+  set_tests_properties(velox_kafka_connector_integration_test
+                       PROPERTIES LABELS integration)
 endif()

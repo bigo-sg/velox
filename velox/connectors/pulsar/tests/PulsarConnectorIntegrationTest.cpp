@@ -461,15 +461,10 @@ TEST(PulsarConnectorIntegrationTest, ignoresMalformedJsonWhenConfigured) {
       std::make_shared<connector::pulsar::PulsarConnectorFactory>());
   ConnectorCleanup cleanup(connectorId);
 
-  auto configValues = makeRawConfig(
-                          serviceUrl,
-                          topic,
-                          subscription,
-                          "100",
-                          "4",
-                          "individual",
-                          "json")
-                          ->rawConfigsCopy();
+  auto configValues =
+      makeRawConfig(
+          serviceUrl, topic, subscription, "100", "4", "individual", "json")
+          ->rawConfigsCopy();
   configValues[ConnectionConfig::kIgnoreParseErrors] = "true";
   auto connectorConfig =
       std::make_shared<const config::ConfigBase>(std::move(configValues));

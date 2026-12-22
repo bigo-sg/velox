@@ -154,12 +154,10 @@ TEST_F(KafkaConnectorBrokerTest, testKafkaSourceSkipsMalformedJson) {
   tableHandle->getTableParameters()[ConnectionConfig::kIgnoreParseErrors] =
       "true";
   std::unordered_map<std::string, std::shared_ptr<ColumnHandle>> columnHandles;
-  auto dataSource = getConnector(kKafkaConnectorId)
-                        ->createDataSource(
-                            outputType,
-                            tableHandle,
-                            columnHandles,
-                            createQueryCtx().get());
+  auto dataSource =
+      getConnector(kKafkaConnectorId)
+          ->createDataSource(
+              outputType, tableHandle, columnHandles, createQueryCtx().get());
   auto* kafkaDataSource = static_cast<KafkaDataSource*>(dataSource.get());
   kafkaDataSource->addSplit(createKafkaSplit());
 
@@ -179,8 +177,7 @@ TEST_F(KafkaConnectorBrokerTest, testKafkaSourceSkipsMalformedJson) {
   EXPECT_TRUE(auctions->isNullAt(1));
   EXPECT_EQ(auctions->valueAt(2), 10);
   EXPECT_EQ(kafkaDataSource->getCompletedRows(), 4);
-  ASSERT_EQ(
-      kafkaDataSource->runtimeStats().at("deserializeFailed").value, 1);
+  ASSERT_EQ(kafkaDataSource->runtimeStats().at("deserializeFailed").value, 1);
 }
 
 TEST_F(KafkaConnectorBrokerTest, testKafkaSourceAllMalformedJsonReturnsEmpty) {
@@ -188,12 +185,10 @@ TEST_F(KafkaConnectorBrokerTest, testKafkaSourceAllMalformedJsonReturnsEmpty) {
   tableHandle->getTableParameters()[ConnectionConfig::kIgnoreParseErrors] =
       "true";
   std::unordered_map<std::string, std::shared_ptr<ColumnHandle>> columnHandles;
-  auto dataSource = getConnector(kKafkaConnectorId)
-                        ->createDataSource(
-                            outputType,
-                            tableHandle,
-                            columnHandles,
-                            createQueryCtx().get());
+  auto dataSource =
+      getConnector(kKafkaConnectorId)
+          ->createDataSource(
+              outputType, tableHandle, columnHandles, createQueryCtx().get());
   auto* kafkaDataSource = static_cast<KafkaDataSource*>(dataSource.get());
   kafkaDataSource->addSplit(createKafkaSplit());
 
@@ -205,8 +200,7 @@ TEST_F(KafkaConnectorBrokerTest, testKafkaSourceAllMalformedJsonReturnsEmpty) {
   ASSERT_NE(result.value(), nullptr);
   ASSERT_EQ(result.value()->size(), 0);
   EXPECT_EQ(kafkaDataSource->getCompletedRows(), 2);
-  ASSERT_EQ(
-      kafkaDataSource->runtimeStats().at("deserializeFailed").value, 2);
+  ASSERT_EQ(kafkaDataSource->runtimeStats().at("deserializeFailed").value, 2);
 }
 
 TEST_F(KafkaConnectorBrokerTest, testStrictJsonFailureDoesNotStoreOffsets) {
