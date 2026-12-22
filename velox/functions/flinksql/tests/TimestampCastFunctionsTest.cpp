@@ -221,6 +221,28 @@ TEST_F(TimestampCastFunctionsTest, TruncateTimestampFloorsTheFraction) {
           FLINK_TIMESTAMP(9)));
 }
 
+TEST_F(TimestampCastFunctionsTest, FixedOffsetWithMinutesIsKept) {
+  // Flink accepts a fixed offset with minutes (GMT+05:30) as the session
+  // timezone; the minute part must not be dropped when reading a wall clock.
+  queryCtx_->testingOverrideConfigUnsafe(
+      {{core::QueryConfig::kSessionTimezone, "GMT+05:30"}});
+  EXPECT_EQ(
+      Timestamp(1704047400, 0),
+      evaluateTimestamp(
+          "timestamp_to_ltz(c0)",
+          Timestamp(1704067200, 0),
+          FLINK_TIMESTAMP(6)));
+  EXPECT_EQ(
+      Timestamp(1704067200, 0),
+      evaluateTimestamp(
+          "ltz_to_timestamp(c0)",
+          Timestamp(1704047400, 0),
+          FLINK_TIMESTAMP_LTZ(6)));
+  EXPECT_EQ(
+      "1970-01-01 05:30:00.000",
+      toString(Timestamp(0, 0), FLINK_TIMESTAMP_LTZ(3)));
+}
+
 TEST_F(TimestampCastFunctionsTest, TruncateFollowsFlinksDigitRule) {
   // Flink keeps the fraction when the nanos printed without padding have at
   // most the target precision digits, however small the value is.
