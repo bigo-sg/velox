@@ -25,6 +25,7 @@
 #include <glog/logging.h>
 #include <algorithm>
 #include <cctype>
+#include <iterator>
 #include <limits>
 #include "velox/common/base/RuntimeMetrics.h"
 #include "velox/connectors/format/CSVRecordDeserializer.h"
@@ -672,8 +673,8 @@ std::vector<std::string> PulsarDataSource::snapshotState(int64_t checkpointId) {
 }
 
 std::vector<std::string> PulsarDataSource::commit(int64_t checkpointId) {
-  const auto end = pendingCheckpoints_.upper_bound(checkpointId);
-  if (end == pendingCheckpoints_.begin()) {
+  const auto entry = pendingCheckpoints_.find(checkpointId);
+  if (entry == pendingCheckpoints_.end()) {
     return {};
   }
 
@@ -683,7 +684,7 @@ std::vector<std::string> PulsarDataSource::commit(int64_t checkpointId) {
     return {};
   }
 
-  const auto& checkpoint = std::prev(end)->second;
+  const auto& checkpoint = entry->second;
   while (checkpointAcknowledgedThrough_ < checkpoint.acknowledgeThrough) {
     // Individual ACKs also work with Shared and Key_Shared subscriptions.
     const auto& message = checkpointMessages_.front();
@@ -693,7 +694,7 @@ std::vector<std::string> PulsarDataSource::commit(int64_t checkpointId) {
     ++acknowledgedMessages_;
   }
   std::vector<std::string> committed{checkpoint.record};
-  pendingCheckpoints_.erase(pendingCheckpoints_.begin(), end);
+  pendingCheckpoints_.erase(pendingCheckpoints_.begin(), std::next(entry));
   return committed;
 }
 

@@ -327,15 +327,20 @@ TEST(PulsarConnectorIntegrationTest, checkpointModeAcksOnCommit) {
   ASSERT_NE(checkpoint1, checkpoint2);
   EXPECT_EQ(source->runtimeStats().at("committedMessages").value, 0);
 
-  EXPECT_EQ(source->commit(1), checkpoint1);
-  EXPECT_EQ(source->runtimeStats().at("committedMessages").value, 1);
+  EXPECT_TRUE(source->commit(3).empty());
   source->abortCheckpoint(2);
   EXPECT_TRUE(source->commit(2).empty());
+  EXPECT_EQ(source->runtimeStats().at("committedMessages").value, 0);
+
+  EXPECT_EQ(source->commit(1), checkpoint1);
   EXPECT_EQ(source->runtimeStats().at("committedMessages").value, 1);
 
   const auto checkpoint3 = source->snapshotState(3);
-  EXPECT_EQ(source->commit(3), checkpoint3);
+  ASSERT_EQ(checkpoint3.size(), 1);
+  const auto checkpoint4 = source->snapshotState(4);
+  EXPECT_EQ(source->commit(4), checkpoint4);
   EXPECT_EQ(source->runtimeStats().at("committedMessages").value, 2);
+  EXPECT_TRUE(source->commit(3).empty());
 }
 
 TEST(PulsarConnectorIntegrationTest, resumesFromCommittedSubscriptionCursor) {

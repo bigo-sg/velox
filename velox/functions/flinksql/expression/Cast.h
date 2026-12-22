@@ -133,9 +133,11 @@ inline std::string javaDoubleToString(double v) {
   const bool scientific = (std::abs(v) >= 1e7) || (std::abs(v) < 1e-3);
 
   char buf[64];
-  const std::to_chars_result toChars = scientific
-      ? std::to_chars(buf, buf + sizeof(buf), v)
-      : std::to_chars(buf, buf + sizeof(buf), v, std::chars_format::fixed);
+  const auto toChars = std::to_chars(
+      buf,
+      buf + sizeof(buf),
+      v,
+      scientific ? std::chars_format::scientific : std::chars_format::fixed);
   VELOX_CHECK_EQ(
       toChars.ec, std::errc{}, "std::to_chars failed for double {}", v);
   std::string s(buf, toChars.ptr - buf);

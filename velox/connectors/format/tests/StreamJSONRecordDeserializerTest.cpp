@@ -500,6 +500,10 @@ TEST_F(StreamJSONRecordDeserializerTest, coercesJsonValuesToFlinkVarchar) {
       R"({"v":{"\u0061":"\u0062","n":[-0,1e1,1e400,184467440737095516160]}})",
       R"({"a":"b","n":[0,10.0,"Infinity",184467440737095516160]})");
 
+  expectVarchar(
+      R"({"v":{"x":12345678.0,"y":[-12345678.0,0.000123456789,9999999.0,10000000.0,0.001,0.000999]}})",
+      R"({"x":1.2345678E7,"y":[-1.2345678E7,1.23456789E-4,9999999.0,1.0E7,0.001,9.99E-4]})");
+
   const char* malformedContainers[] = {
       R"({"v":[truX],"tail":7})",
       R"({"v":{"nested":[false,truX]},"tail":7})",
@@ -646,6 +650,30 @@ TEST_F(StreamJSONRecordDeserializerTest, checksJsonBigIntBoundariesExactly) {
 
   EXPECT_FALSE(ignoring.deserialize(R"({"v":1e+,"tail":7})", 0, vector));
   EXPECT_EQ(ignoring.getDeserializeFailed(), 1);
+}
+
+TEST_F(
+    StreamJSONRecordDeserializerTest,
+    rejectsNonIntegerTokensForTinyintAndSmallint) {
+  for (const auto& valueType : std::vector<TypePtr>{TINYINT(), SMALLINT()}) {
+    SCOPED_TRACE(valueType->toString());
+    const auto type = ROW({"v", "tail"}, {valueType, INTEGER()});
+    StreamJSONRecordDeserializer strict(type, pool_.get());
+    StreamJSONRecordDeserializer ignoring(type, pool_.get(), true);
+    auto output = BaseVector::create(type, 1, pool_.get());
+    const auto* row = output->as<RowVector>();
+
+    for (const auto* number : {"1.5", "-1.5", "1.0", "1e0"}) {
+      SCOPED_TRACE(number);
+      const auto message = fmt::format(R"({{"v":{},"tail":7}})", number);
+      VELOX_ASSERT_THROW(
+          strict.deserialize(message, 0, output), "Failed to deserialize JSON");
+      ASSERT_TRUE(ignoring.deserialize(message, 0, output));
+      EXPECT_TRUE(row->childAt(0)->isNullAt(0));
+      EXPECT_EQ(row->childAt(1)->asFlatVector<int32_t>()->valueAt(0), 7);
+    }
+    EXPECT_EQ(ignoring.getDeserializeFailed(), 0);
+  }
 }
 
 TEST_F(

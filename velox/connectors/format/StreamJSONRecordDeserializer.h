@@ -519,35 +519,36 @@ FOLLY_NOINLINE bool writeNumberFallback(
   }
   if constexpr (std::is_integral_v<T> && !std::is_same_v<T, bool>) {
     if (type == simdjson::ondemand::json_type::number) {
-      // Flink JsonToRowDataConverters: fractional JSON numbers truncate toward
-      // zero when coerced to integral types (e.g. 112.013 -> 112).
-      if constexpr (std::is_same_v<T, int64_t>) {
-        std::string_view text;
-        if (!readJsonNumber(value, text, error)) {
-          return false;
-        }
-        int64_t converted;
-        if (!parseJsonBigInt(text, converted)) {
-          return error.failConversion(simdjson::NUMBER_OUT_OF_RANGE);
-        }
-        vec->asFlatVector<T>()->set(index, converted);
-        return true;
-      }
       std::string_view text;
       if (!readJsonNumber(value, text, error)) {
         return false;
       }
-      double number;
-      if (!functions::flinksql::castStringToFloatingPoint(text, number) ||
-          !std::isfinite(number)) {
-        return error.failConversion(simdjson::NUMBER_OUT_OF_RANGE);
+      T converted;
+      if constexpr (std::is_same_v<T, int8_t> || std::is_same_v<T, int16_t>) {
+        // Flink parses TINYINT and SMALLINT from the literal text.
+        if (!functions::flinksql::castStringToInteger(text, converted)) {
+          return error.failConversionFmt(
+              "Invalid or out of range JSON integer '{}'", text);
+        }
+      } else if constexpr (std::is_same_v<T, int64_t>) {
+        if (!parseJsonBigInt(text, converted)) {
+          return error.failConversion(simdjson::NUMBER_OUT_OF_RANGE);
+        }
+      } else {
+        // Flink truncates fractional values toward zero for INTEGER.
+        double number;
+        if (!functions::flinksql::castStringToFloatingPoint(text, number) ||
+            !std::isfinite(number)) {
+          return error.failConversion(simdjson::NUMBER_OUT_OF_RANGE);
+        }
+        if (number > static_cast<double>(std::numeric_limits<T>::max()) ||
+            number < static_cast<double>(std::numeric_limits<T>::min())) {
+          return error.failConversionFmt(
+              "JSON number {} is out of range", number);
+        }
+        converted = static_cast<T>(number);
       }
-      if (number > static_cast<double>(std::numeric_limits<T>::max()) ||
-          number < static_cast<double>(std::numeric_limits<T>::min())) {
-        return error.failConversionFmt(
-            "JSON number {} is out of range", number);
-      }
-      vec->asFlatVector<T>()->set(index, static_cast<T>(number));
+      vec->asFlatVector<T>()->set(index, converted);
       return true;
     }
   }
