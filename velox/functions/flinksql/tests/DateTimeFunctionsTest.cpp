@@ -162,11 +162,26 @@ TEST_F(DateTimeFunctionsTest, unixTimestampDefaultFormat) {
 
   setSessionTimezone("Asia/Shanghai");
   EXPECT_EQ(1789092000, unixTimestamp("2026-09-11 10:00:00"));
+
+  // Flink parses with SimpleDateFormat, which ignores the text left after
+  // the pattern.
+  EXPECT_EQ(1789092000, unixTimestamp("2026-09-11 10:00:00.000"));
+  EXPECT_EQ(1789092000, unixTimestamp("2026-09-11 10:00:00.123456"));
+  EXPECT_EQ(1789092000, unixTimestamp("2026-09-11 10:00:00abc"));
 }
 
 TEST_F(DateTimeFunctionsTest, unixTimestampCustomFormat) {
   setSessionTimezone("Asia/Shanghai");
   EXPECT_EQ(1789056000, unixTimestamp("2026-09-11", "yyyy-MM-dd"));
+  EXPECT_EQ(
+      1789092000,
+      unixTimestamp("2026-09-11 10:00:00.123", "yyyy-MM-dd HH:mm:ss"));
+  EXPECT_EQ(
+      1789092000,
+      unixTimestamp("2026-09-11 10:00:00abc", "yyyy-MM-dd HH:mm:ss"));
+  EXPECT_EQ(
+      1789092000,
+      unixTimestamp("2026-09-11 10:00:00.123", "yyyy-MM-dd HH:mm:ss.SSS"));
 }
 
 TEST_F(DateTimeFunctionsTest, unixTimestampDstRepeatedTime) {

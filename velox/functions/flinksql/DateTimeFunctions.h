@@ -441,6 +441,15 @@ inline folly::Expected<DateTimeResult, Status> parseLenient(
     return DateTimeResult{Timestamp(seconds, 0), nullptr};
   }
 
+  // 4. SimpleDateFormat.parse(String) ignores the text left after the
+  // pattern: try the longest prefix that parses.
+  for (size_t end = input.size() - 1; !input.empty() && end > 0; --end) {
+    auto prefixResult = formatter->parse(input.substr(0, end));
+    if (!prefixResult.hasError()) {
+      return prefixResult;
+    }
+  }
+
   // Nothing worked — return the original error.
   return result;
 }
