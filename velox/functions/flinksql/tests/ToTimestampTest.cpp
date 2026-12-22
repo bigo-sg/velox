@@ -281,9 +281,7 @@ TEST_F(ToTimestampTest, TwoArgBasics) {
 }
 
 // G. Two-arg deviations pinned to GFV semantics (T-table).
-// Disabled: Release Gluten build needs Timestamp::max guard in parser; see
-// https://github.com/bigo-sg/velox/issues/130
-TEST_F(ToTimestampTest, DISABLED_TwoArgDeviationsPinned) {
+TEST_F(ToTimestampTest, TwoArgDeviationsPinned) {
   // T2: engine rejects where Flink SMART-clamps.
   EXPECT_EQ(
       std::nullopt,

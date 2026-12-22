@@ -855,9 +855,7 @@ TYPED_TEST(KeyedStateBackendContractTest, closeReleasesAndLifecycleIsChecked) {
 // state - reused only with the same kind, namespace type and value types,
 // by schema and by C++ type alike; a conflicting reuse is refused before
 // anything is built, and the registered state stays.
-TYPED_TEST(
-    KeyedStateBackendContractTest,
-    DISABLED_registryRefusesConflictingReuse) {
+TYPED_TEST(KeyedStateBackendContractTest, registryRefusesConflictingReuse) {
   auto backend = this->makeBackend();
   auto value = this->sharedValueState(*backend, "s");
   // Another family under the name.
@@ -1132,7 +1130,7 @@ TYPED_TEST(KeyedStateBackendContractTest, listStateRoundTrips) {
 // drops the map, and the entries round-trip through a checkpoint in user
 // key order. A pointer-like null user value is a present null: get returns
 // an engaged optional holding null, entries() carries it.
-TYPED_TEST(KeyedStateBackendContractTest, DISABLED_mapStateRoundTrips) {
+TYPED_TEST(KeyedStateBackendContractTest, mapStateRoundTrips) {
   auto backendA = this->makeBackend();
   KeySelector selectorA(backendA->keySpace(), {0});
   const auto keysA =

@@ -379,9 +379,7 @@ TEST_F(StatefulOperatorCheckpointTest, restoreStillDeliversToEveryOperator) {
 // The owned backend's stream rides the walk as one framed record per
 // snapshot, after the wrapped operator's own records, and a fresh operator
 // of the same id restores it inside the walk's lifecycle pair.
-TEST_F(
-    StatefulOperatorCheckpointTest,
-    DISABLED_keyedStreamRoundTripsThroughTheWalk) {
+TEST_F(StatefulOperatorCheckpointTest, keyedStreamRoundTripsThroughTheWalk) {
   auto keyed = makeKeyed("keyed");
   keyed->store(keyedInput(), 0, 7);
 
@@ -412,7 +410,7 @@ TEST_F(
 // record with the magic is ours, and a corrupt one fails loud.
 TEST_F(
     StatefulOperatorCheckpointTest,
-    DISABLED_restoreSkipsForeignRecordsAndRefusesCorruptOwns) {
+    restoreSkipsForeignRecordsAndRefusesCorruptOwns) {
   auto keyed = makeKeyed("keyed");
   keyed->store(keyedInput(), 0, 7);
   const auto own = keyed->snapshotState(1)[1];
