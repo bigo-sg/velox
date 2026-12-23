@@ -15,7 +15,10 @@
  */
 #pragma once
 
+#include "velox/common/base/Exceptions.h"
 #include "velox/core/QueryConfig.h"
+#include "velox/external/tzdb/exception.h"
+#include "velox/type/Timestamp.h"
 #include "velox/type/tz/TimeZoneMap.h"
 
 namespace facebook::velox::functions::flinksql::detail {
@@ -30,6 +33,35 @@ inline const tz::TimeZone* getSessionTimeZone(const core::QueryConfig& config) {
     return tz::locateZone(sessionTzName);
   }
   return nullptr;
+}
+
+// Resolves a session-zone wall clock into the instant it denotes, the way
+// Flink's LocalDateTime.atZone(zone).toInstant() does: a wall clock inside a
+// DST gap lands after the transition (the later offset) instead of failing.
+// Returns UTC epoch seconds.
+inline int64_t wallClockToInstant(Timestamp wall, const tz::TimeZone& zone) {
+  const auto wallSeconds = std::chrono::seconds(wall.getSeconds());
+  std::chrono::seconds utc;
+  try {
+    utc = zone.to_sys(wallSeconds, tz::TimeZone::TChoose::kLatest);
+  } catch (const tzdb::nonexistent_local_time&) {
+    // Some tzdb builds still throw for a gap under kLatest: step forward
+    // second by second until the wall clock exists (at most the gap length).
+    auto probe = wallSeconds;
+    for (; probe < wallSeconds + std::chrono::hours(2);
+         probe += std::chrono::seconds(1)) {
+      try {
+        utc = zone.to_sys(probe, tz::TimeZone::TChoose::kLatest);
+        break;
+      } catch (const tzdb::nonexistent_local_time&) {
+      }
+    }
+    if (probe >= wallSeconds + std::chrono::hours(2)) {
+      VELOX_USER_FAIL(
+          "Unresolvable DST gap for wall clock {}", wall.toString());
+    }
+  }
+  return utc.count();
 }
 
 } // namespace facebook::velox::functions::flinksql::detail

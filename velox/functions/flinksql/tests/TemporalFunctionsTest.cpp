@@ -165,13 +165,6 @@ TEST_F(FlinkLtzStringCastTest, stringToLtzSessionTimezone) {
   ASSERT_TRUE((Timestamp{0, 0}) == (stringToLtz("1970-01-01 08:00:00.000")));
 }
 
-TEST_F(FlinkLtzStringCastTest, stringToLtzKeepsExplicitOffset) {
-  setTimezone("Asia/Shanghai");
-  // A string carrying its own offset is not re-interpreted.
-  ASSERT_TRUE((Timestamp{0, 0}) == (stringToLtz("1970-01-01 00:00:00Z")));
-  ASSERT_TRUE((Timestamp{0, 0}) == (stringToLtz("1970-01-01 08:00:00+08:00")));
-}
-
 // Flink's CAST parser semantics (DEFAULT_TIMESTAMP_FORMATTER): "24:00:00" is
 // midnight the next day; a 'T' separator is rejected; an unparseable string
 // fails the row (CAST does not yield NULL).
@@ -183,6 +176,26 @@ TEST_F(FlinkLtzStringCastTest, stringToLtzMatchesFlinkCastParser) {
   ASSERT_ANY_THROW(stringToLtz("2024-01-01T12:34:56"));
   // Unparseable input fails the row.
   ASSERT_ANY_THROW(stringToLtz("not a timestamp"));
+}
+
+// Flink's CAST grammar rejects a zone/offset suffix: "…Z" and "…+08:00" both
+// fail with DateTimeParseException (to_timestamp is the variant that accepts
+// them). Earlier revisions of this route accepted them through a legacy parse
+// mode.
+TEST_F(FlinkLtzStringCastTest, stringToLtzRejectsZoneAndOffsetSuffix) {
+  setTimezone("Asia/Shanghai");
+  ASSERT_ANY_THROW(stringToLtz("1970-01-01 00:00:00Z"));
+  ASSERT_ANY_THROW(stringToLtz("1970-01-01 08:00:00+08:00"));
+  ASSERT_ANY_THROW(stringToLtz("1970-01-01 00:00:00 UTC"));
+}
+
+// A wall clock inside a DST gap resolves with atZone() semantics — after the
+// transition — instead of failing: America/Los_Angeles skips 02:00-03:00 on
+// 2024-03-10, so "2024-03-10 02:30:00" is 03:30 PDT = 2024-03-10T10:30:00Z.
+TEST_F(FlinkLtzStringCastTest, stringToLtzDstGapLandsAfterTransition) {
+  setTimezone("America/Los_Angeles");
+  ASSERT_TRUE(
+      (Timestamp{1710066600, 0}) == (stringToLtz("2024-03-10 02:30:00")));
 }
 
 TEST_F(FlinkLtzStringCastTest, ltzToStringPadsYearToFourDigits) {

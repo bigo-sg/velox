@@ -261,11 +261,11 @@ struct LtzToStringFunction {
 // VARCHAR -> LTZ: parse a session-timezone wall clock into the instant it
 // denotes (Flink's CAST(VARCHAR AS TIMESTAMP_LTZ)). The planner routes the
 // cast here by name; velox's generic cast only applies the session zone with
-// the adjust flag on. Parsing matches Flink's CAST — the
-// DEFAULT_TIMESTAMP_FORMATTER (space separator; "24:00:00" is midnight the
-// next day; a 'T' separator is rejected) — and, like Flink's CAST, an
-// unparseable string fails the row instead of yielding NULL (to_timestamp is
-// the NULL-yielding variant). A string carrying its own offset keeps it.
+// the adjust flag on. Parsing is Flink's CAST grammar only — the
+// DEFAULT_TIMESTAMP_FORMATTER: a space separator, "24:00:00" is midnight the
+// next day, and a 'T' separator or any zone/offset suffix ("Z", "+08:00") is
+// rejected. Like Flink's CAST an unparseable string fails the row instead of
+// yielding NULL (to_timestamp is the NULL-yielding variant).
 template <typename TExec>
 struct StringToLtzFunction {
   VELOX_DEFINE_FUNCTION_TYPES(TExec);
@@ -281,31 +281,21 @@ struct StringToLtzFunction {
       out_type<Timestamp>& result,
       const arg_type<Varchar>& text) {
     const std::string_view input(text.data(), text.size());
-    // A string carrying its own offset keeps it (Flink's CAST accepts
-    // offsets through the same formatter); the default-formatter path below
-    // is the one that decides otherwise.
-    const auto zoned = util::fromTimestampWithTimezoneString(
-        input.data(), input.size(), util::TimestampParseMode::kLegacyCast);
-    if (!zoned.hasError() &&
-        (zoned.value().offsetMillis.has_value() ||
-         zoned.value().timeZone != nullptr)) {
-      // The string's own zone/offset decides the instant; the session zone is
-      // only the fallback and is not applied here.
-      result = util::fromParsedTimestampWithTimeZone(zoned.value(), nullptr);
-      return true;
-    }
-    // No offset: a session-zone wall clock through Flink's CAST formatter
-    // (DEFAULT_TIMESTAMP_FORMATTER — space separator, 'T' rejected, 24:00:00
-    // is the next day's midnight). Like Flink's CAST, an unparseable string
-    // fails the row.
+    // Flink's CAST grammar only (DEFAULT_TIMESTAMP_FORMATTER): a space
+    // separator, no zone/offset suffix — "…Z" and "…+08:00" are rejected like
+    // Flink, "24:00:00" is the next day's midnight. An unparseable string
+    // fails the row (CAST does not yield NULL).
     const auto wall = flinkParseTimestamp(input);
     VELOX_USER_CHECK(
         wall.has_value(),
         "Cannot parse '{}' as TIMESTAMP_LTZ",
         std::string(input));
-    result = util::fromParsedTimestampWithTimeZone(
-        util::ParsedTimestampWithTimeZone{wall.value(), nullptr, std::nullopt},
-        timeZone_);
+    // The wall clock is read in the session zone with atZone() semantics: a
+    // DST-gap time lands after the transition instead of failing.
+    static const tz::TimeZone& kUtc = *tz::locateZone("UTC");
+    result = Timestamp(
+        detail::wallClockToInstant(wall.value(), timeZone_ ? *timeZone_ : kUtc),
+        wall.value().getNanos());
     return true;
   }
 

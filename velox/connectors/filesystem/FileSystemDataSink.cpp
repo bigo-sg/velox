@@ -27,7 +27,7 @@
 #include "velox/dwio/common/Options.h"
 #include "velox/dwio/parquet/writer/Writer.h"
 #include "velox/exec/OperatorUtils.h"
-#include "velox/external/tzdb/exception.h"
+#include "velox/functions/flinksql/SessionTimeZone.h"
 #include "velox/type/tz/TimeZoneMap.h"
 
 namespace facebook::velox::connector::filesystem {
@@ -981,40 +981,15 @@ const int64_t FileSystemDataSink::extractTimestampFromPartitionName(
   // clock into an instant. Falls back to the session timezone, then UTC.
   const auto commitZoneName =
       writeConfig_->getPartitionCommitWatermarkTimeZone();
-  const tz::TimeZone* commitTimeZone = nullptr;
-  if (!commitZoneName.empty()) {
-    commitTimeZone = tz::locateZone(commitZoneName);
-  } else if (!queryCtx_->sessionTimezone().empty()) {
-    commitTimeZone = tz::locateZone(queryCtx_->sessionTimezone());
-  }
-  if (commitTimeZone != nullptr) {
-    // Flink resolves the wall clock with LocalDateTime.atZone(zone): inside a
-    // DST gap it lands after the transition (the later offset), never fails.
-    const tz::TimeZone& zone = *commitTimeZone;
-    const auto wall = std::chrono::seconds(timestamp.getSeconds());
-    std::chrono::seconds utc;
-    try {
-      utc = zone.to_sys(wall, tz::TimeZone::TChoose::kLatest);
-    } catch (const tzdb::nonexistent_local_time&) {
-      // Some tzdb builds still throw for a gap under kLatest: step forward
-      // second by second until the wall clock exists (at most the gap length).
-      auto probe = wall;
-      for (; probe < wall + std::chrono::hours(2);
-           probe += std::chrono::seconds(1)) {
-        try {
-          utc = zone.to_sys(probe, tz::TimeZone::TChoose::kLatest);
-          break;
-        } catch (const tzdb::nonexistent_local_time&) {
-        }
-      }
-      if (probe >= wall + std::chrono::hours(2)) {
-        VELOX_USER_FAIL(
-            "Unresolvable DST gap for partition timestamp '{}'",
-            extractPattern);
-      }
-    }
-    timestamp = Timestamp(utc.count(), timestamp.getNanos());
-  }
+  // Flink defaults the commit zone to UTC (not the session zone): with the
+  // option unset an Asia/Shanghai session must not commit hm=14 at 06:00Z.
+  const std::string zoneName = commitZoneName.empty() ? "UTC" : commitZoneName;
+  const auto* commitTimeZone = tz::locateZone(zoneName);
+  // atZone() semantics: a DST-gap wall clock lands after the transition.
+  const int64_t utcSeconds =
+      facebook::velox::functions::flinksql::detail::wallClockToInstant(
+          timestamp, *commitTimeZone);
+  timestamp = Timestamp(utcSeconds, timestamp.getNanos());
 
   return timestamp.toMillis();
 }
