@@ -105,6 +105,7 @@ struct WriterOptions : public dwio::common::WriterOptions {
   /// Timestamp time zone for Parquet write through Arrow bridge.
   std::optional<std::string> parquetWriteTimestampTimeZone;
   bool writeInt96AsTimestamp = false;
+  const tz::TimeZone* int96TimestampInputTimezone = nullptr;
 
   std::optional<int64_t> batchSize;
   std::optional<int64_t> dataPageSize;
