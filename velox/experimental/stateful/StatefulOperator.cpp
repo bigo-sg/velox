@@ -356,8 +356,10 @@ std::vector<std::string> StatefulOperator::snapshotState(int64_t checkpointId) {
     // framed with this node's id so the restore walk can route the record
     // back to its owner (a scale-down restore feeds one covering stream
     // per backend, in sequence).
-    snapshots.push_back(
-        frameCheckpointRecord(getPlanNodeId(), keyedBackend->snapshotBytes()));
+    auto bytes = keyedBackend->snapshotBytes();
+    if (!bytes.empty()) {
+      snapshots.push_back(frameCheckpointRecord(getPlanNodeId(), bytes));
+    }
   }
   for (auto& target : targets_) {
     auto targetSnapshots = target->snapshotState(checkpointId);

@@ -15,7 +15,9 @@
  */
 #pragma once
 
+#include <cmath>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <sstream>
 #include <type_traits>
@@ -23,8 +25,9 @@
 #include <typeinfo>
 #include <vector>
 #include "velox/common/memory/MemoryPool.h"
-#include "velox/experimental/stateful/state/CheckpointStream.h"
+#include "velox/experimental/stateful/state/StateByteStream.h"
 #include "velox/serializers/PrestoSerializer.h"
+#include "velox/type/FloatingPointUtil.h"
 #include "velox/type/HugeInt.h"
 #include "velox/type/StringView.h"
 #include "velox/type/Timestamp.h"
@@ -88,7 +91,7 @@ std::shared_ptr<const void> viewType(const D& value) {
   if constexpr (is_shared_ptr_v<D>) {
     return std::static_pointer_cast<const void>(value);
   } else {
-    return std::shared_ptr<const void>(&value, [](const void*) {});
+    return std::shared_ptr<const void>(std::shared_ptr<const void>{}, &value);
   }
 }
 
@@ -158,6 +161,25 @@ class TypeBaseSerializer {
       const std::shared_ptr<const void>& b) {
     VELOX_NYI("This serializer does not order its values");
   }
+
+  /// Whether the serialized bytes identify a key under lessTypeErased.
+  /// Equivalent keys must serialize to identical bytes.
+  virtual bool hasCanonicalKeyEncoding() const {
+    return false;
+  }
+
+  virtual std::string serializeCanonicalKey(
+      const std::shared_ptr<const void>& key) {
+    return serializeTypeErased(key);
+  }
+
+  /// Stable identity of the equality induced by lessTypeErased. A serializer
+  /// used for persisted MapState keys must version that rule and the
+  /// byte representation produced by serializeCanonicalKey, if used.
+  virtual std::string keyEqualitySchemaId() const {
+    VELOX_UNSUPPORTED(
+        "MapState key serializer must declare a key equality schema");
+  }
 };
 
 using TypeSerializerPtr = std::shared_ptr<TypeBaseSerializer>;
@@ -195,7 +217,10 @@ class TypeSerializer : public TypeBaseSerializer {
   bool lessTypeErased(
       const std::shared_ptr<const void>& a,
       const std::shared_ptr<const void>& b) override {
-    if constexpr (is_less_comparable<D>::value) {
+    if constexpr (std::is_floating_point_v<D>) {
+      return util::floating_point::NaNAwareLessThan<D>{}(
+          restoreTypeRef<D>(a), restoreTypeRef<D>(b));
+    } else if constexpr (is_less_comparable<D>::value) {
       return restoreTypeRef<D>(a) < restoreTypeRef<D>(b);
     } else {
       VELOX_NYI("Values of this type are not ordered");
@@ -219,6 +244,40 @@ template <typename D>
 class ValueSerializer : public TypeSerializer<D> {
  public:
   ValueSerializer() : TypeSerializer<D>() {}
+
+  bool hasCanonicalKeyEncoding() const override {
+    // A derived serializer can change the ordering or the encoding.
+    return typeid(*this) == typeid(ValueSerializer<D>) &&
+        (std::is_integral_v<D> || std::is_floating_point_v<D> ||
+         std::is_same_v<D, std::string> || std::is_same_v<D, Timestamp>);
+  }
+
+  std::string serializeCanonicalKey(
+      const std::shared_ptr<const void>& key) override {
+    if constexpr (std::is_floating_point_v<D>) {
+      if (typeid(*this) == typeid(ValueSerializer<D>)) {
+        D value = restoreTypeRef<D>(key);
+        if (value == 0) {
+          value = 0;
+        } else if (std::isnan(value)) {
+          value = std::numeric_limits<D>::quiet_NaN();
+        }
+        return serialize(value);
+      }
+    }
+    return this->serializeTypeErased(key);
+  }
+
+  std::string keyEqualitySchemaId() const override {
+    // A subclass may change lessTypeErased. It must declare its own rule.
+    VELOX_CHECK(
+        typeid(*this) == typeid(ValueSerializer<D>),
+        "MapState key serializer must declare a key equality schema");
+    if constexpr (std::is_floating_point_v<D>) {
+      return "floating-point-nan-aware-v1";
+    }
+    return "value-order-v1";
+  }
 
   std::string schemaId() const override {
     if constexpr (std::is_same_v<D, int8_t>) {
@@ -290,7 +349,7 @@ class ValueSerializer : public TypeSerializer<D> {
       return littleEndianValue<D>(str);
     } else if constexpr (std::is_same_v<D, bool>) {
       VELOX_CHECK_EQ(
-          str.size(), 1, "Corrupt checkpoint: truncated boolean value");
+          str.size(), 1, "Invalid state encoding: truncated boolean value");
       return str[0] != '\x00';
     } else if constexpr (std::is_same_v<D, StringView>) {
       // Borrowed result: the StringView points into 'str'; the caller must
@@ -301,7 +360,7 @@ class ValueSerializer : public TypeSerializer<D> {
       VELOX_CHECK_EQ(
           str.size(),
           sizeof(int64_t) + sizeof(uint32_t),
-          "Corrupt checkpoint: truncated timestamp value");
+          "Invalid state encoding: truncated timestamp value");
       return Timestamp(
           littleEndianValue<int64_t>(str.substr(0, sizeof(int64_t))),
           littleEndianValue<uint32_t>(str.substr(sizeof(int64_t))));
@@ -322,20 +381,27 @@ class ComplexVectorSerializer : public TypeSerializer<D> {
   }
 
   std::string schemaId() const override {
-    return "presto:" + dataType_->toString();
+    return "presto-lossless:" + dataType_->toString();
   }
 
   std::string serialize(const D& t) override {
+    // A non-null vector always has a Presto column header, even at size zero.
+    if (!t) {
+      return {};
+    }
     std::ostringstream output;
-    serde_->serializeSingleColumn(t, nullptr, pool_, &output);
+    serde_->serializeSingleColumn(t, &serdeOptions_, pool_, &output);
     return output.str();
   }
 
   D deserialize(std::string_view str) override {
+    if (str.empty()) {
+      return nullptr;
+    }
     auto byteStream = TypeSerializer<D>::toByteStream(str.data(), str.size());
     VectorPtr vec;
     serde_->deserializeSingleColumn(
-        byteStream.get(), pool_, dataType_, &vec, nullptr);
+        byteStream.get(), pool_, dataType_, &vec, &serdeOptions_);
     if constexpr (std::is_same_v<D, RowVectorPtr>) {
       return std::dynamic_pointer_cast<RowVector>(vec);
     } else if constexpr (std::is_same_v<D, ArrayVectorPtr>) {
@@ -356,6 +422,9 @@ class ComplexVectorSerializer : public TypeSerializer<D> {
   const TypePtr dataType_;
   memory::MemoryPool* pool_;
   const std::shared_ptr<serializer::presto::PrestoVectorSerde> serde_;
+  const serializer::presto::PrestoVectorSerde::PrestoOptions serdeOptions_{
+      true,
+      common::CompressionKind::CompressionKind_NONE};
 
   void checkTypes() {
     if (!std::is_same_v<D, RowVectorPtr> &&
@@ -392,7 +461,7 @@ class SharedPtrSerializer : public TypeSerializer<std::shared_ptr<T>> {
     const char flag = str[0];
     VELOX_CHECK(
         flag == 0 || flag == 1,
-        "Corrupt checkpoint: shared value null flag must be 0 or 1, got {}",
+        "Invalid state encoding: shared value null flag must be 0 or 1, got {}",
         static_cast<int>(flag));
     if (flag == 0) {
       return nullptr;

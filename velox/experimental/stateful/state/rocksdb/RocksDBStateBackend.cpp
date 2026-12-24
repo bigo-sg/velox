@@ -19,6 +19,7 @@
 #include <rocksdb/db.h>
 #include <rocksdb/options.h>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <unordered_map>
 #include "velox/common/base/Exceptions.h"
@@ -32,18 +33,33 @@ std::string RocksDBStateBackend::getName() const {
 }
 
 folly::dynamic RocksDBStateBackend::serialize() const {
-  folly::dynamic obj;
-  return obj;
+  return parameters_->serialize();
 }
 
 std::unique_ptr<KeyedStateBackend>
 RocksDBStateBackend::doCreateKeyedStateBackend(
-    const StateKeySpec& /*spec*/,
-    memory::MemoryPool* /*pool*/) const {
-  // The RocksDB engine behind the typed backend is not implemented: a
-  // declared RocksDB backend fails here, at operator initialization, as
-  // the former free factory did - never a silent fall back to the heap.
-  VELOX_UNSUPPORTED("The RocksDB keyed state backend is not implemented");
+    const StateKeySpec& spec,
+    memory::MemoryPool* pool,
+    std::string_view operatorId) const {
+  const auto parameters =
+      std::dynamic_pointer_cast<const RocksDBKeyedStateBackendParameters>(
+          parameters_);
+  VELOX_CHECK_NOT_NULL(
+      parameters, "RocksDB backend requires RocksDB parameters");
+  VELOX_CHECK_NOT_NULL(pool);
+  const std::lock_guard<std::mutex> lock(operatorIdsMutex_);
+  VELOX_CHECK(
+      operatorIds_.empty() ||
+          (!operatorId.empty() && !operatorIds_.count(std::string())),
+      "Multiple RocksDB keyed backends in one task require stable operator IDs");
+  VELOX_CHECK(
+      !operatorIds_.count(std::string(operatorId)),
+      "A RocksDB keyed backend already owns operator '{}'",
+      operatorId);
+  auto backend = std::make_unique<RocksDBKeyedStateBackend>(
+      spec.keyTypes(), *parameters, pool, operatorId);
+  operatorIds_.emplace(operatorId);
+  return backend;
 }
 
 RocksDBKeyedStateBackendParameters::RocksDBKeyedStateBackendParameters(
@@ -53,22 +69,21 @@ RocksDBKeyedStateBackendParameters::RocksDBKeyedStateBackendParameters(
     const int64_t dbHandle,
     const int64_t readOptionHandle,
     const int64_t writeOptionHandle,
-    const std::set<std::string>& states,
     const std::unordered_map<std::string, int64_t>& columnFamilies,
-    const std::unordered_map<std::string, std::string>& stateOperators,
-    const std::unordered_map<std::string, TypePtr>& stateKeys,
-    const std::unordered_map<std::string, TypePtr>& stateNamespaces,
-    const std::unordered_map<std::string, TypePtr>& stateValues)
-    : KeyedStateBackendParameters(backendType, jobId, operatorId),
+    uint32_t maxParallelism,
+    uint32_t startKeyGroup,
+    uint32_t numKeyGroups)
+    : KeyedStateBackendParameters(
+          backendType,
+          jobId,
+          operatorId,
+          maxParallelism,
+          startKeyGroup,
+          numKeyGroups),
       dbHandle_(dbHandle),
       readOptionHandle_(readOptionHandle),
       writeOptionHandle_(writeOptionHandle),
-      states_(states),
-      stateOperators_(stateOperators),
-      columnFamilyHandles_(columnFamilies),
-      stateKeys_(stateKeys),
-      stateValues_(stateValues),
-      stateNamespaces_(stateNamespaces) {}
+      columnFamilyHandles_(columnFamilies) {}
 
 rocksdb::DB* RocksDBKeyedStateBackendParameters::getDB() const {
   rocksdb::DB* db = reinterpret_cast<rocksdb::DB*>(dbHandle_);
@@ -110,70 +125,16 @@ RocksDBKeyedStateBackendParameters::getColumnFamilies() const {
   return cfs;
 }
 
-const std::set<std::string>& RocksDBKeyedStateBackendParameters::getStates()
-    const {
-  return states_;
-}
-
-const std::unordered_map<std::string, std::string>&
-RocksDBKeyedStateBackendParameters::getStateOperators() const {
-  return stateOperators_;
-}
-
-const std::unordered_map<std::string, TypePtr>&
-RocksDBKeyedStateBackendParameters::getStateKeys() const {
-  return stateKeys_;
-}
-
-const std::unordered_map<std::string, TypePtr>&
-RocksDBKeyedStateBackendParameters::getStateNamespaces() const {
-  return stateNamespaces_;
-}
-
-const std::unordered_map<std::string, TypePtr>&
-RocksDBKeyedStateBackendParameters::getStateValues() const {
-  return stateValues_;
-}
-
 folly::dynamic RocksDBKeyedStateBackendParameters::serialize() const {
-  folly::dynamic obj;
-  obj["jobId"] = getJobId();
-  obj["operatorId"] = getOperatorIdentifier();
-  obj["stateBackendType"] = static_cast<int32_t>(getBackendType());
+  auto obj = KeyedStateBackendParameters::serialize();
   obj["dbHandle"] = dbHandle_;
   obj["readOptionHandle"] = readOptionHandle_;
   obj["writeOptionHandle"] = writeOptionHandle_;
-  folly::dynamic states = folly::dynamic::array();
-  size_t index = 0;
-  for (const auto& state : states_) {
-    states[index] = state;
-  }
-  obj["states"] = states;
-  folly::dynamic stateOperators;
-  folly::dynamic stateColumnFamilies;
-  folly::dynamic stateKeys;
-  folly::dynamic stateNamespaces;
-  folly::dynamic stateValues;
-  for (const auto& [state, op] : stateOperators_) {
-    stateOperators[state] = op;
-  }
+  folly::dynamic stateColumnFamilies = folly::dynamic::object;
   for (const auto& [state, cf] : columnFamilyHandles_) {
     stateColumnFamilies[state] = cf;
   }
-  for (const auto& [state, key] : stateKeys_) {
-    stateKeys[state] = key->serialize();
-  }
-  for (const auto& [state, ns] : stateNamespaces_) {
-    stateNamespaces[state] = ns->serialize();
-  }
-  for (const auto& [state, value] : stateValues_) {
-    stateValues[state] = value->serialize();
-  }
-  obj["stateOperators"] = stateOperators;
   obj["columnFamilies"] = stateColumnFamilies;
-  obj["stateKeys"] = stateKeys;
-  obj["stateNamespaces"] = stateNamespaces;
-  obj["stateValues"] = stateValues;
   return obj;
 }
 
@@ -188,31 +149,24 @@ RocksDBKeyedStateBackendParameters::create(
   const int64_t dbHandle = obj["dbHandle"].asInt();
   const int64_t dbReadOptionHandle = obj["readOptionHandle"].asInt();
   const int64_t dbWriteOptionHandle = obj["writeOptionHandle"].asInt();
-  std::set<std::string> states;
-  for (const auto& state : obj["states"]) {
-    states.emplace(state.asString());
-  }
-  std::unordered_map<std::string, std::string> stateOperators;
   std::unordered_map<std::string, int64_t> columnFamilies;
-  std::unordered_map<std::string, TypePtr> stateKeys;
-  std::unordered_map<std::string, TypePtr> stateValues;
-  std::unordered_map<std::string, TypePtr> stateNamespaces;
-  for (const auto& stateOp : obj["stateOperators"].items()) {
-    stateOperators[stateOp.first.asString()] = stateOp.second.asString();
-  }
   for (const auto& stateCF : obj["columnFamilies"].items()) {
     columnFamilies[stateCF.first.asString()] = stateCF.second.asInt();
   }
-  for (const auto& stateKey : obj["stateKeys"].items()) {
-    stateKeys[stateKey.first.asString()] = Type::create(stateKey.second);
-  }
-  for (const auto& stateNamespace : obj["stateNamespaces"].items()) {
-    stateNamespaces[stateNamespace.first.asString()] =
-        Type::create(stateNamespace.second);
-  }
-  for (const auto& stateValue : obj["stateValues"].items()) {
-    stateValues[stateValue.first.asString()] = Type::create(stateValue.second);
-  }
+  const auto readKeyGroupField = [&](const char* field) {
+    VELOX_CHECK(
+        obj.count(field),
+        "Missing Flink RocksDB key-group parameter '{}'",
+        field);
+    const auto value = obj[field].asInt();
+    VELOX_CHECK_GE(value, 0, "Invalid RocksDB parameter '{}'", field);
+    VELOX_CHECK_LE(
+        value,
+        std::numeric_limits<uint32_t>::max(),
+        "Invalid RocksDB parameter '{}'",
+        field);
+    return static_cast<uint32_t>(value);
+  };
   return std::make_shared<const RocksDBKeyedStateBackendParameters>(
       backendType,
       jobId,
@@ -220,12 +174,10 @@ RocksDBKeyedStateBackendParameters::create(
       dbHandle,
       dbReadOptionHandle,
       dbWriteOptionHandle,
-      states,
       columnFamilies,
-      stateOperators,
-      stateKeys,
-      stateNamespaces,
-      stateValues);
+      readKeyGroupField("maxParallelism"),
+      readKeyGroupField("startKeyGroup"),
+      readKeyGroupField("numKeyGroups"));
 }
 
 void RocksDBKeyedStateBackendParameters::registerSerDe() {

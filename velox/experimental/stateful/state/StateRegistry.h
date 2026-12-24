@@ -137,11 +137,21 @@ class StateRegistry {
         "State '{}' is already registered with a different namespace runtime type",
         requested.name);
     VELOX_CHECK(
+        registered.namespaceKeySchemaId == requested.namespaceKeySchemaId,
+        "State '{}' has an incompatible namespace key schema",
+        requested.name);
+    VELOX_CHECK(
         registered.valueSchemaId == requested.valueSchemaId,
         "State '{}' has an incompatible value schema: {} vs {}",
         requested.name,
         registered.valueSchemaId,
         requested.valueSchemaId);
+    VELOX_CHECK(
+        registered.mapKeyEqualitySchemaId == requested.mapKeyEqualitySchemaId &&
+            registered.canonicalMapKeyEncoding ==
+                requested.canonicalMapKeyEncoding,
+        "State '{}' has an incompatible map key equality schema",
+        requested.name);
     VELOX_CHECK_EQ(
         registered.valueTypes.size(),
         requested.valueTypes.size(),

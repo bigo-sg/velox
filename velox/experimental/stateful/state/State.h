@@ -18,11 +18,15 @@
 #include <folly/Range.h>
 
 #include <cstdint>
+#include <cstring>
+#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <typeindex>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -92,6 +96,8 @@ struct StateMeta {
   StateKind stateKind;
   uint32_t namespaceKind;
   TypeMeta namespaceType;
+  /// Identity of the namespace key encoding when the engine persists keys.
+  std::string namespaceKeySchemaId;
   /// The encoded identity of the whole payload: the value serializer's
   /// schema id for value / list / map (the latter two composed from their
   /// elements), the accumulator spill schema for aggregating state.
@@ -99,12 +105,19 @@ struct StateMeta {
   /// The user value types in order: one for value and list, [UK, UV] for
   /// map, none for aggregating state (its value is an opaque row).
   std::vector<TypeMeta> valueTypes;
+  /// Identity of the key comparison and lookup layout for persisted MapState.
+  std::string mapKeyEqualitySchemaId;
+  bool canonicalMapKeyEncoding{false};
 
   bool operator==(const StateMeta& other) const {
     return name == other.name && stateKind == other.stateKind &&
         namespaceKind == other.namespaceKind &&
         namespaceType == other.namespaceType &&
-        valueSchemaId == other.valueSchemaId && valueTypes == other.valueTypes;
+        namespaceKeySchemaId == other.namespaceKeySchemaId &&
+        valueSchemaId == other.valueSchemaId &&
+        valueTypes == other.valueTypes &&
+        mapKeyEqualitySchemaId == other.mapKeyEqualitySchemaId &&
+        canonicalMapKeyEncoding == other.canonicalMapKeyEncoding;
   }
   bool operator!=(const StateMeta& other) const {
     return !(*this == other);
@@ -160,15 +173,16 @@ struct StateMeta {
   }
 
   static StateMeta aggregating(
-      const StateDescriptor& descriptor,
+      const AggregatingStateDescriptor& descriptor,
       const NamespaceSerializer& ns,
-      const std::string& valueSchemaId) {
+      std::string_view encodingId) {
     StateMeta meta;
     meta.name = descriptor.name();
     meta.stateKind = StateKind::AGGREGATING;
     meta.namespaceKind = ns.kind();
     meta.namespaceType = TypeMeta{ns.schemaId(), ns.runtimeType()};
-    meta.valueSchemaId = valueSchemaId;
+    meta.valueSchemaId =
+        std::string(encodingId) + ":" + descriptor.valueLayoutSchema();
     return meta;
   }
 };
@@ -233,17 +247,17 @@ class StateStorage : public State {
 /// misses initializes through one callback). The state layer has zero
 /// dependency on AggregateInfo: it wires the descriptor's aggregate
 /// functions to the accumulator layout once at creation (see
-/// AggregatingStateDescriptor) and otherwise never calls them; the
-/// operator drives addRawInput itself with its own aggregate metadata,
-/// and the state never orchestrates accumulation. Relevant to Flink
-/// AggregatingState.
+/// AggregatingStateDescriptor). The operator drives input and result
+/// extraction with its aggregate metadata, either through point callbacks
+/// or through the batch row interface. Relevant to Flink AggregatingState.
 ///
 /// The row handles rows()/row() return are opaque to the caller: they go to
 /// the aggregate functions and back to remove(), and are never dereferenced
 /// or inspected through a RowContainer - the storage behind them is the
 /// state's own. A handle stays valid until the next rows()/row() call on
 /// the same state or the next commit()/reclaim() on the backend; a caller
-/// that needs a row across either fetches it again. The operator-owned
+/// that needs a row across either fetches it again. Point mutations also
+/// invalidate handles for affected entries. The operator-owned
 /// columns are read and written through the accessors below, by column
 /// index, never through the raw row.
 ///
@@ -260,6 +274,33 @@ class StateStorage : public State {
 class AggregatingState : public StateStorage {
  public:
   using StateStorage::StateStorage;
+  using RowCallback = std::function<void(char*)>;
+  using MergeOperatorColumn =
+      std::function<int64_t(int32_t column, int64_t left, int64_t right)>;
+
+  /// Exposes a read-only accumulator to result extraction. Returns false
+  /// on a miss without creating an entry. The row is scoped to the callback.
+  virtual bool get(
+      const StateKeyHandle& key,
+      const Namespace& ns,
+      const RowCallback& read) = 0;
+
+  /// Applies an input to an existing or newly initialized accumulator and
+  /// stores the result before returning. The row is scoped to the callback.
+  virtual void add(
+      const StateKeyHandle& key,
+      const Namespace& ns,
+      const RowCallback& update) = 0;
+
+  /// Folds existing sources in input order and includes the existing target
+  /// last if it was not a source. On success, only the target entry remains.
+  /// A merge of multiple entries with operator columns needs a caller-provided
+  /// column merge function. An empty or missing source set leaves state intact.
+  virtual void mergeNamespaces(
+      const StateKeyHandle& key,
+      const Namespace& target,
+      folly::Range<const Namespace* const*> sources,
+      const MergeOperatorColumn& mergeOperatorColumn) = 0;
 
   /// Batch lookup of value row handles under namespace 'ns'. outRows[i]
   /// receives the value row for keys[i]; a miss creates a new row in the
@@ -297,6 +338,49 @@ class AggregatingState : public StateStorage {
   /// flag is not needed: an operator column is never null.
   virtual void
   writeOperatorColumn(char* row, int32_t column, int64_t value) = 0;
+
+ protected:
+  static int64_t loadOperatorColumn(const char* row, int32_t offset) {
+    int64_t value;
+    std::memcpy(&value, row + offset, sizeof(value));
+    return value;
+  }
+
+  static void storeOperatorColumn(
+      char* row,
+      int32_t offset,
+      int32_t nullByte,
+      uint8_t nullMask,
+      int64_t value) {
+    std::memcpy(row + offset, &value, sizeof(value));
+    reinterpret_cast<uint8_t*>(row)[nullByte] &=
+        static_cast<uint8_t>(~nullMask);
+  }
+
+  std::vector<const Namespace*> distinctMergeSources(
+      folly::Range<const Namespace* const*> sources) const {
+    struct Hash {
+      size_t operator()(const Namespace* ns) const {
+        return ns->hash();
+      }
+    };
+    struct Equal {
+      bool operator()(const Namespace* left, const Namespace* right) const {
+        return left->equals(*right);
+      }
+    };
+    std::vector<const Namespace*> distinct;
+    std::unordered_set<const Namespace*, Hash, Equal> seen;
+    for (const auto* source : sources) {
+      if (source) {
+        checkNamespace(*source);
+        if (seen.insert(source).second) {
+          distinct.push_back(source);
+        }
+      }
+    }
+    return distinct;
+  }
 };
 
 // This class is relevant to Flink org.apache.flink.api.common.MapState.
@@ -397,12 +481,20 @@ class ListStateStorage : public StateStorage {
       const Namespace& ns,
       std::shared_ptr<const void> value) = 0;
 
+  /// Replaces the whole list. An empty list removes the state entry.
+  virtual void update(
+      const StateKeyHandle& key,
+      const Namespace& ns,
+      std::vector<std::shared_ptr<const void>> values) = 0;
+
   virtual void remove(const StateKeyHandle& key, const Namespace& ns) = 0;
 };
 
 class MapStateStorage : public StateStorage {
  public:
   using StateStorage::StateStorage;
+
+  virtual const TypeSerializerPtr& userKeySerializer() const = 0;
 
   /// nullopt when no map is stored under (key, ns) or the user key is
   /// absent; an engaged (possibly null) handle when the user key is

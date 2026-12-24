@@ -1589,9 +1589,7 @@ TEST_F(StateBackendTest, createKeyedStateBackendBuildsHeapBackend) {
   EXPECT_NE(keys[0].handle(), keys[1].handle());
 }
 
-// A backendType with no engine behind it fails at the entry, at operator
-// initialization, instead of silently producing a heap backend.
-TEST_F(StateBackendTest, createKeyedStateBackendRejectsRocksdb) {
+TEST_F(StateBackendTest, createRocksDBBackendRejectsMissingDB) {
   const StateKeySpec spec(
       std::vector<column_index_t>{0}, std::vector<TypePtr>{BIGINT()});
   RocksDBStateBackend taskBackend(
@@ -1602,15 +1600,43 @@ TEST_F(StateBackendTest, createKeyedStateBackendRejectsRocksdb) {
           0 /* dbHandle */,
           0 /* readOptionHandle */,
           0 /* writeOptionHandle */,
-          std::set<std::string>{},
           std::unordered_map<std::string, int64_t>{},
-          std::unordered_map<std::string, std::string>{},
-          std::unordered_map<std::string, TypePtr>{},
-          std::unordered_map<std::string, TypePtr>{},
-          std::unordered_map<std::string, TypePtr>{}));
+          256,
+          128,
+          128));
 
-  EXPECT_THROW(
-      taskBackend.createKeyedStateBackend(spec, pool()), VeloxUserError);
+  VELOX_ASSERT_THROW(
+      taskBackend.createKeyedStateBackend(spec, pool()),
+      "Failed to convert rocksdb native handle");
+
+  auto json = taskBackend.serialize();
+  const auto restored =
+      RocksDBKeyedStateBackendParameters::create(json, nullptr);
+  EXPECT_EQ(256, restored->getMaxParallelism());
+  EXPECT_EQ(128, restored->getStartKeyGroup());
+  EXPECT_EQ(128, restored->getNumKeyGroups());
+  for (const auto* field : {
+           "states",
+           "stateOperators",
+           "stateKeys",
+           "stateNamespaces",
+           "stateValues"}) {
+    EXPECT_FALSE(json.count(field));
+  }
+  json["states"] = folly::dynamic::array("value");
+  json["stateOperators"] = folly::dynamic::object("value", "op");
+  json["stateKeys"] = folly::dynamic::object("value", BIGINT()->serialize());
+  json["stateNamespaces"] =
+      folly::dynamic::object("value", BIGINT()->serialize());
+  json["stateValues"] = folly::dynamic::object("value", BIGINT()->serialize());
+  EXPECT_EQ(
+      "op",
+      RocksDBKeyedStateBackendParameters::create(json, nullptr)
+          ->getOperatorIdentifier());
+  json.erase("startKeyGroup");
+  VELOX_ASSERT_THROW(
+      RocksDBKeyedStateBackendParameters::create(json, nullptr),
+      "Missing Flink RocksDB key-group parameter 'startKeyGroup'");
 }
 
 // Global state (an empty key set) lives on key group 0: a subtask whose
@@ -2123,6 +2149,10 @@ class FakeListStorage : public ListStateStorage {
       const StateKeyHandle& /* key */,
       const Namespace& /* ns */,
       std::shared_ptr<const void> /* value */) override {}
+  void update(
+      const StateKeyHandle& /* key */,
+      const Namespace& /* ns */,
+      std::vector<std::shared_ptr<const void>> /* values */) override {}
   void remove(const StateKeyHandle& /* key */, const Namespace& /* ns */)
       override {}
   void clear() override {}
