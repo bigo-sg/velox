@@ -34,6 +34,15 @@ class StatefulTask : public exec::Task {
   // TODO: Temporally based on Task since we want to reuse context releated
   // classes
  public:
+  // Return control to the caller between source batches so it can release the
+  // checkpoint lock after draining all output from a read.
+  static constexpr const char* kYieldAfterSourceBatch =
+      "streaming_yield_after_source_batch";
+
+  /// Opt in when an embedding engine takes checkpoints after end of input.
+  static constexpr const char* kRetainAfterEndOfInput =
+      "streaming_retain_after_end_of_input";
+
   /// Creates a stateful task to execute a plan fragment, but doesn't start
   /// execution until StatefulTask::next() method is called.
   /// @param taskId Unique task identifier.
@@ -59,6 +68,8 @@ class StatefulTask : public exec::Task {
   ///
   /// The caller is required to add all the necessary splits, and signal
   /// no-more-splits before calling 'next' for the first time.
+  /// End of input releases the task by default. An embedding that opts into
+  /// post-input checkpoints releases the task by calling finish() afterward.
   StreamElementPtr next(int32_t& retCode);
 
   StreamElementPtr next(ContinueFuture* future, int32_t& retCode);
@@ -88,8 +99,11 @@ class StatefulTask : public exec::Task {
 
   void init();
 
-  // The task is finished, close all operators and reset driver
+  // Release a drained task after normal completion.
   void finish();
+
+  // Release the task and discard unread output after failure or cancellation.
+  void cancel();
 
   // get stats for stateful task.
   exec::TaskStats statefulTaskStats();
@@ -114,7 +128,15 @@ class StatefulTask : public exec::Task {
 
   StreamElementPtr popOutput();
 
+  void closeOperators();
+
+  StatefulOperator& checkpointOperators() const;
+
   std::unique_ptr<StatefulOperator> operatorChain_;
+  const bool yieldAfterSourceBatch_;
+  const bool retainAfterEndOfInput_;
+  bool inputFinished_{false};
+  bool sourceBatchPendingYield_{false};
 
   // A task may have multi outputs once run,
   // store them and return one by one.

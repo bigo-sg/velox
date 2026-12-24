@@ -15,13 +15,11 @@
  */
 #pragma once
 
-#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <memory>
-#include <utility>
 
-#include "velox/experimental/stateful/ProcessingTimeScheduler.h"
+#include "velox/experimental/stateful/WatermarkPeriodicTimer.h"
 
 namespace facebook::velox::stateful {
 
@@ -34,47 +32,19 @@ class IdleTimerManager {
   using TimerCallback = std::function<void(int64_t)>;
 
   explicit IdleTimerManager(
-      std::unique_ptr<ProcessingTimeScheduler> scheduler = nullptr)
-      : scheduler_(std::move(scheduler)) {}
-
-  ~IdleTimerManager() {
-    shutdown();
-  }
+      std::unique_ptr<ProcessingTimeScheduler> scheduler = nullptr);
 
   void schedule(
       int64_t now,
       bool enabled,
       bool idle,
       int64_t idleDeadline,
-      TimerCallback callback) {
-    if (!enabled || idle || timerPending_.exchange(true)) {
-      return;
-    }
-    if (!scheduler_) {
-      scheduler_ = std::make_unique<SystemProcessingTimeScheduler>();
-    }
-    const int64_t fireAt = idleDeadline < now ? now : idleDeadline;
-    scheduler_->registerTimer(
-        fireAt,
-        ProcessingTimerTask(
-            fireAt,
-            [this, callback = std::move(callback)](int64_t timestamp) mutable {
-              timerPending_ = false;
-              callback(timestamp);
-            }));
-  }
+      TimerCallback callback);
 
-  void shutdown() {
-    if (scheduler_) {
-      scheduler_->close();
-      scheduler_.reset();
-    }
-    timerPending_ = false;
-  }
+  void shutdown();
 
  private:
-  std::unique_ptr<ProcessingTimeScheduler> scheduler_;
-  std::atomic<bool> timerPending_{false};
+  WatermarkPeriodicTimer timer_;
 };
 
 } // namespace facebook::velox::stateful

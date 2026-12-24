@@ -26,14 +26,13 @@ WatermarkAssigner::WatermarkAssigner(
     const int64_t idleTimeout,
     const int rowtimeFieldIndex,
     const int64_t watermarkInterval)
-    : StatefulOperator(std::move(op), std::move(targets)),
+    : WatermarkOperator(
+          std::move(op),
+          std::move(targets),
+          watermarkInterval,
+          /*emitWhileIdle=*/true),
       rowtimeFieldIndex_(rowtimeFieldIndex),
-      watermarkInterval_(watermarkInterval),
       idleTracker_(idleTimeout) {}
-
-WatermarkAssigner::~WatermarkAssigner() {
-  shutdownScheduler();
-}
 
 void WatermarkAssigner::addInput(StreamElementPtr input) {
   auto record = std::static_pointer_cast<StreamRecord>(input);
@@ -41,13 +40,8 @@ void WatermarkAssigner::addInput(StreamElementPtr input) {
   input_ = record->record();
   op()->addInput(input_);
 
-  if (idleTracker_.isEnabled()) {
-    int64_t now = TimeWindowUtil::getCurrentProcessingTime();
-    if (idleTracker_.onRecord(now)) {
-      // Was idle; emit WatermarkStatus.ACTIVE downstream.
-      emitWatermarkStatus(false);
-    }
-  }
+  startPeriodicTimer(TimeWindowUtil::getCurrentProcessingTime());
+  markInputActive();
 }
 
 void WatermarkAssigner::advance() {
@@ -57,15 +51,12 @@ void WatermarkAssigner::advance() {
   watermark::validateRowtimeNoNulls(input_, rowtimeFieldIndex_);
   RowVectorPtr timestampVector =
       watermark::getTimestampVector(op().get(), input_);
-
-  const int64_t* timestamps =
-      timestampVector->childAt(0)->asFlatVector<int64_t>()->rawValues();
-  const vector_size_t timestampSize = timestampVector->size();
+  const auto projection = watermark::decodeWatermarkProjection(timestampVector);
+  const vector_size_t timestampSize = projection.size();
   vector_size_t lastIndex = 0;
 
   currentWatermark = watermark::extractWatermark(
-      timestamps,
-      timestampSize,
+      projection,
       currentWatermark,
       lastWatermark,
       watermarkInterval_,
@@ -76,10 +67,9 @@ void WatermarkAssigner::advance() {
         pushOutput(
             std::make_shared<StreamRecord>(getPlanNodeId(), std::move(output)));
         lastWatermark = watermark;
-        emitWatermark(watermark);
+        emitDownstreamWatermark(watermark);
       });
 
-  // Handle remaining data
   if (lastIndex == 0) {
     pushOutput(
         std::make_shared<StreamRecord>(getPlanNodeId(), std::move(input_)));
@@ -92,43 +82,54 @@ void WatermarkAssigner::advance() {
   input_.reset();
 }
 
-void WatermarkAssigner::checkWatermarkStatus(int64_t now) {
-  if (!idleTracker_.isEnabled()) {
-    StatefulOperator::checkWatermarkStatus(now);
+void WatermarkAssigner::advancePendingWatermark() {
+  // Flink onProcessingTime / advanceWatermark: emit whenever current > last.
+  if (currentWatermark > lastWatermark) {
+    lastWatermark = currentWatermark;
+    emitDownstreamWatermark(currentWatermark);
+  }
+}
+
+void WatermarkAssigner::processWatermark(int64_t timestamp) {
+  // Match Flink WatermarkAssignerOperator: ignore upstream watermarks except
+  // Long.MAX_VALUE, which signals end of event time.
+  if (timestamp == watermark::kMaxWatermark) {
+    currentWatermark = watermark::kMaxWatermark;
+    lastWatermark = watermark::kMaxWatermark;
+    emitDownstreamWatermark(timestamp);
+  }
+}
+
+void WatermarkAssigner::processWatermark(int64_t timestamp, int32_t index) {
+  VELOX_CHECK_EQ(index, 0, "WatermarkAssigner has one input");
+  processWatermark(timestamp);
+}
+
+void WatermarkAssigner::processWatermarkStatus(bool idle) {
+  if (idleTracker_.isIdle() == idle) {
     return;
   }
-
-  if (idleTracker_.checkIdle(now)) {
-    emitWatermarkStatus(true);
+  if (!idle && idleTracker_.isEnabled()) {
+    // Start a fresh idle timeout when the upstream input becomes active.
+    idleTracker_.onRecord(TimeWindowUtil::getCurrentProcessingTime());
+  } else {
+    idleTracker_.setIdle(idle);
   }
-
-  scheduleIdleTimer(now);
-
-  // Forward to downstream targets.
-  StatefulOperator::checkWatermarkStatus(now);
+  emitWatermarkStatus(idle);
 }
 
-void WatermarkAssigner::scheduleIdleTimer(int64_t now) {
-  idleTimerManager_.schedule(
-      now,
-      idleTracker_.isEnabled(),
-      idleTracker_.isIdle(),
-      idleTracker_.idleDeadline(),
-      [this](int64_t timestamp) {
-        auto bridge = nativeCallbackBridge();
-        if (bridge) {
-          bridge->onProcessingTime(timestamp);
-        }
-      });
+void WatermarkAssigner::processWatermarkStatus(bool idle, int32_t index) {
+  VELOX_CHECK_EQ(index, 0, "WatermarkAssigner has one input");
+  processWatermarkStatus(idle);
 }
 
-void WatermarkAssigner::shutdownScheduler() {
-  idleTimerManager_.shutdown();
+void WatermarkAssigner::finish() {
+  advance();
+  WatermarkOperator::finish();
 }
 
 void WatermarkAssigner::close() {
-  shutdownScheduler();
-  StatefulOperator::close();
+  WatermarkOperator::close();
   input_.reset();
 }
 

@@ -21,11 +21,10 @@
 #include <folly/executors/FunctionScheduler.h>
 #include <chrono>
 #include <functional>
+#include <mutex>
 #include <optional>
 #include <set>
 #include <string>
-
-#include "velox/experimental/stateful/window/TimeWindowUtil.h"
 
 namespace facebook::velox::stateful {
 
@@ -55,20 +54,26 @@ class ProcessingTimeScheduler {
   virtual ~ProcessingTimeScheduler() = default;
 
   int64_t getCurrentProcessingTime() {
-    return TimeWindowUtil::getCurrentProcessingTime();
+    auto now = std::chrono::system_clock::now();
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               now.time_since_epoch())
+        .count();
   }
 
   virtual std::optional<std::string> registerTimer(
+      int64_t timestamp,
+      ProcessingTimerTask target) = 0;
+  // Enqueue even when the deadline has already passed. The callback is never
+  // invoked inline on the registering thread.
+  virtual std::optional<std::string> registerTimerAsync(
       int64_t timestamp,
       ProcessingTimerTask target) = 0;
   virtual void cancel(const std::string& /*task*/) {}
   virtual void close() {}
 
   void unregister(const std::string& task) {
-    auto it = std::find(registry_.begin(), registry_.end(), task);
-    if (it != registry_.end()) {
-      registry_.erase(it);
-    }
+    std::lock_guard<std::mutex> lock(registryMutex_);
+    registry_.erase(task);
   }
 
   std::string generateTimerTaskName(int64_t timestamp) {
@@ -83,6 +88,7 @@ class ProcessingTimeScheduler {
   }
 
  protected:
+  std::mutex registryMutex_;
   std::set<std::string> registry_;
 };
 
@@ -98,39 +104,59 @@ class SystemProcessingTimeScheduler : public ProcessingTimeScheduler {
   std::optional<std::string> registerTimer(
       int64_t timestamp,
       ProcessingTimerTask task) override {
-    int64_t currentTimestamp = getCurrentProcessingTime();
-    int64_t delay = 0;
-    if (timestamp >= currentTimestamp) {
-      delay = timestamp - currentTimestamp;
+    if (timestamp > getCurrentProcessingTime()) {
+      return registerTimerAsync(timestamp, std::move(task));
     }
-    std::string taskName = generateTimerTaskName(timestamp);
-    if (delay > 0) {
-      executor_->addFunctionOnce(
-          std::move(task), taskName, std::chrono::microseconds(delay * 1000));
-      registry_.emplace(taskName);
-    } else {
-      task();
+    {
+      std::lock_guard<std::mutex> lock(registryMutex_);
+      if (closed_) {
+        return std::nullopt;
+      }
     }
-    return std::make_optional<std::string>(taskName);
+    auto taskName = generateTimerTaskName(timestamp);
+    task();
+    return taskName;
+  }
+
+  std::optional<std::string> registerTimerAsync(
+      int64_t timestamp,
+      ProcessingTimerTask task) override {
+    const auto now = getCurrentProcessingTime();
+    const auto delay = timestamp > now ? timestamp - now : 0;
+    auto taskName = generateTimerTaskName(timestamp);
+    std::lock_guard<std::mutex> lock(registryMutex_);
+    if (closed_) {
+      return std::nullopt;
+    }
+    executor_->addFunctionOnce(
+        std::move(task), taskName, std::chrono::milliseconds(delay));
+    registry_.emplace(taskName);
+    return taskName;
   }
 
   void cancel(const std::string& task) override {
-    auto it = std::find(registry_.begin(), registry_.end(), task);
-    if (it != registry_.end()) {
+    std::lock_guard<std::mutex> lock(registryMutex_);
+    if (!closed_ && registry_.erase(task)) {
       executor_->cancelFunction(task);
-      registry_.erase(it);
     }
   }
 
   void close() override {
-    if (executor_) {
-      executor_->shutdown();
+    {
+      std::lock_guard<std::mutex> lock(registryMutex_);
+      if (closed_) {
+        return;
+      }
+      closed_ = true;
+      registry_.clear();
     }
-    registry_.clear();
+    // A running callback may need the registry lock before it can exit.
+    executor_->shutdown();
   }
 
  private:
   std::unique_ptr<folly::FunctionScheduler> executor_;
+  bool closed_{false};
 };
 
 } // namespace facebook::velox::stateful

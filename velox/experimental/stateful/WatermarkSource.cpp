@@ -23,18 +23,19 @@ WatermarkSource::WatermarkSource(
     std::unique_ptr<exec::Operator> op,
     std::vector<StatefulOperatorPtr> targets,
     std::unique_ptr<WatermarkGenerator> watermarkGenerator)
-    : StatefulOperator(std::move(op), std::move(targets)),
+    : WatermarkOperator(
+          std::move(op),
+          std::move(targets),
+          watermarkGenerator ? watermarkGenerator->watermarkInterval() : 0,
+          /*emitWhileIdle=*/false),
       watermarkGenerator_(std::move(watermarkGenerator)) {
   VELOX_CHECK_NOT_NULL(watermarkGenerator_);
-}
-
-WatermarkSource::~WatermarkSource() {
-  shutdownScheduler();
 }
 
 void WatermarkSource::initialize() {
   StatefulOperator::initialize();
   watermarkGenerator_->initialize();
+  startPeriodicTimer(TimeWindowUtil::getCurrentProcessingTime());
 }
 
 void WatermarkSource::advance() {
@@ -45,65 +46,47 @@ void WatermarkSource::advance() {
   }
 
   setSourceEmpty(false);
-  pushOutput(StreamRecord::create(getPlanNodeId(), intermediateResult));
-
   if (intermediateResult->size() == 0) {
+    pushOutput(StreamRecord::create(getPlanNodeId(), intermediateResult));
     return;
   }
 
-  auto watermark = watermarkGenerator_->generate(intermediateResult);
-  if (watermark.has_value()) {
-    emitWatermark(watermark.value());
-  }
-
-  if (watermarkGenerator_->isIdlenessEnabled()) {
-    int64_t now = TimeWindowUtil::getCurrentProcessingTime();
-    if (watermarkGenerator_->onRecord(now)) {
-      emitWatermarkStatus(false);
+  startPeriodicTimer(TimeWindowUtil::getCurrentProcessingTime());
+  vector_size_t nextRow = 0;
+  const auto batchSize = intermediateResult->size();
+  const auto outputRows = [&](vector_size_t end) {
+    auto rows = nextRow == 0 && end == batchSize
+        ? intermediateResult
+        : std::static_pointer_cast<RowVector>(
+              intermediateResult->slice(nextRow, end - nextRow));
+    pushOutput(StreamRecord::create(getPlanNodeId(), std::move(rows)));
+    if (nextRow == 0) {
+      markInputActive();
     }
-  }
-}
+    nextRow = end;
+  };
 
-void WatermarkSource::checkWatermarkStatus(int64_t now) {
-  if (!watermarkGenerator_->isIdlenessEnabled()) {
-    StatefulOperator::checkWatermarkStatus(now);
-    return;
-  }
-
-  if (watermarkGenerator_->checkIdle(now)) {
-    emitWatermarkStatus(true);
-  }
-
-  scheduleIdleTimer(now);
-
-  StatefulOperator::checkWatermarkStatus(now);
-}
-
-void WatermarkSource::scheduleIdleTimer(int64_t now) {
-  idleTimerManager_.schedule(
-      now,
-      watermarkGenerator_->isIdlenessEnabled(),
-      watermarkGenerator_->isIdle(),
-      watermarkGenerator_->idleDeadline(),
-      [this](int64_t timestamp) {
-        auto bridge = nativeCallbackBridge();
-        if (bridge) {
-          bridge->onProcessingTime(timestamp);
-        }
+  watermarkGenerator_->generate(
+      intermediateResult, [&](int64_t watermark, vector_size_t index) {
+        outputRows(index + 1);
+        emitDownstreamWatermark(watermark);
       });
+  if (nextRow < batchSize) {
+    outputRows(batchSize);
+  }
 }
 
-void WatermarkSource::shutdownScheduler() {
-  idleTimerManager_.shutdown();
+void WatermarkSource::advancePendingWatermark() {
+  // A Flink source context reactivates when it emits a watermark, so
+  // WatermarkOperator defers this advance while a source is idle.
+  if (auto watermark = watermarkGenerator_->advancePending()) {
+    emitDownstreamWatermark(*watermark);
+  }
 }
 
 void WatermarkSource::close() {
-  shutdownScheduler();
-  if (watermarkGenerator_) {
-    watermarkGenerator_->close();
-    watermarkGenerator_.reset();
-  }
-  StatefulOperator::close();
+  WatermarkOperator::close();
+  watermarkGenerator_->close();
 }
 
 } // namespace facebook::velox::stateful
