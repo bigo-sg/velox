@@ -292,4 +292,21 @@ void StatefulTask::finish() {
   testingFinish();
 }
 
+void StatefulTask::teardown() noexcept {
+  try {
+    if (!pendings_.empty()) {
+      LOG(WARNING) << "Discarding " << pendings_.size()
+                   << " unconsumed output(s) of stateful task " << taskId();
+      pendings_.clear();
+    }
+    finish();
+  } catch (const std::exception& e) {
+    LOG(ERROR) << "Error while releasing stateful task " << taskId() << ": "
+               << e.what();
+  } catch (...) {
+    LOG(ERROR) << "Unknown error while releasing stateful task " << taskId();
+  }
+  driver.reset();
+}
+
 } // namespace facebook::velox::stateful
