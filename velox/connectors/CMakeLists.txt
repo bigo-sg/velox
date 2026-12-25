@@ -25,8 +25,8 @@ if(${VELOX_ENABLE_HIVE_CONNECTOR})
   add_subdirectory(hive)
 endif()
 
-if(${VELOX_ENABLE_PULSAR_CONNECTOR} AND NOT ${VELOX_ENABLE_KAFKA_CONNECTOR})
-  add_subdirectory(kafka/format)
+if(${VELOX_ENABLE_PULSAR_CONNECTOR} OR ${VELOX_ENABLE_KAFKA_CONNECTOR})
+  add_subdirectory(format)
 endif()
 
 if(${VELOX_ENABLE_KAFKA_CONNECTOR})

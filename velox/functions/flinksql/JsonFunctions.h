@@ -23,6 +23,7 @@
 #include "velox/common/base/Exceptions.h"
 #include "velox/expression/StringWriter.h"
 #include "velox/functions/Macros.h"
+#include "velox/functions/flinksql/expression/Cast.h"
 #include "velox/functions/prestosql/json/SIMDJsonExtractor.h"
 
 namespace facebook::velox::functions::flinksql {
@@ -34,55 +35,6 @@ inline constexpr int32_t kJsonValueError = 1;
 inline constexpr int32_t kJsonValueDefault = 2;
 
 namespace {
-// Renders a double the way Flink does via Java's String.valueOf(double)
-// (Double.toString): shortest round-trip digits, a trailing ".0" for integral
-// values, and scientific notation only when |v| < 1e-3 or |v| >= 1e7, using an
-// uppercase 'E' and no leading zeros or plus sign in the exponent.
-inline std::string javaDoubleToString(double v) {
-  if (std::isnan(v)) {
-    return "NaN";
-  }
-  if (std::isinf(v)) {
-    return v > 0 ? "Infinity" : "-Infinity";
-  }
-  if (v == 0.0) {
-    return std::signbit(v) ? "-0.0" : "0.0";
-  }
-
-  const bool scientific = (std::abs(v) >= 1e7) || (std::abs(v) < 1e-3);
-
-  char buf[64];
-  const std::to_chars_result toChars = scientific
-      ? std::to_chars(buf, buf + sizeof(buf), v)
-      : std::to_chars(buf, buf + sizeof(buf), v, std::chars_format::fixed);
-  VELOX_CHECK_EQ(
-      toChars.ec, std::errc{}, "std::to_chars failed for double {}", v);
-  std::string s(buf, toChars.ptr - buf);
-
-  if (!scientific) {
-    if (s.find('.') == std::string::npos) {
-      s += ".0";
-    }
-    return s;
-  }
-
-  const auto epos = s.find('e');
-  VELOX_CHECK_NE(epos, std::string::npos, "expected exponent in {}", s);
-  std::string mantissa = s.substr(0, epos);
-  std::string exponent = s.substr(epos + 1);
-  if (mantissa.find('.') == std::string::npos) {
-    mantissa += ".0";
-  }
-  const bool neg = !exponent.empty() && exponent[0] == '-';
-  if (!exponent.empty() && (exponent[0] == '+' || exponent[0] == '-')) {
-    exponent.erase(0, 1);
-  }
-  while (exponent.size() > 1 && exponent[0] == '0') {
-    exponent.erase(0, 1);
-  }
-  return mantissa + "E" + (neg ? "-" : "") + exponent;
-}
-
 enum class JsonScalarKind { kBoolean, kString, kInteger, kFloat, kNone };
 
 struct JsonScalar {

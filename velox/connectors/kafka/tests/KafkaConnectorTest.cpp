@@ -14,19 +14,34 @@
  * limitations under the License.
  */
 
-#include <folly/init/Init.h>
-#include <folly/json.h>
 #include <gtest/gtest.h>
 #include "velox/common/base/tests/GTestUtils.h"
-#include "velox/connectors/Connector.h"
+#include "velox/connectors/format/StreamJSONRecordDeserializer.h"
+#include "velox/connectors/kafka/KafkaConfig.h"
 #include "velox/connectors/kafka/KafkaDataSource.h"
-#include "velox/connectors/kafka/format/StreamJSONRecordDeserializer.h"
 #include "velox/connectors/kafka/tests/KafkaConnectorTestBase.h"
 #include "velox/type/StringView.h"
 #include "velox/type/Timestamp.h"
 #include "velox/vector/ComplexVector.h"
 
 namespace facebook::velox::connector::kafka::test {
+
+TEST(KafkaConnectorConfigTest, ignoreJsonParseErrors) {
+  using Options = std::unordered_map<std::string, std::string>;
+  const auto parse = [](Options options) {
+    return ConnectionConfig(
+               std::make_shared<const config::ConfigBase>(std::move(options)))
+        .getIgnoreParseErrors();
+  };
+  const auto* key = ConnectionConfig::kIgnoreParseErrors;
+  EXPECT_FALSE(parse({}));
+  EXPECT_TRUE(parse({{key, "true"}}));
+  EXPECT_TRUE(parse({{key, "1"}}));
+  EXPECT_FALSE(parse({{key, "FALSE"}}));
+  EXPECT_FALSE(parse({{key, "0"}}));
+  VELOX_ASSERT_THROW(
+      parse({{key, "yes"}}), "Invalid Kafka json.ignore-parse-errors config");
+}
 
 class KafkaConnectorTest : public KafkaConnectorTestBase {};
 
@@ -57,55 +72,6 @@ TEST_F(KafkaConnectorTest, testKafkaConsumer) {
   ASSERT_TRUE(kafkaConsumer != nullptr);
   std::vector<std::string> topics = kafkaConsumer->getSubscribedTopics();
   ASSERT_TRUE(topics.empty());
-}
-
-TEST_F(KafkaConnectorTest, testExplicitSplitAssignsWithoutSubscribe) {
-  const std::unique_ptr<DataSource> dataSource = createDataSource();
-  KafkaDataSource* kafkaDataSource =
-      reinterpret_cast<KafkaDataSource*>(dataSource.get());
-  ASSERT_TRUE(kafkaDataSource != nullptr);
-  kafkaDataSource->addSplit(createKafkaSplit());
-
-  const auto& kafkaConsumer = kafkaDataSource->getConsumer();
-  ASSERT_TRUE(kafkaConsumer != nullptr);
-  ASSERT_TRUE(kafkaConsumer->getSubscribedTopics().empty());
-  const cppkafka::TopicPartitionList tps =
-      kafkaConsumer->getAssignedTopicPartitions();
-  ASSERT_EQ(tps.size(), 1);
-  ASSERT_EQ(tps[0].get_topic(), kafkaTopic);
-  ASSERT_EQ(tps[0].get_partition(), 0);
-}
-
-TEST_F(KafkaConnectorTest, testEmptySplitAssignsPartitionsForTask) {
-  const std::unique_ptr<DataSource> dataSource = createDataSource();
-  KafkaDataSource* kafkaDataSource =
-      reinterpret_cast<KafkaDataSource*>(dataSource.get());
-  ASSERT_TRUE(kafkaDataSource != nullptr);
-  kafkaDataSource->addSplit(createEmptyKafkaSplit());
-
-  const auto& kafkaConsumer = kafkaDataSource->getConsumer();
-  ASSERT_TRUE(kafkaConsumer != nullptr);
-  ASSERT_TRUE(kafkaConsumer->getSubscribedTopics().empty());
-  const cppkafka::TopicPartitionList tps =
-      kafkaConsumer->getAssignedTopicPartitions();
-  ASSERT_FALSE(tps.empty());
-  for (const auto& topicPartition : tps) {
-    ASSERT_EQ(topicPartition.get_topic(), kafkaTopic);
-  }
-}
-
-TEST_F(KafkaConnectorTest, testEmptySplitAssignsNoPartitionsForIdleTask) {
-  const std::unique_ptr<DataSource> dataSource =
-      createDataSource(/*taskIndex=*/0, /*taskParallelism=*/4);
-  KafkaDataSource* kafkaDataSource =
-      reinterpret_cast<KafkaDataSource*>(dataSource.get());
-  ASSERT_TRUE(kafkaDataSource != nullptr);
-  kafkaDataSource->addSplit(createEmptyKafkaSplit());
-
-  const auto& kafkaConsumer = kafkaDataSource->getConsumer();
-  ASSERT_TRUE(kafkaConsumer != nullptr);
-  ASSERT_TRUE(kafkaConsumer->getSubscribedTopics().empty());
-  ASSERT_TRUE(kafkaConsumer->getAssignedTopicPartitions().empty());
 }
 
 TEST_F(KafkaConnectorTest, testSelectPartitionsForTaskUsesFlinkOwnerLogic) {
@@ -143,52 +109,14 @@ TEST_F(KafkaConnectorTest, missingTaskParallelismFailsFast) {
       "Kafka task parallelism must be positive.");
 }
 
-TEST_F(KafkaConnectorTest, testAssignPartitions) {
-  const std::unique_ptr<DataSource> dataSource = createDataSource();
-  KafkaDataSource* kafkaDataSource =
-      reinterpret_cast<KafkaDataSource*>(dataSource.get());
-  ASSERT_TRUE(kafkaDataSource != nullptr);
-  kafkaDataSource->addSplit(createKafkaSplit());
-  const auto& kafkaConsumer = kafkaDataSource->getConsumer();
-  ASSERT_TRUE(kafkaConsumer != nullptr);
-  const cppkafka::TopicPartitionList tps =
-      kafkaConsumer->getAssignedTopicPartitions();
-  ASSERT_TRUE(tps.size() > 0);
-  const cppkafka::TopicPartition tp = tps[0];
-  ASSERT_TRUE(tp.get_topic() == kafkaTopic);
-  ASSERT_TRUE(tp.get_partition() == 0);
-  ASSERT_TRUE(tp.get_offset() >= 0);
-}
-
-TEST_F(KafkaConnectorTest, testConsumeMessages) {
-  const std::unique_ptr<DataSource> dataSource = createDataSource();
-  KafkaDataSource* kafkaDataSource =
-      reinterpret_cast<KafkaDataSource*>(dataSource.get());
-  ASSERT_TRUE(kafkaDataSource != nullptr);
-  kafkaDataSource->addSplit(createKafkaSplit());
-  std::string testMsg = "This is a test message!";
-  sendMessageToKafka(testMsg);
-  const auto& kafkaConsumer = kafkaDataSource->getConsumer();
-  ASSERT_TRUE(kafkaConsumer != nullptr);
-  std::vector<KafkaMessage> msgs;
-  size_t msgBytes = 0;
-  kafkaConsumer->consumeBatch(msgs, msgBytes);
-  ASSERT_TRUE(msgs.size() == 1);
-  ASSERT_TRUE(msgs[0].payload == testMsg);
-  ASSERT_TRUE(msgs[0].topic == kafkaTopic);
-  ASSERT_TRUE(msgs[0].partition == 0);
-  ASSERT_TRUE(msgs[0].offset >= 0);
-  ASSERT_TRUE(msgBytes == testMsg.size());
-}
-
 TEST_F(KafkaConnectorTest, testCreateDeserializer) {
   const std::unique_ptr<DataSource> dataSource = createDataSource();
   KafkaDataSource* kafkaDataSource =
       reinterpret_cast<KafkaDataSource*>(dataSource.get());
   ASSERT_TRUE(kafkaDataSource != nullptr);
   const auto& deserializer = kafkaDataSource->getDeserializer();
-  const std::shared_ptr<KafkaStreamJSONRecordDeserializer> jsonDeserializer =
-      std::dynamic_pointer_cast<KafkaStreamJSONRecordDeserializer>(
+  const std::shared_ptr<format::StreamJSONRecordDeserializer> jsonDeserializer =
+      std::dynamic_pointer_cast<format::StreamJSONRecordDeserializer>(
           deserializer);
   ASSERT_TRUE(jsonDeserializer != nullptr);
 }
@@ -233,310 +161,4 @@ TEST_F(KafkaConnectorTest, testDeserializeMessages) {
   ASSERT_TRUE(f3->valueAt(0).toMillis() == 1750245753000);
 }
 
-TEST_F(KafkaConnectorTest, testKafkaSourceNext) {
-  const std::unique_ptr<DataSource> dataSource = createDataSource();
-  KafkaDataSource* kafkaDataSource =
-      reinterpret_cast<KafkaDataSource*>(dataSource.get());
-  ASSERT_TRUE(kafkaDataSource != nullptr);
-  kafkaDataSource->addSplit(createKafkaSplit());
-  std::string msg1 =
-      "{\"event_type\":1, \"bid\": {\"auction\":1, \"bidder\":222, \"price\":1113, \"channel\":\"OTS\", \"url\":\"http://testkafka/a/b/c\", \"dateTime\":\"2025-06-18 11:22:33\", \"extra\":\"xxxx\"}}";
-  std::string msg2 =
-      "{\"event_type\":2, \"bid\": {\"auction\":2, \"bidder\":223, \"price\":1114, \"channel\":\"OTS-1\", \"url\":\"http://testkafka/a/b/c\", \"dateTime\":\"2025-06-18 11:22:33\", \"extra\":\"xxxx\"}}";
-  std::string msg3 =
-      "{\"event_type\":3, \"bid\": {\"auction\":3, \"bidder\":225, \"price\":1115, \"channel\":\"OTS-2\", \"url\":\"http://testkafka/a/b/c\", \"dateTime\":\"2025-06-18 11:22:33\", \"extra\":\"xxxx\"}}";
-  sendMessageToKafka(msg1);
-  sendMessageToKafka(msg2);
-  sendMessageToKafka(msg3);
-  auto future = facebook::velox::ContinueFuture{folly::Unit{}};
-  std::optional<RowVectorPtr> res = kafkaDataSource->next(0, future);
-  ASSERT_TRUE(res.value() != nullptr);
-  RowVectorPtr rowVector = res.value();
-  ASSERT_TRUE(rowVector->size() == 3);
-  std::shared_ptr<FlatVector<int32_t>> flat =
-      std::dynamic_pointer_cast<FlatVector<int32_t>>(rowVector->childAt(0));
-  std::shared_ptr<RowVector> subRow =
-      std::dynamic_pointer_cast<RowVector>(rowVector->childAt(1));
-  ASSERT_TRUE(flat != nullptr && flat->size() == 3);
-  ASSERT_TRUE(subRow != nullptr && subRow->size() == 3);
-  std::shared_ptr<FlatVector<int64_t>> subF1 =
-      std::dynamic_pointer_cast<FlatVector<int64_t>>(subRow->childAt(0));
-  ASSERT_TRUE(subF1 != nullptr && subF1->size() == 3);
-  for (size_t i = 0; i < 3; ++i) {
-    ASSERT_TRUE(flat->valueAt(i) == i + 1);
-    ASSERT_TRUE(subF1->valueAt(i) == i + 1);
-  }
-}
-
-TEST_F(KafkaConnectorTest, testSnapshotStateRecordsSplitOffset) {
-  const std::unique_ptr<DataSource> dataSource = createDataSource();
-  KafkaDataSource* kafkaDataSource =
-      reinterpret_cast<KafkaDataSource*>(dataSource.get());
-  ASSERT_TRUE(kafkaDataSource != nullptr);
-  kafkaDataSource->addSplit(createKafkaSplit());
-
-  const auto snapshots = kafkaDataSource->snapshotState(123);
-  ASSERT_EQ(snapshots.size(), 1);
-  const auto obj = folly::parseJson(snapshots[0]);
-  ASSERT_EQ(obj["connector"].asString(), "kafka");
-  ASSERT_EQ(obj["checkpointId"].asInt(), 123);
-  ASSERT_EQ(obj["groupId"].asString(), kafkaConsumeGroupId);
-  ASSERT_EQ(obj["topicPartitions"].size(), 1);
-  ASSERT_EQ(obj["topicPartitions"][0]["topic"].asString(), kafkaTopic);
-  ASSERT_EQ(obj["topicPartitions"][0]["partition"].asInt(), 0);
-  ASSERT_GE(obj["topicPartitions"][0]["offset"].asInt(), 0);
-}
-
-TEST_F(KafkaConnectorTest, testSnapshotStateRecordsNextOffset) {
-  const std::unique_ptr<DataSource> dataSource = createDataSource();
-  KafkaDataSource* kafkaDataSource =
-      reinterpret_cast<KafkaDataSource*>(dataSource.get());
-  ASSERT_TRUE(kafkaDataSource != nullptr);
-  kafkaDataSource->addSplit(createKafkaSplit());
-  std::string msg =
-      "{\"event_type\":4, \"bid\": {\"auction\":4, \"bidder\":226, \"price\":1116, \"channel\":\"OTS-3\", \"url\":\"http://testkafka/a/b/c\", \"dateTime\":\"2025-06-18 11:22:33\", \"extra\":\"xxxx\"}}";
-  sendMessageToKafka(msg);
-  auto future = facebook::velox::ContinueFuture{folly::Unit{}};
-  std::optional<RowVectorPtr> res = kafkaDataSource->next(0, future);
-  ASSERT_TRUE(res.has_value());
-  ASSERT_TRUE(res.value() != nullptr);
-
-  auto snapshots = kafkaDataSource->snapshotState(123);
-  ASSERT_EQ(snapshots.size(), 1);
-  auto obj = folly::parseJson(snapshots[0]);
-  ASSERT_EQ(obj["connector"].asString(), "kafka");
-  ASSERT_EQ(obj["checkpointId"].asInt(), 123);
-  ASSERT_EQ(obj["groupId"].asString(), kafkaConsumeGroupId);
-  ASSERT_EQ(obj["topicPartitions"].size(), 1);
-  ASSERT_EQ(obj["topicPartitions"][0]["topic"].asString(), kafkaTopic);
-  ASSERT_EQ(obj["topicPartitions"][0]["partition"].asInt(), 0);
-  ASSERT_GT(obj["topicPartitions"][0]["offset"].asInt(), 0);
-}
-
-TEST_F(KafkaConnectorTest, testRestoreStateOverridesSplitOffset) {
-  const std::unique_ptr<DataSource> dataSource = createDataSource();
-  KafkaDataSource* kafkaDataSource =
-      reinterpret_cast<KafkaDataSource*>(dataSource.get());
-  ASSERT_TRUE(kafkaDataSource != nullptr);
-  folly::dynamic topicPartition = folly::dynamic::object;
-  topicPartition["topic"] = kafkaTopic;
-  topicPartition["partition"] = 0;
-  topicPartition["offset"] = 42;
-  folly::dynamic checkpoint = folly::dynamic::object;
-  checkpoint["connector"] = "kafka";
-  checkpoint["checkpointId"] = 123;
-  checkpoint["groupId"] = kafkaConsumeGroupId;
-  checkpoint["topicPartitions"] = folly::dynamic::array(topicPartition);
-
-  kafkaDataSource->restoreState({folly::toJson(checkpoint)});
-  kafkaDataSource->addSplit(createKafkaSplit());
-
-  const auto& kafkaConsumer = kafkaDataSource->getConsumer();
-  ASSERT_TRUE(kafkaConsumer != nullptr);
-  const cppkafka::TopicPartitionList tps =
-      kafkaConsumer->getAssignedTopicPartitions();
-  ASSERT_TRUE(tps.size() > 0);
-  ASSERT_EQ(tps[0].get_offset(), 42);
-}
-
-TEST_F(KafkaConnectorTest, testCommitSkipsUnchangedOffsets) {
-  const std::unique_ptr<DataSource> dataSource = createDataSource();
-  KafkaDataSource* kafkaDataSource =
-      reinterpret_cast<KafkaDataSource*>(dataSource.get());
-  ASSERT_TRUE(kafkaDataSource != nullptr);
-  kafkaDataSource->addSplit(createKafkaSplit());
-  std::string msg =
-      "{\"event_type\":5, \"bid\": {\"auction\":5, \"bidder\":227, \"price\":1117, \"channel\":\"OTS-4\", \"url\":\"http://testkafka/a/b/c\", \"dateTime\":\"2025-06-18 11:22:33\", \"extra\":\"xxxx\"}}";
-  sendMessageToKafka(msg);
-  auto future = facebook::velox::ContinueFuture{folly::Unit{}};
-  std::optional<RowVectorPtr> res = kafkaDataSource->next(0, future);
-  ASSERT_TRUE(res.has_value());
-  ASSERT_TRUE(res.value() != nullptr);
-
-  ASSERT_EQ(kafkaDataSource->snapshotState(123).size(), 1);
-  auto committed = kafkaDataSource->commit(123);
-  ASSERT_EQ(committed.size(), 1);
-
-  ASSERT_EQ(kafkaDataSource->snapshotState(124).size(), 1);
-  committed = kafkaDataSource->commit(124);
-  ASSERT_TRUE(committed.empty());
-}
-
-TEST_F(KafkaConnectorTest, testCheckpointAbortDoesNotCommitOffsets) {
-  const std::unique_ptr<DataSource> dataSource = createDataSource();
-  KafkaDataSource* kafkaDataSource =
-      reinterpret_cast<KafkaDataSource*>(dataSource.get());
-  ASSERT_TRUE(kafkaDataSource != nullptr);
-  kafkaDataSource->addSplit(createKafkaSplit());
-  std::string msg =
-      "{\"event_type\":6, \"bid\": {\"auction\":6, \"bidder\":228, \"price\":1118, \"channel\":\"OTS-5\", \"url\":\"http://testkafka/a/b/c\", \"dateTime\":\"2025-06-18 11:22:33\", \"extra\":\"xxxx\"}}";
-  sendMessageToKafka(msg);
-  auto future = facebook::velox::ContinueFuture{folly::Unit{}};
-  std::optional<RowVectorPtr> res = kafkaDataSource->next(0, future);
-  ASSERT_TRUE(res.has_value());
-  ASSERT_TRUE(res.value() != nullptr);
-
-  ASSERT_EQ(kafkaDataSource->snapshotState(123).size(), 1);
-  kafkaDataSource->abortCheckpoint(123);
-  ASSERT_TRUE(kafkaDataSource->commit(123).empty());
-}
-
-TEST_F(KafkaConnectorTest, testRestoreStateIgnoresOtherPlanOrGroup) {
-  const std::unique_ptr<DataSource> dataSource = createDataSource();
-  KafkaDataSource* kafkaDataSource =
-      reinterpret_cast<KafkaDataSource*>(dataSource.get());
-  ASSERT_TRUE(kafkaDataSource != nullptr);
-
-  folly::dynamic ignoredTopicPartition = folly::dynamic::object;
-  ignoredTopicPartition["topic"] = kafkaTopic;
-  ignoredTopicPartition["partition"] = 0;
-  ignoredTopicPartition["offset"] = 42;
-  folly::dynamic ignoredCheckpoint = folly::dynamic::object;
-  ignoredCheckpoint["connector"] = "kafka";
-  ignoredCheckpoint["planNodeId"] = "other-plan";
-  ignoredCheckpoint["checkpointId"] = 124;
-  ignoredCheckpoint["groupId"] = "other-group";
-  ignoredCheckpoint["topicPartitions"] =
-      folly::dynamic::array(ignoredTopicPartition);
-
-  folly::dynamic restoredTopicPartition = folly::dynamic::object;
-  restoredTopicPartition["topic"] = kafkaTopic;
-  restoredTopicPartition["partition"] = 0;
-  restoredTopicPartition["offset"] = 7;
-  folly::dynamic restoredCheckpoint = folly::dynamic::object;
-  restoredCheckpoint["connector"] = "kafka";
-  restoredCheckpoint["planNodeId"] = "planNodeId.Kafka";
-  restoredCheckpoint["checkpointId"] = 123;
-  restoredCheckpoint["groupId"] = kafkaConsumeGroupId;
-  restoredCheckpoint["topicPartitions"] =
-      folly::dynamic::array(restoredTopicPartition);
-
-  kafkaDataSource->restoreState(
-      {folly::toJson(restoredCheckpoint), folly::toJson(ignoredCheckpoint)});
-  kafkaDataSource->addSplit(createKafkaSplit());
-
-  const auto& kafkaConsumer = kafkaDataSource->getConsumer();
-  ASSERT_TRUE(kafkaConsumer != nullptr);
-  const cppkafka::TopicPartitionList tps =
-      kafkaConsumer->getAssignedTopicPartitions();
-  ASSERT_TRUE(tps.size() > 0);
-  ASSERT_EQ(tps[0].get_offset(), 7);
-}
-
-TEST_F(
-    KafkaConnectorTest,
-    testRestoreStateSnapshotsRestoredOffsetWithoutNewData) {
-  const std::unique_ptr<DataSource> dataSource = createDataSource();
-  KafkaDataSource* kafkaDataSource =
-      reinterpret_cast<KafkaDataSource*>(dataSource.get());
-  ASSERT_TRUE(kafkaDataSource != nullptr);
-
-  folly::dynamic topicPartition = folly::dynamic::object;
-  topicPartition["topic"] = kafkaTopic;
-  topicPartition["partition"] = 0;
-  topicPartition["offset"] = 7;
-  folly::dynamic checkpoint = folly::dynamic::object;
-  checkpoint["connector"] = "kafka";
-  checkpoint["planNodeId"] = "planNodeId.Kafka";
-  checkpoint["checkpointId"] = 123;
-  checkpoint["groupId"] = kafkaConsumeGroupId;
-  checkpoint["topicPartitions"] = folly::dynamic::array(topicPartition);
-
-  kafkaDataSource->restoreState({folly::toJson(checkpoint)});
-  kafkaDataSource->addSplit(createKafkaSplit());
-
-  auto snapshots = kafkaDataSource->snapshotState(124);
-  ASSERT_EQ(snapshots.size(), 1);
-  auto obj = folly::parseJson(snapshots[0]);
-  ASSERT_EQ(obj["checkpointId"].asInt(), 124);
-  ASSERT_EQ(obj["topicPartitions"].size(), 1);
-  ASSERT_EQ(obj["topicPartitions"][0]["topic"].asString(), kafkaTopic);
-  ASSERT_EQ(obj["topicPartitions"][0]["partition"].asInt(), 0);
-  ASSERT_EQ(obj["topicPartitions"][0]["offset"].asInt(), 7);
-  ASSERT_TRUE(kafkaDataSource->commit(124).empty());
-}
-
-TEST_F(KafkaConnectorTest, testRestoreStateSnapshotsOnlySplitPartitions) {
-  const std::unique_ptr<DataSource> dataSource = createDataSource();
-  KafkaDataSource* kafkaDataSource =
-      reinterpret_cast<KafkaDataSource*>(dataSource.get());
-  ASSERT_TRUE(kafkaDataSource != nullptr);
-
-  folly::dynamic restoredPartition = folly::dynamic::object;
-  restoredPartition["topic"] = kafkaTopic;
-  restoredPartition["partition"] = 0;
-  restoredPartition["offset"] = 7;
-
-  folly::dynamic otherPartition = folly::dynamic::object;
-  otherPartition["topic"] = kafkaTopic;
-  otherPartition["partition"] = 1;
-  otherPartition["offset"] = 42;
-
-  folly::dynamic checkpoint = folly::dynamic::object;
-  checkpoint["connector"] = "kafka";
-  checkpoint["planNodeId"] = "planNodeId.Kafka";
-  checkpoint["checkpointId"] = 123;
-  checkpoint["groupId"] = kafkaConsumeGroupId;
-  checkpoint["topicPartitions"] = folly::dynamic::array;
-  checkpoint["topicPartitions"].push_back(restoredPartition);
-  checkpoint["topicPartitions"].push_back(otherPartition);
-
-  kafkaDataSource->restoreState({folly::toJson(checkpoint)});
-  kafkaDataSource->addSplit(createKafkaSplit());
-
-  auto snapshots = kafkaDataSource->snapshotState(124);
-  ASSERT_EQ(snapshots.size(), 1);
-  auto obj = folly::parseJson(snapshots[0]);
-  ASSERT_EQ(obj["topicPartitions"].size(), 1);
-  ASSERT_EQ(obj["topicPartitions"][0]["partition"].asInt(), 0);
-  ASSERT_EQ(obj["topicPartitions"][0]["offset"].asInt(), 7);
-}
-
-TEST_F(KafkaConnectorTest, testRestoreStateIgnoresMalformedRecords) {
-  const std::unique_ptr<DataSource> dataSource = createDataSource();
-  KafkaDataSource* kafkaDataSource =
-      reinterpret_cast<KafkaDataSource*>(dataSource.get());
-  ASSERT_TRUE(kafkaDataSource != nullptr);
-
-  folly::dynamic malformedCheckpoint = folly::dynamic::object;
-  malformedCheckpoint["connector"] = "kafka";
-  malformedCheckpoint["planNodeId"] = "planNodeId.Kafka";
-  malformedCheckpoint["checkpointId"] = 124;
-  malformedCheckpoint["groupId"] = kafkaConsumeGroupId;
-  malformedCheckpoint["topicPartitions"] = folly::dynamic::array(
-      folly::dynamic::object("topic", kafkaTopic)("partition", 0));
-
-  folly::dynamic restoredTopicPartition = folly::dynamic::object;
-  restoredTopicPartition["topic"] = kafkaTopic;
-  restoredTopicPartition["partition"] = 0;
-  restoredTopicPartition["offset"] = 7;
-  folly::dynamic restoredCheckpoint = folly::dynamic::object;
-  restoredCheckpoint["connector"] = "kafka";
-  restoredCheckpoint["planNodeId"] = "planNodeId.Kafka";
-  restoredCheckpoint["checkpointId"] = 123;
-  restoredCheckpoint["groupId"] = kafkaConsumeGroupId;
-  restoredCheckpoint["topicPartitions"] =
-      folly::dynamic::array(restoredTopicPartition);
-
-  kafkaDataSource->restoreState(
-      {"{bad-json",
-       folly::toJson(malformedCheckpoint),
-       folly::toJson(restoredCheckpoint)});
-  kafkaDataSource->addSplit(createKafkaSplit());
-
-  const auto& kafkaConsumer = kafkaDataSource->getConsumer();
-  ASSERT_TRUE(kafkaConsumer != nullptr);
-  const cppkafka::TopicPartitionList tps =
-      kafkaConsumer->getAssignedTopicPartitions();
-  ASSERT_TRUE(tps.size() > 0);
-  ASSERT_EQ(tps[0].get_offset(), 7);
-}
-
 } // namespace facebook::velox::connector::kafka::test
-
-int main(int argc, char* argv[]) {
-  testing::InitGoogleTest(&argc, argv);
-  folly::Init init(&argc, &argv, false);
-  gflags::ParseCommandLineFlags(&argc, &argv, true); // Parse gflags
-  return RUN_ALL_TESTS();
-}

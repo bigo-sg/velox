@@ -17,11 +17,13 @@
 
 #include <folly/experimental/FunctionScheduler.h>
 #include <atomic>
+#include <deque>
+#include <map>
 #include <unordered_map>
 #include "velox/common/base/RuntimeMetrics.h"
 #include "velox/common/future/VeloxPromise.h"
 #include "velox/connectors/Connector.h"
-#include "velox/connectors/kafka/format/KafkaRecordDeserializer.h"
+#include "velox/connectors/format/RecordDeserializer.h"
 #include "velox/connectors/pulsar/PulsarConfig.h"
 #include "velox/connectors/pulsar/PulsarConnectorSplit.h"
 #include "velox/connectors/pulsar/PulsarConsumer.h"
@@ -62,11 +64,15 @@ class PulsarDataSource : public DataSource {
     return completedRows_;
   }
 
+  uint64_t getDeserializeFailed() const override;
+
   std::vector<std::string> snapshotState(int64_t checkpointId) override;
 
   void restoreState(const std::vector<std::string>& checkpointRecords) override;
 
-  std::vector<std::string> commit(int64_t id) override;
+  std::vector<std::string> commit(int64_t checkpointId) override;
+
+  void abortCheckpoint(int64_t checkpointId) override;
 
   std::unordered_map<std::string, RuntimeCounter> runtimeStats() override;
 
@@ -74,7 +80,7 @@ class PulsarDataSource : public DataSource {
     return consumer_;
   }
 
-  const kafka::KafkaRecordDeserializerPtr& getDeserializer() const {
+  const format::RecordDeserializerPtr& getDeserializer() const {
     return deserializer_;
   }
 
@@ -84,7 +90,7 @@ class PulsarDataSource : public DataSource {
   RowTypePtr outputType_;
   std::string connectorId_;
   PulsarConsumerPtr consumer_;
-  kafka::KafkaRecordDeserializerPtr deserializer_;
+  format::RecordDeserializerPtr deserializer_;
   folly::FunctionScheduler scheduler_;
   std::optional<ContinuePromise> blockingPromise_;
   uint64_t blockingSequence_{0};
@@ -94,16 +100,26 @@ class PulsarDataSource : public DataSource {
   VectorPtr outRow_;
   std::vector<PulsarMessage> queue_;
   size_t consumePos_ = 0;
+  size_t acknowledgePos_ = 0;
   uint64_t acknowledgedMessages_ = 0;
-  std::string checkpointStateToCommit_;
-  std::unordered_map<std::string, TopicPartitionOffset> checkpointAckOffsets_;
+
+  struct PendingCheckpoint {
+    std::string record;
+    uint64_t acknowledgeThrough;
+  };
+  std::map<int64_t, PendingCheckpoint> pendingCheckpoints_;
+  struct CheckpointMessage {
+    std::string partitionedTopic;
+    ::pulsar::MessageId messageId;
+  };
+  std::deque<CheckpointMessage> checkpointMessages_;
+  uint64_t checkpointAcknowledgedThrough_ = 0;
   std::vector<std::string> restoredCheckpointRecords_;
   std::unordered_map<std::string, TopicPartitionOffset> topicPartitionOffsets_;
 
   bool consumerCanbeCreated() const;
   void createConsumerForPartitions();
   void resetSplitState();
-  bool cumulativeAck() const;
   void completeBlockingFuture();
   std::optional<RowVectorPtr> blockOnReceiveTimeout(
       velox::ContinueFuture& future);

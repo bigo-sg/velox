@@ -273,11 +273,20 @@ void PulsarConsumer::acknowledge(
       messageId.has_value(),
       "Cannot acknowledge Pulsar message for partitioned topic {} without message id.",
       topicPartitionOffset.partitionedTopic);
-  auto& consumer =
-      consumerForPartitionedTopic(topicPartitionOffset.partitionedTopic);
+  acknowledge(topicPartitionOffset.partitionedTopic, *messageId, cumulative);
+}
+
+void PulsarConsumer::acknowledge(
+    const std::string& partitionedTopic,
+    const ::pulsar::MessageId& messageId,
+    bool cumulative) {
+  if (closed_.load()) {
+    return;
+  }
+  auto& consumer = consumerForPartitionedTopic(partitionedTopic);
   const auto result = cumulative
-      ? consumer.consumer.acknowledgeCumulative(messageId.value())
-      : consumer.consumer.acknowledge(messageId.value());
+      ? consumer.consumer.acknowledgeCumulative(messageId)
+      : consumer.consumer.acknowledge(messageId);
   if (closed_.load() &&
       (result == ::pulsar::ResultAlreadyClosed ||
        result == ::pulsar::ResultInterrupted)) {
