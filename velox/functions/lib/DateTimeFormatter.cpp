@@ -1582,6 +1582,12 @@ int32_t DateTimeFormatter::format(
 
 Expected<DateTimeResult> DateTimeFormatter::parse(
     const std::string_view& input) const {
+  return parse(input, false);
+}
+
+Expected<DateTimeResult> DateTimeFormatter::parse(
+    const std::string_view& input,
+    bool ignoreTrailingText) const {
   Date date;
   const char* cur = input.data();
   const char* end = cur + input.size();
@@ -1614,7 +1620,7 @@ Expected<DateTimeResult> DateTimeFormatter::parse(
   }
 
   // Ensure all input was consumed if type_ is not simple datetime formatter.
-  if (type_ != DateTimeFormatterType::LENIENT_SIMPLE &&
+  if (!ignoreTrailingText && type_ != DateTimeFormatterType::LENIENT_SIMPLE &&
       type_ != DateTimeFormatterType::STRICT_SIMPLE && cur < end) {
     return parseFail(input, cur, end);
   }

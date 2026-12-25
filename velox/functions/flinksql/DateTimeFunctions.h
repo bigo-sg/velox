@@ -366,8 +366,9 @@ inline bool extractFields(
         return false;
     }
   }
-  // All tokens consumed successfully.
-  return cur == end || std::isspace(static_cast<unsigned char>(*cur));
+  // All tokens consumed successfully; SimpleDateFormat.parse(String) ignores
+  // the text left after the pattern.
+  return true;
 }
 
 // Computes the wall-clock epoch seconds from raw field values using
@@ -423,15 +424,11 @@ inline folly::Expected<DateTimeResult, Status> parseLenient(
     return result;
   }
 
-  // 2. Trailing-text tolerance: try longest whitespace-delimited prefix.
-  for (size_t end = input.size(); end > 0; --end) {
-    if (end < input.size() &&
-        std::isspace(static_cast<unsigned char>(input[end]))) {
-      auto prefixResult = formatter->parse(input.substr(0, end));
-      if (!prefixResult.hasError()) {
-        return prefixResult;
-      }
-    }
+  // 2. Trailing-text tolerance: SimpleDateFormat.parse(String) stops at the
+  // end of the pattern and ignores the text left in the string.
+  auto prefix = formatter->parse(input, /*ignoreTrailingText=*/true);
+  if (!prefix.hasError()) {
+    return prefix;
   }
 
   // 3. Calendar leniency: extract raw fields and apply carry rules.
@@ -439,15 +436,6 @@ inline folly::Expected<DateTimeResult, Status> parseLenient(
   if (extractFields(*formatter, input, date)) {
     const int64_t seconds = lenientEpochSeconds(date);
     return DateTimeResult{Timestamp(seconds, 0), nullptr};
-  }
-
-  // 4. SimpleDateFormat.parse(String) ignores the text left after the
-  // pattern: try the longest prefix that parses.
-  for (size_t end = input.size() - 1; !input.empty() && end > 0; --end) {
-    auto prefixResult = formatter->parse(input.substr(0, end));
-    if (!prefixResult.hasError()) {
-      return prefixResult;
-    }
   }
 
   // Nothing worked — return the original error.

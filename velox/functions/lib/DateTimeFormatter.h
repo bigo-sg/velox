@@ -209,6 +209,13 @@ class DateTimeFormatter {
   // Returns Unexpected with UserError status if parsing failed.
   Expected<DateTimeResult> parse(const std::string_view& input) const;
 
+  /// `ignoreTrailingText` makes the parse stop once the pattern is consumed,
+  /// like SimpleDateFormat.parse(String) does, instead of failing on the text
+  /// left in the input.
+  Expected<DateTimeResult> parse(
+      const std::string_view& input,
+      bool ignoreTrailingText) const;
+
   /// Returns max size of the formatted string. Can be used to preallocate
   /// memory before calling format() to avoid extra copy.
   uint32_t maxResultSize(const tz::TimeZone* timezone) const;

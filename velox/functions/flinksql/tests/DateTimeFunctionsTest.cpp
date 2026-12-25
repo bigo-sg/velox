@@ -170,6 +170,17 @@ TEST_F(DateTimeFunctionsTest, unixTimestampDefaultFormat) {
   EXPECT_EQ(1789092000, unixTimestamp("2026-09-11 10:00:00abc"));
 }
 
+TEST_F(DateTimeFunctionsTest, unixTimestampTextAfterPattern) {
+  setSessionTimezone("UTC");
+  // SimpleDateFormat.parse ignores the text after the pattern and keeps its
+  // lenient calendar: February 30 rolls over to March 1.
+  EXPECT_EQ(1709251200, unixTimestamp("2024-02-30 00:00:00suffix"));
+  // A long text after the pattern is not parsed once per character.
+  EXPECT_EQ(
+      1704067200,
+      unixTimestamp("2024-01-01 00:00:00" + std::string(16 * 1024, 'x')));
+}
+
 TEST_F(DateTimeFunctionsTest, unixTimestampCustomFormat) {
   setSessionTimezone("Asia/Shanghai");
   EXPECT_EQ(1789056000, unixTimestamp("2026-09-11", "yyyy-MM-dd"));
