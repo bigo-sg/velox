@@ -19,27 +19,13 @@
 #include <folly/String.h>
 #include <folly/json.h>
 #include <cstring>
+#include <iterator>
 
 #include "velox/buffer/Buffer.h"
 #include "velox/common/base/Exceptions.h"
 
 namespace facebook::velox::connector::format {
 namespace {
-
-struct StreamHugeIntDeserializer : StreamJSONDeserializer {
-  bool deserialize(
-      JSONValue& e,
-      size_t index,
-      VectorPtr& vec,
-      ParseError& error) override {
-    int64_t value;
-    if (!detail::takeFieldValue(e.get_int64(), e, value, error)) {
-      return false;
-    }
-    vec->asFlatVector<int128_t>()->set(index, static_cast<int128_t>(value));
-    return true;
-  }
-};
 
 std::string logPreview(std::string_view text) {
   constexpr size_t kMaxPreviewBytes = 256;
@@ -48,6 +34,40 @@ std::string logPreview(std::string_view text) {
     preview.append("...");
   }
   return preview;
+}
+
+bool containsDecimal(const Type& type) {
+  if (type.isDecimal()) {
+    return true;
+  }
+  for (size_t i = 0; i < type.size(); ++i) {
+    if (containsDecimal(*type.childAt(i))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+std::string escapeUnescapedControls(std::string_view message) {
+  constexpr std::string_view kHexDigits = "0123456789abcdef";
+  std::string escapedMessage;
+  escapedMessage.reserve(message.size());
+  bool inString = false;
+  bool escaped = false;
+  for (const unsigned char byte : message) {
+    if (inString && !escaped && byte < 0x20) {
+      const char escape[] = {
+          '\\', 'u', '0', '0', kHexDigits[byte >> 4], kHexDigits[byte & 0xf]};
+      escapedMessage.append(escape, sizeof(escape));
+      continue;
+    }
+    escapedMessage.push_back(byte);
+    if (!escaped && byte == '"') {
+      inString = !inString;
+    }
+    escaped = inString && !escaped && byte == '\\';
+  }
+  return escapedMessage;
 }
 
 void appendJsonString(std::string_view text, std::string& out) {
@@ -62,9 +82,93 @@ void appendJsonString(std::string_view text, std::string& out) {
   out.push_back('"');
 }
 
-bool appendJsonValue(JSONValue& value, std::string& out, ParseError& error);
+bool appendBigDecimal(std::string_view text, std::string& out) {
+  const bool negative = text.front() == '-';
+  if (negative) {
+    text.remove_prefix(1);
+  }
 
-bool appendJsonObject(JSONValue& value, std::string& out, ParseError& error) {
+  const auto exponentStart = text.find_first_of("eE");
+  int32_t exponent = 0;
+  if (exponentStart != std::string_view::npos) {
+    auto exponentText = text.substr(exponentStart + 1);
+    if (exponentText.front() == '+') {
+      exponentText.remove_prefix(1);
+    }
+    const auto end = exponentText.data() + exponentText.size();
+    if (std::from_chars(exponentText.data(), end, exponent).ec != std::errc{}) {
+      return false;
+    }
+    text = text.substr(0, exponentStart);
+  }
+
+  const auto decimalPoint = text.find('.');
+  std::string digits(text.substr(0, decimalPoint));
+  int64_t scale = -static_cast<int64_t>(exponent);
+  if (decimalPoint != std::string_view::npos) {
+    const auto fraction = text.substr(decimalPoint + 1);
+    scale += static_cast<int64_t>(fraction.size());
+    digits.append(fraction);
+  }
+  using ScaleLimits = std::numeric_limits<int32_t>;
+  if (scale < ScaleLimits::min() || scale > ScaleLimits::max()) {
+    return false;
+  }
+
+  // Jackson strips trailing zeros before calling BigDecimal.toString().
+  const auto first = digits.find_first_not_of('0');
+  if (first == std::string::npos) {
+    out.push_back('0');
+    return true;
+  }
+  const auto last = digits.find_last_not_of('0');
+  scale -= static_cast<int64_t>(digits.size() - last - 1);
+  if (scale < ScaleLimits::min()) {
+    return false;
+  }
+  const auto coefficient =
+      std::string_view(digits).substr(first, last - first + 1);
+  const auto wholeDigits = static_cast<int64_t>(coefficient.size()) - scale;
+
+  if (negative) {
+    out.push_back('-');
+  }
+  // BigDecimal uses plain notation for nonnegative scales when the adjusted
+  // exponent is at least -6.
+  if (scale >= 0 && wholeDigits >= -5) {
+    if (wholeDigits <= 0) {
+      out.append("0.");
+      out.append(-wholeDigits, '0');
+      out.append(coefficient);
+    } else {
+      out.append(coefficient.substr(0, wholeDigits));
+      if (scale != 0) {
+        out.push_back('.');
+        out.append(coefficient.substr(wholeDigits));
+      }
+    }
+  } else {
+    out.push_back(coefficient.front());
+    if (coefficient.size() > 1) {
+      out.push_back('.');
+      out.append(coefficient.substr(1));
+    }
+    fmt::format_to(std::back_inserter(out), "E{:+}", wholeDigits - 1);
+  }
+  return true;
+}
+
+bool appendJsonValue(
+    JSONValue& value,
+    std::string& out,
+    ParseError& error,
+    bool& decimalOutOfRange);
+
+bool appendJsonObject(
+    JSONValue& value,
+    std::string& out,
+    ParseError& error,
+    bool& decimalOutOfRange) {
   JSONRow object;
   if (!detail::take(value.get_object(), object, error)) {
     return false;
@@ -119,7 +223,7 @@ bool appendJsonObject(JSONValue& value, std::string& out, ParseError& error) {
     const auto begin = out.size();
     appendJsonString(key, out);
     out.push_back(':');
-    if (!appendJsonValue(child, out, error)) {
+    if (!appendJsonValue(child, out, error, decimalOutOfRange)) {
       return false;
     }
     if (index == fields.size()) {
@@ -148,7 +252,11 @@ bool appendJsonObject(JSONValue& value, std::string& out, ParseError& error) {
   return true;
 }
 
-bool appendJsonArray(JSONValue& value, std::string& out, ParseError& error) {
+bool appendJsonArray(
+    JSONValue& value,
+    std::string& out,
+    ParseError& error,
+    bool& decimalOutOfRange) {
   JSONArray array;
   if (!detail::take(value.get_array(), array, error)) {
     return false;
@@ -162,7 +270,7 @@ bool appendJsonArray(JSONValue& value, std::string& out, ParseError& error) {
     first = false;
     JSONValue child;
     if (!detail::take(std::move(element), child, error) ||
-        !appendJsonValue(child, out, error)) {
+        !appendJsonValue(child, out, error, decimalOutOfRange)) {
       return false;
     }
   }
@@ -170,7 +278,11 @@ bool appendJsonArray(JSONValue& value, std::string& out, ParseError& error) {
   return true;
 }
 
-bool appendJsonValue(JSONValue& value, std::string& out, ParseError& error) {
+bool appendJsonValue(
+    JSONValue& value,
+    std::string& out,
+    ParseError& error,
+    bool& decimalOutOfRange) {
   if (value.current_depth() >=
       static_cast<int32_t>(simdjson::DEFAULT_MAX_DEPTH)) {
     return error.fail(simdjson::DEPTH_ERROR);
@@ -182,9 +294,9 @@ bool appendJsonValue(JSONValue& value, std::string& out, ParseError& error) {
   }
   switch (type) {
     case JsonType::object:
-      return appendJsonObject(value, out, error);
+      return appendJsonObject(value, out, error, decimalOutOfRange);
     case JsonType::array:
-      return appendJsonArray(value, out, error);
+      return appendJsonArray(value, out, error, decimalOutOfRange);
     case JsonType::string: {
       std::string_view text;
       if (!detail::take(value.get_string(), text, error)) {
@@ -206,11 +318,13 @@ bool appendJsonValue(JSONValue& value, std::string& out, ParseError& error) {
             !functions::flinksql::castStringToFloatingPoint(text, number)) {
           return error.failConversion(simdjson::NUMBER_OUT_OF_RANGE);
         }
-        const auto numberText = functions::flinksql::javaDoubleToString(number);
-        if (std::isfinite(number)) {
-          out.append(numberText);
+        if (!std::isfinite(number)) {
+          appendJsonString(
+              functions::flinksql::javaDoubleToString(number), out);
+        } else if (error.useBigDecimalForFloats) {
+          decimalOutOfRange |= !appendBigDecimal(text, out);
         } else {
-          appendJsonString(numberText, out);
+          out.append(functions::flinksql::javaDoubleToString(number));
         }
       }
       return true;
@@ -244,8 +358,13 @@ bool detail::writeJsonContainer(
     ParseError& error) {
   auto& text = error.containerText;
   text.clear();
-  if (!appendJsonValue(value, text, error)) {
+  bool decimalOutOfRange = false;
+  if (!appendJsonValue(value, text, error, decimalOutOfRange)) {
     return false;
+  }
+  // Finish validating the container before allowing ignore mode to null it.
+  if (decimalOutOfRange) {
+    return error.failConversion(simdjson::NUMBER_OUT_OF_RANGE);
   }
   error.writeString(vector, index, StringView(text));
   return true;
@@ -307,6 +426,21 @@ const std::shared_ptr<StreamJSONDeserializer> StreamJSONDeserializer::create(
   }
 }
 
+StreamJSONRecordDeserializer::StreamJSONRecordDeserializer(
+    const RowTypePtr& outputType,
+    memory::MemoryPool* memoryPool,
+    bool ignoreParseErrors)
+    : RecordDeserializer(outputType, memoryPool, ignoreParseErrors),
+      deserializer_(std::static_pointer_cast<StreamRowDeserializer>(
+          StreamJSONDeserializer::create(outputType))),
+      parser_(std::make_shared<simdjson::ondemand::parser>()),
+      parseError_(ignoreParseErrors, containsDecimal(*outputType)) {
+  VELOX_CHECK_NOT_NULL(
+      deserializer_,
+      "Stream JSON deserializer expects ROW output type, got {}",
+      outputType->toString());
+}
+
 void StreamJSONRecordDeserializer::ensureJsonBuffer(size_t messageSize) {
   const size_t needed = messageSize + simdjson::SIMDJSON_PADDING;
   if (!jsonBuffer_) {
@@ -318,10 +452,24 @@ void StreamJSONRecordDeserializer::ensureJsonBuffer(size_t messageSize) {
   }
 }
 
+simdjson::padded_string_view StreamJSONRecordDeserializer::prepareJsonBuffer(
+    std::string_view message) {
+  ensureJsonBuffer(message.size());
+  char* data = jsonBuffer_->asMutable<char>();
+  memcpy(data, message.data(), message.size());
+  memset(data + message.size(), 0, simdjson::SIMDJSON_PADDING);
+  return simdjson::padded_string_view(
+      data, message.size(), jsonBuffer_->size());
+}
+
 bool StreamJSONRecordDeserializer::deserialize(
     const std::string& message,
     const size_t index,
     VectorPtr& vec) {
+  if (message.empty()) {
+    return false;
+  }
+
   // Throw only after ondemand objects are gone.
   const bool ok = deserializeImpl(message, index, vec);
   if (!ok && !ignoreParseErrors_) {
@@ -335,18 +483,15 @@ bool StreamJSONRecordDeserializer::deserializeImpl(
     const size_t index,
     VectorPtr& vec) {
   parseError_.clear();
-  ensureJsonBuffer(message.size());
-  char* data = jsonBuffer_->asMutable<char>();
-  if (!message.empty()) {
-    memcpy(data, message.data(), message.size());
-  }
-  memset(data + message.size(), 0, simdjson::SIMDJSON_PADDING);
-  const simdjson::padded_string_view jsonPadded(
-      data, message.size(), message.size() + simdjson::SIMDJSON_PADDING);
 
   {
     simdjson::ondemand::document doc;
-    auto ec = parser_->iterate(jsonPadded).get(doc);
+    auto ec = parser_->iterate(prepareJsonBuffer(message)).get(doc);
+    if (FOLLY_UNLIKELY(ec == simdjson::UNESCAPED_CHARS)) {
+      // Flink's Jackson parser allows raw control bytes inside strings.
+      const auto escaped = escapeUnescapedControls(message);
+      ec = parser_->iterate(prepareJsonBuffer(escaped)).get(doc);
+    }
     if (FOLLY_UNLIKELY(ec != simdjson::SUCCESS)) {
       parseError_.fail(ec);
     } else {

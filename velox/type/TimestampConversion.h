@@ -223,6 +223,13 @@ enum class TimestampParseMode {
 Expected<Timestamp>
 fromTimestampString(const char* buf, size_t len, TimestampParseMode parseMode);
 
+/// Parses a timezone-free timestamp with the specified fractional precision.
+Expected<Timestamp> fromTimestampString(
+    const char* buf,
+    size_t len,
+    TimestampParseMode parseMode,
+    TimestampPrecision precision);
+
 inline Expected<Timestamp> fromTimestampString(
     const StringView& str,
     TimestampParseMode parseMode) {

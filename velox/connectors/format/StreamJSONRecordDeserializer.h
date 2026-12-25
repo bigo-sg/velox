@@ -42,18 +42,20 @@ using JSONValue = simdjson::ondemand::value;
 using JSONRow = simdjson::ondemand::object;
 using JSONArray = simdjson::ondemand::array;
 
-struct StreamJSONDeserializer;
-
 /// Lightweight parse error for the ondemand success path: store error_code
 /// only; materialize messages at the outer boundary after document destroy.
 /// When ignoreConversionErrors is set (via StreamJSONRecordDeserializer's
 /// ignoreParseErrors ctor flag), conversion failures can null a field instead
 /// of failing the record; syntax errors still fail the whole record.
 struct ParseError {
-  explicit ParseError(bool ignoreConversionErrors = false)
-      : ignoreConversionErrors(ignoreConversionErrors) {}
+  explicit ParseError(
+      bool ignoreConversionErrors = false,
+      bool useBigDecimalForFloats = false)
+      : ignoreConversionErrors(ignoreConversionErrors),
+        useBigDecimalForFloats(useBigDecimalForFloats) {}
 
   const bool ignoreConversionErrors{false};
+  const bool useBigDecimalForFloats{false};
   simdjson::error_code ec{simdjson::SUCCESS};
   bool failed{false};
   bool conversionFailure{false};
@@ -181,6 +183,24 @@ struct ParseError {
   }
 };
 
+/// Typed JSON field deserializers for simdjson ondemand.
+/// Must not throw while an ondemand document/value/iterator is live; failures
+/// return false and fill ParseError. The record deserializer throws only after
+/// ondemand objects are destroyed.
+struct StreamJSONDeserializer {
+ public:
+  virtual ~StreamJSONDeserializer() = default;
+
+  static const std::shared_ptr<StreamJSONDeserializer> create(
+      const TypePtr& type);
+
+  virtual bool deserialize(
+      JSONValue& e,
+      size_t index,
+      VectorPtr& vec,
+      ParseError& error) = 0;
+};
+
 namespace detail {
 
 template <typename T>
@@ -251,76 +271,46 @@ readJsonNumber(JSONValue& value, std::string_view& text, ParseError& error) {
   return remaining.empty() || error.fail(simdjson::NUMBER_ERROR);
 }
 
-// The caller has already validated the JSON number grammar.
-inline bool parseJsonBigInt(std::string_view text, int64_t& out) {
-  const bool negative = text.front() == '-';
-  if (negative) {
-    text.remove_prefix(1);
-  }
-  const auto exponentStart = text.find_first_of("eE");
-  const auto significand = text.substr(0, exponentStart);
-  const auto firstNonZero = significand.find_first_not_of("0.");
-  if (firstNonZero == std::string_view::npos) {
-    out = 0;
-    return true;
-  }
-
-  int64_t exponent = 0;
-  if (exponentStart != std::string_view::npos) {
-    auto exponentText = text.substr(exponentStart + 1);
-    if (exponentText.front() == '+') {
-      exponentText.remove_prefix(1);
-    }
-    const auto result = std::from_chars(
-        exponentText.data(),
-        exponentText.data() + exponentText.size(),
-        exponent);
-    if (result.ec == std::errc::result_out_of_range) {
-      out = 0;
-      return exponentText.front() == '-';
-    }
-  }
-
-  const auto decimalPoint = significand.find('.');
-  const int64_t wholeSize = significand.substr(0, decimalPoint).size();
-  const int64_t leadingZeros = firstNonZero - (decimalPoint < firstNonZero);
-  const auto wholeDigits = wholeSize - leadingZeros;
-  // Check the exponent before shifting the decimal point. Accumulate at most
-  // the 19 significant integer digits that can fit in a BIGINT.
-  using Limits = std::numeric_limits<int64_t>;
-  if (exponent <= -wholeDigits) {
-    out = 0;
-    return true;
-  }
-  if (exponent > Limits::digits10 + 1 - wholeDigits) {
+inline bool narrowJsonDoubleToBigInt(double number, int64_t& out) {
+  // Jackson converts floating-point tokens through double. Long.MAX_VALUE
+  // rounds to 2^63 as a double, which Java's narrowing conversion saturates.
+  // Handle that endpoint explicitly before casting in C++.
+  constexpr double kUpperBound = 0x1p63;
+  if (!std::isfinite(number) || number < -kUpperBound || number > kUpperBound) {
     return false;
   }
-  const auto integerDigits = wholeDigits + exponent;
-  auto position = firstNonZero;
-  int128_t integral = 0;
-  for (int64_t i = 0; i < integerDigits; ++i, ++position) {
-    if (position == decimalPoint) {
-      ++position;
-    }
-    integral = integral * 10 +
-        (position < significand.size() ? significand[position] - '0' : 0);
-  }
-  if (negative) {
-    integral = -integral;
-  }
-  if (integral < Limits::min() || integral > Limits::max()) {
-    return false;
-  }
-  // Check the original value at either boundary before discarding fractions.
-  if (integral == Limits::min() || integral == Limits::max()) {
-    const auto lastNonZero = significand.find_last_not_of("0.");
-    const int64_t lastDigit = lastNonZero - (decimalPoint < lastNonZero);
-    if (lastDigit >= leadingZeros + integerDigits) {
-      return false;
-    }
-  }
-  out = static_cast<int64_t>(integral);
+  out = number == kUpperBound ? std::numeric_limits<int64_t>::max()
+                              : static_cast<int64_t>(number);
   return true;
+}
+
+inline bool readJsonBigInt(JSONValue& value, int64_t& out, ParseError& error) {
+  // The caller tried the signed integer getter. A native number parse can
+  // validate the token and round a float to double in a single pass.
+  simdjson::ondemand::number number;
+  if (value.get_number().get(number) == simdjson::SUCCESS) {
+    if (number.is_int64()) {
+      out = number.get_int64();
+      return true;
+    }
+    return (number.is_double() &&
+            narrowJsonDoubleToBigInt(number.get_double(), out)) ||
+        error.failConversion(simdjson::NUMBER_OUT_OF_RANGE);
+  }
+
+  // Keep syntax errors distinct from valid numbers outside the target range.
+  std::string_view text;
+  if (!readJsonNumber(value, text, error)) {
+    return false;
+  }
+  if (text.find_first_of(".eE") == std::string_view::npos) {
+    return functions::flinksql::castStringToInteger(text, out) ||
+        error.failConversion(simdjson::NUMBER_OUT_OF_RANGE);
+  }
+  double floatingPoint;
+  return (functions::flinksql::castStringToFloatingPoint(text, floatingPoint) &&
+          narrowJsonDoubleToBigInt(floatingPoint, out)) ||
+      error.failConversion(simdjson::NUMBER_OUT_OF_RANGE);
 }
 
 inline bool validateSkippedValue(JSONValue& value, ParseError& error) {
@@ -513,34 +503,36 @@ FOLLY_NOINLINE bool writeNumberFallback(
   }
   if constexpr (std::is_integral_v<T> && !std::is_same_v<T, bool>) {
     if (type == simdjson::ondemand::json_type::number) {
-      std::string_view text;
-      if (!readJsonNumber(value, text, error)) {
-        return false;
-      }
       T converted;
-      if constexpr (std::is_same_v<T, int8_t> || std::is_same_v<T, int16_t>) {
-        // Flink parses TINYINT and SMALLINT from the literal text.
-        if (!functions::flinksql::castStringToInteger(text, converted)) {
-          return error.failConversionFmt(
-              "Invalid or out of range JSON integer '{}'", text);
-        }
-      } else if constexpr (std::is_same_v<T, int64_t>) {
-        if (!parseJsonBigInt(text, converted)) {
-          return error.failConversion(simdjson::NUMBER_OUT_OF_RANGE);
+      if constexpr (std::is_same_v<T, int64_t>) {
+        if (!readJsonBigInt(value, converted, error)) {
+          return false;
         }
       } else {
-        // Flink truncates fractional values toward zero for INTEGER.
-        double number;
-        if (!functions::flinksql::castStringToFloatingPoint(text, number) ||
-            !std::isfinite(number)) {
-          return error.failConversion(simdjson::NUMBER_OUT_OF_RANGE);
+        std::string_view text;
+        if (!readJsonNumber(value, text, error)) {
+          return false;
         }
-        if (number > static_cast<double>(std::numeric_limits<T>::max()) ||
-            number < static_cast<double>(std::numeric_limits<T>::min())) {
-          return error.failConversionFmt(
-              "JSON number {} is out of range", number);
+        if constexpr (std::is_same_v<T, int8_t> || std::is_same_v<T, int16_t>) {
+          // Flink parses TINYINT and SMALLINT from the literal text.
+          if (!functions::flinksql::castStringToInteger(text, converted)) {
+            return error.failConversionFmt(
+                "Invalid or out of range JSON integer '{}'", text);
+          }
+        } else {
+          // Flink truncates fractional values toward zero for INTEGER.
+          double number;
+          if (!functions::flinksql::castStringToFloatingPoint(text, number) ||
+              !std::isfinite(number)) {
+            return error.failConversion(simdjson::NUMBER_OUT_OF_RANGE);
+          }
+          if (number > static_cast<double>(std::numeric_limits<T>::max()) ||
+              number < static_cast<double>(std::numeric_limits<T>::min())) {
+            return error.failConversionFmt(
+                "JSON number {} is out of range", number);
+          }
+          converted = static_cast<T>(number);
         }
-        converted = static_cast<T>(number);
       }
       vec->asFlatVector<T>()->set(index, converted);
       return true;
@@ -671,28 +663,6 @@ FOLLY_ALWAYS_INLINE bool writeScalar(
   return error.fail("Unsupported scalar JSON dispatch");
 }
 
-} // namespace detail
-
-/// Typed JSON field deserializers for simdjson ondemand.
-/// Must not throw while an ondemand document/value/iterator is live; failures
-/// return false and fill ParseError. The record deserializer throws only after
-/// ondemand objects are destroyed.
-struct StreamJSONDeserializer {
- public:
-  virtual ~StreamJSONDeserializer() = default;
-
-  static const std::shared_ptr<StreamJSONDeserializer> create(
-      const TypePtr& type);
-
-  virtual bool deserialize(
-      JSONValue& e,
-      size_t index,
-      VectorPtr& vec,
-      ParseError& error) = 0;
-};
-
-namespace detail {
-
 FOLLY_ALWAYS_INLINE bool writeValue(
     FieldDispatch dispatch,
     JSONValue& e,
@@ -751,7 +721,10 @@ struct StreamTimestampDeserializer : public StreamJSONDeserializer {
       return false;
     }
     const auto result = util::fromTimestampString(
-        s.data(), s.size(), util::TimestampParseMode::kLegacyCast);
+        s.data(),
+        s.size(),
+        util::TimestampParseMode::kLegacyCast,
+        TimestampPrecision::kNanoseconds);
     if (!result.hasValue()) {
       return error.failConversionFmt(
           "error while parse timestamp: {}", result.error().message());
@@ -798,13 +771,15 @@ struct StreamRowDeserializer : public StreamJSONDeserializer {
       return false;
     }
     std::fill(seen_.begin(), seen_.end(), 0);
+    size_t converted = 0;
     for (auto field : row) {
       std::string_view key;
       VELOX_SJ_ASSIGN(key, field.unescaped_key(true), error);
       JSONValue v;
       VELOX_SJ_ASSIGN(v, field.value(), error);
       size_t i = 0;
-      if (!findField(key, i)) {
+      // Flink counts projected field occurrences, including duplicates.
+      if (converted == fieldNames_.size() || !findField(key, i)) {
         if (FOLLY_UNLIKELY(!detail::validateSkippedValue(v, error))) {
           return false;
         }
@@ -820,6 +795,7 @@ struct StreamRowDeserializer : public StreamJSONDeserializer {
               error)) {
         return false;
       }
+      ++converted;
     }
     for (size_t i = 0; i < seen_.size(); ++i) {
       if (!seen_[i]) {
@@ -869,6 +845,21 @@ struct StreamNumberDeserializer : StreamJSONDeserializer {
       VectorPtr& vec,
       ParseError& error) override {
     return detail::writeNumber<T>(e, index, vec, error);
+  }
+};
+
+struct StreamHugeIntDeserializer : StreamJSONDeserializer {
+  bool deserialize(
+      JSONValue& e,
+      size_t index,
+      VectorPtr& vec,
+      ParseError& error) override {
+    int64_t value;
+    if (!detail::takeFieldValue(e.get_int64(), e, value, error)) {
+      return false;
+    }
+    vec->asFlatVector<int128_t>()->set(index, static_cast<int128_t>(value));
+    return true;
   }
 };
 
@@ -1280,24 +1271,14 @@ struct StreamMapDeserializer : StreamJSONDeserializer {
 
 /// JSON record deserializer using simdjson ondemand. Parse failures throw only
 /// after ondemand objects are destroyed, unless ignoreParseErrors is set.
-/// Rejects trailing JSON after the root value. Uses Flink SQL cast rules for
-/// string forms of numbers, dates, and decimals.
+/// Skips zero-length messages and rejects trailing JSON after the root value.
+/// Uses Flink SQL cast rules for string forms of numbers, dates, and decimals.
 class StreamJSONRecordDeserializer : public RecordDeserializer {
  public:
   StreamJSONRecordDeserializer(
       const RowTypePtr& outputType,
       memory::MemoryPool* memoryPool,
-      bool ignoreParseErrors = false)
-      : RecordDeserializer(outputType, memoryPool, ignoreParseErrors),
-        deserializer_(std::static_pointer_cast<StreamRowDeserializer>(
-            StreamJSONDeserializer::create(outputType))),
-        parser_(std::make_shared<simdjson::ondemand::parser>()),
-        parseError_(ignoreParseErrors) {
-    VELOX_CHECK_NOT_NULL(
-        deserializer_,
-        "Stream JSON deserializer expects ROW output type, got {}",
-        outputType->toString());
-  }
+      bool ignoreParseErrors = false);
 
   // Keep base 4-arg deserialize visible; otherwise the 3-arg override hides it
   // for calls on the concrete StreamJSONRecordDeserializer type.
@@ -1313,6 +1294,8 @@ class StreamJSONRecordDeserializer : public RecordDeserializer {
   deserializeImpl(const std::string& message, size_t index, VectorPtr& vec);
 
   void ensureJsonBuffer(size_t messageSize);
+
+  simdjson::padded_string_view prepareJsonBuffer(std::string_view message);
 
   std::shared_ptr<StreamRowDeserializer> deserializer_;
   std::shared_ptr<simdjson::ondemand::parser> parser_;
