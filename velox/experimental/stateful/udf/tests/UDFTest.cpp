@@ -134,6 +134,12 @@ TEST_F(UDFTest, extractSubSecondFields) {
   EXPECT_EQ(-877, extractField("millisecond", preEpoch).value());
   EXPECT_EQ(-876544, extractField("microsecond", preEpoch).value());
   EXPECT_EQ(-876543211, extractField("nanosecond", preEpoch).value());
+
+  // The timestamp of the smallest millisecond value: the sum of the epoch
+  // milliseconds does not fit an int64.
+  auto smallest = Timestamp::fromMillis(std::numeric_limits<int64_t>::min());
+  EXPECT_EQ(-808, extractField("millisecond", smallest).value());
+  EXPECT_EQ(-808000000, extractField("nanosecond", smallest).value());
 }
 
 TEST_F(UDFTest, extractLtzUsesSessionTimezone) {

@@ -243,6 +243,22 @@ TEST_F(TimestampCastFunctionsTest, FixedOffsetWithMinutesIsKept) {
       toString(Timestamp(0, 0), FLINK_TIMESTAMP_LTZ(3)));
 }
 
+TEST_F(TimestampCastFunctionsTest, TruncateSmallestMillisecondTimestamp) {
+  // The whole seconds of this timestamp multiplied by 1000 do not fit an
+  // int64.
+  const auto smallest =
+      Timestamp::fromMillis(std::numeric_limits<int64_t>::min());
+  auto input = makeRowVector(
+      {makeFlatVector<Timestamp>({smallest}, FLINK_TIMESTAMP(9))});
+  auto result = evaluate("truncate_timestamp(c0, 3)", input);
+  EXPECT_EQ(smallest, result->asFlatVector<Timestamp>()->valueAt(0));
+  // Flink truncates the milliseconds toward zero.
+  result = evaluate("truncate_timestamp(c0, 0)", input);
+  EXPECT_EQ(
+      Timestamp(-9'223'372'036'854'775, 0),
+      result->asFlatVector<Timestamp>()->valueAt(0));
+}
+
 TEST_F(TimestampCastFunctionsTest, TruncateFollowsFlinksDigitRule) {
   // Flink keeps the fraction when the nanos printed without padding have at
   // most the target precision digits, however small the value is.

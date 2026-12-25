@@ -124,6 +124,11 @@ inline int64_t zeroLastDigits(int64_t value, int digits) {
   return value / divisor * divisor;
 }
 
+inline __int128 zeroLastDigits(__int128 value, int digits) {
+  const __int128 divisor = kPow10[digits];
+  return value / divisor * divisor;
+}
+
 inline Timestamp truncateLikeFlink(const Timestamp& timestamp, int precision) {
   const uint64_t nanos = timestamp.getNanos();
   if (std::to_string(nanos).size() <= precision) {
@@ -134,13 +139,17 @@ inline Timestamp truncateLikeFlink(const Timestamp& timestamp, int precision) {
     return Timestamp(
         timestamp.getSeconds(),
         nanos - nanoOfMillisecond +
-            zeroLastDigits(nanoOfMillisecond, 9 - precision));
+            zeroLastDigits(
+                static_cast<int64_t>(nanoOfMillisecond), 9 - precision));
   }
-  const int64_t millis =
-      timestamp.getSeconds() * 1'000 + static_cast<int64_t>(nanos / 1'000'000);
+  // The widened sum keeps the timestamp of the smallest millisecond value.
+  const __int128 millis =
+      static_cast<__int128>(timestamp.getSeconds()) * 1'000 +
+      static_cast<int64_t>(nanos / 1'000'000);
   // fromMillis floors: before 1970 the remainder of a truncated split
   // would be negative and could not be handed to the nanos argument.
-  return Timestamp::fromMillis(zeroLastDigits(millis, 3 - precision));
+  return Timestamp::fromMillis(
+      static_cast<int64_t>(zeroLastDigits(millis, 3 - precision)));
 }
 
 } // namespace detail

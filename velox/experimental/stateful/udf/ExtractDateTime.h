@@ -57,9 +57,11 @@ struct ExtractFunctionImpl {
     const uint64_t nanos = value.getNanos();
     // Flink's EXTRACT of the sub-second fields starts from the signed
     // remainder of the epoch milliseconds, so they are negative before 1970.
-    const int64_t millisOfSecond =
-        (value.getSeconds() * 1'000 + static_cast<int64_t>(nanos / 1'000'000)) %
-        1'000;
+    // The widened sum keeps the timestamp of the smallest millisecond value.
+    const int64_t millisOfSecond = static_cast<int64_t>(
+        (static_cast<__int128>(value.getSeconds()) * 1'000 +
+         static_cast<int64_t>(nanos / 1'000'000)) %
+        1'000);
     time_t time = value.getSeconds();
     struct tm timeInfo;
     gmtime_r(&time, &timeInfo);
