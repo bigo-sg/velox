@@ -13,43 +13,241 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-#pragma once
-#include <cstdint>
 
+#pragma once
+
+#include <algorithm>
+#include <cstdint>
+#include <functional>
+#include <limits>
 #include <memory>
-#include "velox/exec/Driver.h"
+#include <optional>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
+#include <vector>
+
+#include "velox/exec/AggregateInfo.h"
 #include "velox/exec/Operator.h"
+#include "velox/experimental/stateful/EmptyOperator.h"
 #include "velox/experimental/stateful/InternalTimerService.h"
 #include "velox/experimental/stateful/KeySelector.h"
+#include "velox/experimental/stateful/ProcessingTimeScheduler.h"
 #include "velox/experimental/stateful/StatefulOperator.h"
+#include "velox/experimental/stateful/StatefulPlanNode.h"
 #include "velox/experimental/stateful/StreamElement.h"
 #include "velox/experimental/stateful/TimerHeapInternalTimer.h"
 #include "velox/experimental/stateful/Triggerable.h"
-#include "velox/experimental/stateful/window/SliceAssigner.h"
-#include "velox/experimental/stateful/window/WindowBuffer.h"
+#include "velox/experimental/stateful/TypeSerializer.h"
+#include "velox/experimental/stateful/state/Namespace.h"
+#include "velox/experimental/stateful/state/State.h"
+#include "velox/experimental/stateful/state/StateKeyHandle.h"
+#include "velox/experimental/stateful/state/TypedState.h"
+#include "velox/experimental/stateful/window/WindowNamespace.h"
+#include "velox/experimental/stateful/window/WindowSliceAssigner.h"
 
 namespace facebook::velox::stateful {
 
-/// This class is related to XXXWindowAggProcessor in Flink.
-/// Its work includes both WindowAggOperator and XXXWindowAggOperator.
+/// Processing-time scheduler handed to the framework's InternalTimerService.
+/// The service owns the pending processing-time timers (its heap, deduplicated
+/// by key, namespace and timestamp) and asks this scheduler to call it back at
+/// the next due time. Operator state is single-threaded on the task thread, so
+/// the callback must not run on a scheduler thread: registerTimer only arms
+/// the wake-up that asks Java to drain the task, and runDue() delivers the
+/// stored callback once the task thread runs (Flink defers processing-time
+/// callbacks into the task mailbox the same way).
+class TaskThreadProcessingTimeScheduler : public ProcessingTimeScheduler {
+ public:
+  explicit TaskThreadProcessingTimeScheduler(
+      std::function<void(int64_t)> wakeUp)
+      : wakeUp_(std::move(wakeUp)) {}
+
+  std::optional<std::string> registerTimer(
+      int64_t timestamp,
+      ProcessingTimerTask target) override {
+    task_ = std::move(target);
+    armedDueTs_ = timestamp;
+    wakeUp_(timestamp);
+    return std::nullopt;
+  }
+
+  void close() override {
+    task_.reset();
+    armedDueTs_ = std::numeric_limits<int64_t>::max();
+  }
+
+  /// Task thread only: delivers the stored callback when it is due. The
+  /// callback drains the service's due timers and registers the next head,
+  /// so this loops until the next pending wake-up is in the future.
+  void runDue(int64_t now) {
+    while (task_.has_value() && armedDueTs_ <= now) {
+      auto task = std::move(task_).value();
+      task_.reset();
+      armedDueTs_ = std::numeric_limits<int64_t>::max();
+      task();
+    }
+  }
+
+  int64_t armedDueTs() const {
+    return armedDueTs_;
+  }
+
+ private:
+  std::function<void(int64_t)> wakeUp_;
+  std::optional<ProcessingTimerTask> task_;
+  int64_t armedDueTs_ = std::numeric_limits<int64_t>::max();
+};
+
+/// The state key of a window timer, as the bytes the key serializer
+/// encodes it with. A key handle is valid only inside the batch it was
+/// probed in, and a window timer outlives its batch: the key leaves the
+/// batch serialized (the framework's rule for data that must outlive the
+/// batch) and is constructed again when the timer fires. Flink's timers
+/// hold a copy of the serialized key the same way.
+class SerializedStateKey {
+ public:
+  SerializedStateKey() = default;
+
+  explicit SerializedStateKey(std::string bytes)
+      : bytes_(std::move(bytes)), hash_(std::hash<std::string>{}(bytes_)) {}
+
+  uint64_t hash() const {
+    return hash_;
+  }
+
+  /// Equality of the key bytes.
+  bool equals(const SerializedStateKey& other) const {
+    return bytes_ == other.bytes_;
+  }
+
+  friend bool operator==(
+      const SerializedStateKey& a,
+      const SerializedStateKey& b) {
+    return a.equals(b);
+  }
+
+  friend bool operator!=(
+      const SerializedStateKey& a,
+      const SerializedStateKey& b) {
+    return !(a == b);
+  }
+
+  const std::string& bytes() const {
+    return bytes_;
+  }
+
+ private:
+  std::string bytes_;
+  uint64_t hash_{0};
+};
+
+/// Timer hashing for the serialized state key: the framework's
+/// HeapTimerHasher hashMixes (timestamp, key) and is written for
+/// uint64-convertible keys; this key hashes through its cached hash. The
+/// specialization lives with the operator, not the framework headers.
+template <typename N>
+struct HeapTimerHasher<SerializedStateKey, N> {
+  size_t operator()(
+      const TimerHeapInternalTimer<SerializedStateKey, N>& a) const {
+    return bits::hashMix(a.timestamp(), a.key().hash());
+  }
+};
+
+/// The plan-side operator of WindowAggregator. Besides standing in for the
+/// wrapped operator, it carries the operator's firing progress in the
+/// checkpoint records: the progress is not part of the keyed state, and a
+/// restore needs it to tell a window that already fired from the ones
+/// still pending, so that a late row does not bring a fired window back.
+/// A scale-down restore hands this operator the records of several former
+/// subtasks; the progress is a watermark, so the largest of them is the
+/// restored progress.
+class WindowAggPlanOperator : public EmptyOperator {
+ public:
+  WindowAggPlanOperator(
+      int32_t operatorId,
+      exec::DriverCtx* driverCtx,
+      const core::PlanNodePtr& node)
+      : EmptyOperator(operatorId, driverCtx, node) {}
+
+  /// The reader yields the progress to checkpoint; the writer applies the
+  /// restored progress once the records carry one.
+  void setProgressAccessors(
+      std::function<int64_t()> reader,
+      std::function<void(int64_t)> writer) {
+    progressReader_ = std::move(reader);
+    progressWriter_ = std::move(writer);
+  }
+
+  std::vector<std::string> snapshotState(int64_t /*checkpointId*/) override {
+    return {recordPrefix() + std::to_string(progressReader_())};
+  }
+
+  void restoreState(
+      const std::vector<std::string>& checkpointRecords) override {
+    std::optional<int64_t> progress;
+    const auto prefix = recordPrefix();
+    for (const auto& record : checkpointRecords) {
+      if (record.compare(0, prefix.size(), prefix) == 0) {
+        const int64_t value = std::stoll(record.substr(prefix.size()));
+        progress = progress ? std::max(*progress, value) : value;
+      }
+    }
+    if (progress.has_value()) {
+      progressWriter_(*progress);
+    }
+  }
+
+ private:
+  // The records of the task's checkpoint walk are broadcast to every
+  // operator: the plan node id picks this operator's own records out (one
+  // per former subtask on a scale-down restore), and a record without the
+  // keyed backend's envelope is skipped by the backend's routing.
+  std::string recordPrefix() const {
+    return "VS_WINDOW_PROGRESS:" + planNodeId() + ":";
+  }
+
+  std::function<int64_t()> progressReader_;
+  std::function<void(int64_t)> progressWriter_;
+};
+
+/// Streaming window TVF aggregation (TUMBLE) over the keyed state
+/// backend, the counterpart of Flink's WindowAggOperator with a TUMBLE
+/// window assigner. The grouping key row is the state key and the window
+/// end is the state namespace, as in Flink. A window that received data
+/// registers one timer per (key, window): event-time timers are
+/// dispatched by InternalTimerService::advanceWatermark to onEventTime(),
+/// processing-time timers to onProcessingTime() on the task thread. The
+/// timers are not persisted; completeRestore() re-registers them from the
+/// live state entries. The timer key outlives the batch that produced it,
+/// so it is the serialized state key.
 class WindowAggregator : public StatefulOperator,
-                         public Triggerable<int64_t, int64_t> {
+                         public Triggerable<SerializedStateKey, SliceEndNs> {
  public:
   WindowAggregator(
-      std::unique_ptr<exec::Operator> localAggregator,
-      std::unique_ptr<exec::Operator> globalAggregator,
-      std::vector<std::unique_ptr<StatefulOperator>> targets,
-      std::unique_ptr<KeySelector> keySelector,
-      std::unique_ptr<SliceAssigner> sliceAssigner,
-      const int64_t windowInterval,
-      const bool useDayLightSaving,
-      const bool isEventTime,
-      const int32_t windowStartIndex,
-      const int32_t windowEndIndex);
+      std::vector<StatefulOperatorPtr> targets,
+      std::shared_ptr<const StreamWindowAggregationNode> node,
+      exec::DriverCtx* driverCtx);
+
+  /// Closes the operator. close() is not guaranteed to run before the
+  /// operator is destroyed (a failed task is destroyed without it), and
+  /// the keyed state reaches into this operator's members, so the backend
+  /// must be closed here as well (see StatefulOperator).
+  ~WindowAggregator() override;
 
   void initialize() override;
 
-  void initializeState() override;
+  /// Builds the keyed state backend from the plan's StateKeySpec and
+  /// registers the aggregating state on it; the task then restores into
+  /// that state before completeRestore().
+  void initializeStateBackend(StateBackend* stateBackend) override;
+
+  /// End of the restore walk: the backend is running and every restored
+  /// entry is in place, so the window timers - which are not persisted -
+  /// are re-registered from the live entries here. The task calls this
+  /// with or without a checkpoint, so a fresh and a restored operator
+  /// take the same path.
+  void completeRestore() override;
 
   void addInput(StreamElementPtr input) override;
 
@@ -61,48 +259,187 @@ class WindowAggregator : public StatefulOperator,
     return "WindowAggregator";
   }
 
-  void processWatermark(int64_t timestamp) override {
-    // processWatermarkInternal(timestamp);
+  /// Fires all windows whose dueTs <= watermark, then propagates the
+  /// watermark downstream. Fire precedes propagation (Flink semantics).
+  void processWatermark(int64_t timestamp) override;
+
+  /// Event-time timer dispatch: one due (key, window) timer from the
+  /// InternalTimerService's event-time queue (drained by advanceWatermark).
+  void onEventTime(
+      std::shared_ptr<TimerHeapInternalTimer<SerializedStateKey, SliceEndNs>>
+          timer) override;
+
+  /// Processing-time timer dispatch: one due (key, window) timer from the
+  /// InternalTimerService, delivered on the task thread through
+  /// TaskThreadProcessingTimeScheduler.
+  void onProcessingTime(
+      std::shared_ptr<TimerHeapInternalTimer<SerializedStateKey, SliceEndNs>>
+          timer) override;
+
+  /// Processing-time tick on the task thread: StatefulTask::next invokes
+  /// this on its drains. Every pending processing-time timer whose due
+  /// time has passed fires here.
+  void checkWatermarkStatus(int64_t now) override;
+
+  /// Rows dropped by the late check (every owning window fired).
+  uint64_t lateDroppedRows() const {
+    return lateDroppedRows_;
   }
 
-  void onEventTime(
-      std::shared_ptr<TimerHeapInternalTimer<int64_t, int64_t>> timer) override;
+  /// Test/diagnostic: the due time of the currently armed proc-time
+  /// wake-up, or int64 max when none is armed.
+  int64_t armedWakeUpDueTs() const {
+    return wakeUpScheduler_ ? wakeUpScheduler_->armedDueTs()
+                            : std::numeric_limits<int64_t>::max();
+  }
 
-  void onProcessingTime(
-      std::shared_ptr<TimerHeapInternalTimer<int64_t, int64_t>> timer) override;
+  /// Re-registers the window timers from the live state entries.
+  /// completeRestore() calls it once the backend is running.
+  void rebuildFireIndex();
 
-  void onProcessingTime(int64_t timestamp) override;
+  KeyedStateBackend& keyedStateBackend() {
+    return *keyedBackend_;
+  }
 
  private:
-  void processWatermarkInternal(int64_t timestamp);
+  /// One window with a pending fire timer: the serialized state key and
+  /// the window end.
+  struct FireKey {
+    SerializedStateKey key;
+    int64_t windowEnd;
 
-  int64_t sliceStateMergeTarget(int64_t sliceToMerge);
+    bool operator==(const FireKey& other) const {
+      return windowEnd == other.windowEnd && key.equals(other.key);
+    }
+  };
 
-  void onTimer(std::shared_ptr<TimerHeapInternalTimer<int64_t, int64_t>> timer);
+  struct FireKeyHash {
+    size_t operator()(const FireKey& fireKey) const {
+      return bits::hashMix(fireKey.key.hash(), fireKey.windowEnd);
+    }
+  };
 
-  template <typename K>
-  void fireWindow(const K& key, int64_t timerTimestamp, int64_t windowEnd);
+  /// Fires the window ending at 'windowEnd' of 'key': constructs the state
+  /// key from the timer key's bytes, looks the accumulator row up in the
+  /// state, emits the result unless the window is empty, then drops the
+  /// state entry. A window without a pending fire is a no-op.
+  void fireWindow(const SerializedStateKey& key, int64_t windowEnd);
 
-  template <typename K>
-  void clearWindow(const K& key, int64_t timerTimestamp, int64_t windowEnd);
+  /// True when the window ending at 'windowEnd' has fired: its due time
+  /// (window_end - 1) is not behind the progress.
+  bool isWindowFired(int64_t windowEnd) const;
 
-  std::unique_ptr<exec::Operator> localAggregator_;
+  /// Releases the keyed state and closes the backend. Runs on both ways
+  /// out of close(), including the way of an exception.
+  void releaseState() noexcept;
+
+  /// Emits the result row: the key columns, window_start and window_end
+  /// and the aggregate values, each at the position the output
+  /// projection declares.
+  void emitWindowResult(
+      const StateKeyHandle& key,
+      int64_t windowStart,
+      int64_t windowEnd,
+      char* row);
+
+  /// Window start from window end (TUMBLE: end - size).
+  int64_t windowStart(int64_t windowEnd) const;
+
+  /// Registers the fire of the window ending at 'windowEnd' for 'key',
+  /// whose timer carries the serialized state key: event time goes to the
+  /// InternalTimerService's event-time queue, processing time to its
+  /// processing-time queue, both with due time window_end - 1 (Flink's
+  /// maxTimestamp). The timer service deduplicates repeated registrations of
+  /// one (key, window).
+  void registerFire(const StateKeyHandle& key, int64_t windowEnd);
+
+  /// Batch accumulator initialization for freshly materialized state rows.
+  void initializeRows(char** rows, size_t numRows);
+
+  /// Merges intermediate columns into a state row (restore path).
+  void mergeRow(char* row, const std::vector<VectorPtr>& columns);
+
+  const std::shared_ptr<const StreamWindowAggregationNode> node_;
+  std::vector<exec::AggregateInfo> aggregates_;
   std::unique_ptr<KeySelector> keySelector_;
-  std::unique_ptr<SliceAssigner> sliceAssigner_;
-  WindowBufferPtr windowBuffer_;
-  const int64_t windowInterval_;
-  const bool useDayLightSaving_;
-  const int shiftTimeZone_ = 0; // TODO: support time zone shift
-  const bool isEventTime_ = true;
-  const int32_t windowStartIndex_ = -1;
-  const int32_t windowEndIndex_ = -1;
+  /// The key space's serializer: encodes a probed key for a timer and
+  /// constructs the state key again when the timer fires.
+  std::shared_ptr<TypeSerializer<StateKeyHandle>> keySerializer_;
+  std::unique_ptr<WindowSliceAssigner> sliceAssigner_;
+  /// The aggregating state through its typed face: the operator does not
+  /// depend on the state backend type. The fire path uses row() and
+  /// remove(); the restore path walks the live entries through
+  /// forEachEntry().
+  TypedAggregatingState<SliceEndNs>* state_ = nullptr;
+  /// The windows with a pending fire timer. A timer only exists for a
+  /// live state entry and is consumed when it fires, so membership tells
+  /// fireWindow() that the fired window still has its entry. The
+  /// accumulator row itself is looked up again at fire time: a row handle
+  /// stays valid only until the next rows()/row() call or the next
+  /// commit()/reclaim() on the backend.
+  std::unordered_set<FireKey, FireKeyHash> pendingFires_;
+  /// Ownership of state_.
+  std::shared_ptr<TypedAggregatingState<SliceEndNs>> stateHandle_;
+  std::unique_ptr<InternalTimerService<SerializedStateKey, SliceEndNs>>
+      timerService_;
 
+  /// The scheduler handed to the timer service above (owned by it). The
+  /// service keeps the pending processing-time timers; the operator only
+  /// pumps the stored wake-up callback on the task thread.
+  TaskThreadProcessingTimeScheduler* wakeUpScheduler_ = nullptr;
+
+  /// The key column count in the output projection (the grouping keys).
+  int32_t outputKeyCount_ = 0;
+
+  /// Output positions of window_start and window_end in the output
+  /// projection.
+  int32_t windowStartIdx_ = 0;
+  int32_t windowEndIdx_ = 1;
+
+  /// The shift time zone resolved once from the plan node (nullptr =
+  /// no shift, plain UTC window math).
+  const tzdb::time_zone* tz_ = nullptr;
+
+  /// Event-time progress: the last watermark the operator saw, starting
+  /// at Long.MIN_VALUE (Flink currentProgress). It is carried in the
+  /// checkpoint records: after a restore a late row must still find the
+  /// windows that fired before the checkpoint fired.
+  int64_t currentProgress_ = std::numeric_limits<int64_t>::min();
+  /// The last watermark forwarded downstream. An outdated watermark never
+  /// moves it backwards (Flink forwards the current watermark instead).
+  int64_t lastWatermark_ = std::numeric_limits<int64_t>::min();
+  bool closed_{false};
+  WindowAggPlanOperator* planOperator_ = nullptr;
+  uint64_t lateDroppedRows_ = 0;
+  int32_t numLeadingColumns_ = 0;
   RowVectorPtr input_;
-  int64_t currentProgress_ = 0;
-  int64_t nextTriggerWatermark_ = 0;
-  int64_t lastTriggeredProcessingTime_ = 0;
-  std::shared_ptr<ValueState<int64_t, int64_t, RowVectorPtr>> windowState_;
-  std::shared_ptr<InternalTimerService<int64_t, int64_t>> windowTimerService_;
+  std::vector<char*> stateRows_;
+  std::vector<char*> rowGroups_;
+  std::unordered_map<const void*, vector_size_t> rowToDistinct_;
+
+  /// The zero-argument COUNT call in the aggregate list (Flink's
+  /// indexOfCountStar), or -1 when there is none. A window whose count
+  /// star reads 0 emits nothing (Flink WindowIsEmptySupplier); without a
+  /// count star the empty check is disabled.
+  int32_t countStarIndex_ = -1;
+
+  /// Reused single-argument vector for the per-aggregate merge call
+  /// (intermediate results).
+  std::vector<VectorPtr> singleIntermediateArg_{1};
+
+  static constexpr vector_size_t kZeroIndex = 0;
 };
+
+/// Count-star helpers implemented in WindowAggregatorCountStar.cpp.
+int32_t findCountStarIndex(
+    const std::vector<core::AggregationNode::Aggregate>& aggregates);
+/// Empty-window check through the count star's aggregate function (Flink
+/// WindowIsEmptySupplier): true when the count reads 0. Backend-agnostic -
+/// reads the value the way a result row does instead of a raw accumulator
+/// offset.
+bool countStarIsZero(
+    exec::Aggregate& countStar,
+    char* row,
+    memory::MemoryPool* pool);
 
 } // namespace facebook::velox::stateful
