@@ -364,24 +364,24 @@ class StreamWindowJoinNode : public core::PlanNode {
   StreamWindowJoinNode(
       const core::PlanNodeId& id,
       const std::vector<core::PlanNodePtr>& sources,
-      const std::shared_ptr<const core::PartitionFunctionSpec>&
-          leftPartFuncSpec,
-      const std::shared_ptr<const core::PartitionFunctionSpec>&
-          rightPartFuncSpec,
       const std::shared_ptr<const core::NestedLoopJoinNode>& probe,
       RowTypePtr outputType,
-      int numPartitions,
       int leftWindowEndIndex,
-      int rightWindowEndIndex)
+      int rightWindowEndIndex,
+      std::vector<column_index_t> leftKeyChannels = {},
+      std::vector<column_index_t> rightKeyChannels = {},
+      int shiftTimeZone = 0,
+      core::JoinType joinType = core::JoinType::kInner)
       : core::PlanNode(id),
         sources_(std::move(sources)),
-        leftPartFuncSpec_(std::move(leftPartFuncSpec)),
-        rightPartFuncSpec_(std::move(rightPartFuncSpec)),
         probe_(std::move(probe)),
         outputType_(std::move(outputType)),
-        numPartitions_(numPartitions),
         leftWindowEndIndex_(leftWindowEndIndex),
-        rightWindowEndIndex_(rightWindowEndIndex) {}
+        rightWindowEndIndex_(rightWindowEndIndex),
+        leftKeyChannels_(std::move(leftKeyChannels)),
+        rightKeyChannels_(std::move(rightKeyChannels)),
+        shiftTimeZone_(shiftTimeZone),
+        joinType_(joinType) {}
 
   const RowTypePtr& outputType() const override {
     return outputType_;
@@ -395,22 +395,8 @@ class StreamWindowJoinNode : public core::PlanNode {
     return "StreamWindowJoin";
   }
 
-  const std::shared_ptr<const core::PartitionFunctionSpec>& leftPartFuncSpec()
-      const {
-    return leftPartFuncSpec_;
-  }
-
-  const std::shared_ptr<const core::PartitionFunctionSpec>& rightPartFuncSpec()
-      const {
-    return rightPartFuncSpec_;
-  }
-
   const std::shared_ptr<const core::NestedLoopJoinNode>& probe() const {
     return probe_;
-  }
-
-  const int numPartitions() const {
-    return numPartitions_;
   }
 
   const int leftWindowEndIndex() const {
@@ -421,6 +407,22 @@ class StreamWindowJoinNode : public core::PlanNode {
     return rightWindowEndIndex_;
   }
 
+  const std::vector<column_index_t>& leftKeyChannels() const {
+    return leftKeyChannels_;
+  }
+
+  const std::vector<column_index_t>& rightKeyChannels() const {
+    return rightKeyChannels_;
+  }
+
+  int shiftTimeZone() const {
+    return shiftTimeZone_;
+  }
+
+  core::JoinType joinType() const {
+    return joinType_;
+  }
+
   folly::dynamic serialize() const override;
 
   static core::PlanNodePtr create(const folly::dynamic& obj, void* context);
@@ -429,13 +431,14 @@ class StreamWindowJoinNode : public core::PlanNode {
   void addDetails(std::stringstream& stream) const override;
 
   const std::vector<core::PlanNodePtr> sources_;
-  const std::shared_ptr<const core::PartitionFunctionSpec> leftPartFuncSpec_;
-  const std::shared_ptr<const core::PartitionFunctionSpec> rightPartFuncSpec_;
   const std::shared_ptr<const core::NestedLoopJoinNode> probe_;
   const RowTypePtr outputType_;
-  const int numPartitions_;
   const int leftWindowEndIndex_;
   const int rightWindowEndIndex_;
+  const std::vector<column_index_t> leftKeyChannels_;
+  const std::vector<column_index_t> rightKeyChannels_;
+  const int shiftTimeZone_;
+  const core::JoinType joinType_;
 };
 
 class StreamWindowAggregationNode : public core::PlanNode {
