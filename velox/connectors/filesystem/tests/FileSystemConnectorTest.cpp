@@ -75,6 +75,7 @@ TEST_F(FileSystemConnectorTest, testWriteConfigDefaults) {
   ASSERT_EQ(writeConfig->getPartitionCommitPolicy(), "metastore");
   ASSERT_EQ(writeConfig->getPartitionCommitDelayMillis(), 60'000);
   ASSERT_EQ(writeConfig->getPartitionTimeExtractPattern(), "");
+  ASSERT_EQ(writeConfig->getPartitionCommitWatermarkTimeZone(), "");
   ASSERT_EQ(
       writeConfig->getFileCompressionType(), common::CompressionKind_NONE);
   ASSERT_EQ(
@@ -93,6 +94,8 @@ TEST_F(FileSystemConnectorTest, testWriteConfigValues) {
       {FileSystemWriteConfig::kPartitionCommitPolicy, "success-file"},
       {FileSystemWriteConfig::kPartitionCommitDelay, "3 sec"},
       {FileSystemWriteConfig::kPartitionTimeExtractPattern, "$dt $hour:00:00"},
+      {FileSystemWriteConfig::kPartitionCommitWatermarkTimeZone,
+       "Asia/Shanghai"},
       {FileSystemWriteConfig::kFlushOnWrite, "true"},
       {FileSystemWriteConfig::kParquetCompressionCodec, "snappy"},
       {FileSystemWriteConfig::kZstdCompressionLevel, "7"},
@@ -106,6 +109,8 @@ TEST_F(FileSystemConnectorTest, testWriteConfigValues) {
   ASSERT_EQ(writeConfig->getPartitionCommitPolicy(), "success-file");
   ASSERT_EQ(writeConfig->getPartitionCommitDelayMillis(), 3'000);
   ASSERT_EQ(writeConfig->getPartitionTimeExtractPattern(), "$dt $hour:00:00");
+  ASSERT_EQ(
+      writeConfig->getPartitionCommitWatermarkTimeZone(), "Asia/Shanghai");
   ASSERT_TRUE(writeConfig->flushOnWrite());
   ASSERT_EQ(writeConfig->getZstdCompressionLevel(), 7);
   ASSERT_EQ(
@@ -734,19 +739,24 @@ TEST_F(FileSystemConnectorTest, testPartitionTimeCommitWaitsForWatermark) {
     ASSERT_TRUE(fs->exists(targetFilePath));
   }
 
+  // Flink commits on a strict '>' at millisecond precision: the exact cutoff
+  // waits.
   fsDataSink->setWatermark(1'752'242'400'000L);
   committed = fsDataSink->commit(1);
+  ASSERT_TRUE(committed.empty()) << "equality must not commit";
+  fsDataSink->setWatermark(1'752'242'400'001L);
+  committed = fsDataSink->commit(2);
   ASSERT_EQ(committed.size(), 1);
   ASSERT_EQ(committed[0], "dt=2025-07-11/hm=14");
   ASSERT_EQ(fsDataSink->getPendingWriterInfosSize(), 1);
 
   fsDataSink->setWatermark(1'752'242'400'000L - 1);
-  committed = fsDataSink->commit(2);
+  committed = fsDataSink->commit(3);
   ASSERT_TRUE(committed.empty());
   ASSERT_EQ(fsDataSink->getPendingWriterInfosSize(), 1);
 
   fsDataSink->setWatermark(1'752'246'000'000L + 1);
-  committed = fsDataSink->commit(3);
+  committed = fsDataSink->commit(4);
   ASSERT_EQ(committed.size(), 1);
   ASSERT_EQ(committed[0], "dt=2025-07-11/hm=15");
   ASSERT_EQ(fsDataSink->getPendingWriterInfosSize(), 0);
@@ -767,6 +777,327 @@ TEST_F(FileSystemConnectorTest, testPartitionTimeCommitWaitsForWatermark) {
         writerParams.targetDirectory() + "/" + writerParams.targetFileName();
     ASSERT_TRUE(fs->exists(targetFilePath));
     fs->remove(targetFilePath);
+  }
+}
+
+// A partition-time trigger resolves the partition's wall clock against
+// sink.partition-commit.watermark-time-zone, independent of
+// adjust_timestamp_to_session_timezone. Under Asia/Shanghai the partition
+// dt=2025-07-11/hm=14 denotes 06:00Z, so a watermark just past 06:00Z must
+// commit it — not 14:00Z, which is what a UTC (or adjust-gated-off)
+// interpretation would wait for.
+TEST_F(FileSystemConnectorTest, testPartitionTimeCommitUsesCommitTimeZone) {
+  std::shared_ptr<connector::Connector> fsConnector =
+      getConnector(fileSystemConnectorId);
+  std::unordered_map<std::string, std::string> tableParams;
+  tableParams[FileSystemWriteConfig::kPartitionCommitTrigger] =
+      "partition-time";
+  tableParams[FileSystemWriteConfig::kPartitionCommitDelay] = "0 sec";
+  tableParams[FileSystemWriteConfig::kPartitionTimeExtractPattern] =
+      "$dt $hm:00:00";
+  tableParams[FileSystemWriteConfig::kPartitionCommitWatermarkTimeZone] =
+      "Asia/Shanghai";
+  // The commit zone differs from the session zone; neither depends on the
+  // adjust flag.
+  auto queryCtx = createQueryCtx("America/Los_Angeles", false);
+  std::unique_ptr<DataSink> dataSink = fsConnector->createDataSink(
+      inputType,
+      createFsTableHandle({0, 1}, {"dt", "hm"}, tableParams),
+      queryCtx.get(),
+      CommitStrategy::kNoCommit);
+  FileSystemDataSink* fsDataSink =
+      reinterpret_cast<FileSystemDataSink*>(dataSink.get());
+  ASSERT_TRUE(fsDataSink != nullptr);
+
+  fsDataSink->appendData(createInputRow());
+  const std::vector<std::shared_ptr<FsWriterInfo>> writerInfos =
+      fsDataSink->getWriteInfos();
+  ASSERT_EQ(writerInfos.size(), 2);
+
+  // hm=14 is 14:00 Shanghai = 06:00Z = 1752213600000 ms. Flink commits only
+  // when watermark > partitionTime + delay, compared at millisecond precision:
+  // one millisecond before, and exactly at, the cutoff are not ready.
+  constexpr int64_t kCutoff = 1'752'213'600'000L;
+  fsDataSink->setWatermark(kCutoff - 1);
+  fsDataSink->snapshot(0);
+  std::vector<std::string> committed = fsDataSink->commit(0);
+  ASSERT_TRUE(committed.empty());
+  ASSERT_EQ(fsDataSink->getPendingWriterInfosSize(), 2);
+
+  fsDataSink->setWatermark(kCutoff);
+  committed = fsDataSink->commit(1);
+  ASSERT_TRUE(committed.empty()) << "equality must not commit (strict >)";
+  ASSERT_EQ(fsDataSink->getPendingWriterInfosSize(), 2);
+
+  // One millisecond past the cutoff: ready — eight hours before the UTC
+  // reading of the same partition path would allow it.
+  fsDataSink->setWatermark(kCutoff + 1);
+  committed = fsDataSink->commit(2);
+  ASSERT_EQ(committed.size(), 1);
+  ASSERT_EQ(committed[0], "dt=2025-07-11/hm=14");
+  ASSERT_EQ(fsDataSink->getPendingWriterInfosSize(), 1);
+
+  auto fs =
+      filesystems::getFileSystem(dataPath, fsConnector->connectorConfig());
+  for (const auto& writerInfo : writerInfos) {
+    const auto writerParams = writerInfo->writerParameters;
+    const std::string targetFilePath =
+        writerParams.targetDirectory() + "/" + writerParams.targetFileName();
+    if (fs->exists(targetFilePath)) {
+      fs->remove(targetFilePath);
+    }
+  }
+}
+
+// The partition time keeps its fractional seconds: a partition extracted as
+// 14:00:00.500 Shanghai (= 06:00:00.500Z) is not ready at 06:00:00.100Z.
+TEST_F(
+    FileSystemConnectorTest,
+    testPartitionTimeCommitFractionalPartitionTime) {
+  std::shared_ptr<connector::Connector> fsConnector =
+      getConnector(fileSystemConnectorId);
+  std::unordered_map<std::string, std::string> tableParams;
+  tableParams[FileSystemWriteConfig::kPartitionCommitTrigger] =
+      "partition-time";
+  tableParams[FileSystemWriteConfig::kPartitionCommitDelay] = "0 sec";
+  tableParams[FileSystemWriteConfig::kPartitionTimeExtractPattern] =
+      "$dt $hm:00:00.500";
+  tableParams[FileSystemWriteConfig::kPartitionCommitWatermarkTimeZone] =
+      "Asia/Shanghai";
+  auto queryCtx = createQueryCtx("UTC", false);
+  std::unique_ptr<DataSink> dataSink = fsConnector->createDataSink(
+      inputType,
+      createFsTableHandle({0, 1}, {"dt", "hm"}, tableParams),
+      queryCtx.get(),
+      CommitStrategy::kNoCommit);
+  FileSystemDataSink* fsDataSink =
+      reinterpret_cast<FileSystemDataSink*>(dataSink.get());
+  ASSERT_TRUE(fsDataSink != nullptr);
+  fsDataSink->appendData(createInputRow());
+
+  // 06:00:00.500Z is the cutoff for hm=14; 06:00:00.100Z is before it.
+  fsDataSink->setWatermark(1'752'213'600'100L);
+  fsDataSink->snapshot(0);
+  std::vector<std::string> committed = fsDataSink->commit(0);
+  ASSERT_TRUE(committed.empty()) << "fractional partition time truncated";
+  ASSERT_EQ(fsDataSink->getPendingWriterInfosSize(), 2);
+
+  fsDataSink->setWatermark(1'752'213'600'501L);
+  committed = fsDataSink->commit(1);
+  ASSERT_EQ(committed.size(), 1);
+  ASSERT_EQ(committed[0], "dt=2025-07-11/hm=14");
+
+  auto fs =
+      filesystems::getFileSystem(dataPath, fsConnector->connectorConfig());
+  for (const auto& writerInfo : fsDataSink->getWriteInfos()) {
+    const auto writerParams = writerInfo->writerParameters;
+    const std::string targetFilePath =
+        writerParams.targetDirectory() + "/" + writerParams.targetFileName();
+    if (fs->exists(targetFilePath)) {
+      fs->remove(targetFilePath);
+    }
+  }
+}
+
+// A wall clock inside a DST gap is shifted forward the way Flink's
+// LocalDateTime.atZone() does, instead of failing the commit.
+// America/Los_Angeles skips 02:00-03:00 on 2024-03-10; hm=02 with the :30
+// pattern lands in the gap and resolves to 03:30 PDT = 10:30Z.
+// Flink defaults sink.partition-commit.watermark-time-zone to UTC, and the
+// commit zone never depends on the session zone or on
+// adjust_timestamp_to_session_timezone. With the option unset and an
+// Asia/Shanghai session, hm=14 is 14:00Z (1752242400000) — not 06:00Z.
+TEST_F(FileSystemConnectorTest, testPartitionTimeCommitDefaultsToUtcZone) {
+  std::shared_ptr<connector::Connector> fsConnector =
+      getConnector(fileSystemConnectorId);
+  std::unordered_map<std::string, std::string> tableParams;
+  tableParams[FileSystemWriteConfig::kPartitionCommitTrigger] =
+      "partition-time";
+  tableParams[FileSystemWriteConfig::kPartitionCommitDelay] = "0 sec";
+  tableParams[FileSystemWriteConfig::kPartitionTimeExtractPattern] =
+      "$dt $hm:00:00";
+  for (const bool adjust : {false, true}) {
+    // No kPartitionCommitWatermarkTimeZone.
+    auto queryCtx = createQueryCtx("Asia/Shanghai", adjust);
+    std::unique_ptr<DataSink> dataSink = fsConnector->createDataSink(
+        inputType,
+        createFsTableHandle({0, 1}, {"dt", "hm"}, tableParams),
+        queryCtx.get(),
+        CommitStrategy::kNoCommit);
+    FileSystemDataSink* fsDataSink =
+        reinterpret_cast<FileSystemDataSink*>(dataSink.get());
+    ASSERT_TRUE(fsDataSink != nullptr);
+    fsDataSink->appendData(createInputRow());
+
+    // 06:00:00.001Z is where a session-zone reading would commit; it must not.
+    fsDataSink->setWatermark(1'752'213'600'001L);
+    fsDataSink->snapshot(0);
+    std::vector<std::string> committed = fsDataSink->commit(0);
+    ASSERT_TRUE(committed.empty()) << "adjust=" << adjust;
+
+    // One millisecond past 14:00Z: ready.
+    fsDataSink->setWatermark(1'752'242'400'001L);
+    committed = fsDataSink->commit(1);
+    ASSERT_EQ(committed.size(), 1) << "adjust=" << adjust;
+    ASSERT_EQ(committed[0], "dt=2025-07-11/hm=14") << "adjust=" << adjust;
+
+    auto fs =
+        filesystems::getFileSystem(dataPath, fsConnector->connectorConfig());
+    for (const auto& writerInfo : fsDataSink->getWriteInfos()) {
+      const auto writerParams = writerInfo->writerParameters;
+      const std::string targetFilePath =
+          writerParams.targetDirectory() + "/" + writerParams.targetFileName();
+      if (fs->exists(targetFilePath)) {
+        fs->remove(targetFilePath);
+      }
+    }
+  }
+}
+
+TEST_F(FileSystemConnectorTest, testPartitionTimeCommitDstGap) {
+  std::shared_ptr<connector::Connector> fsConnector =
+      getConnector(fileSystemConnectorId);
+  std::unordered_map<std::string, std::string> tableParams;
+  tableParams[FileSystemWriteConfig::kPartitionCommitTrigger] =
+      "partition-time";
+  tableParams[FileSystemWriteConfig::kPartitionCommitDelay] = "0 sec";
+  tableParams[FileSystemWriteConfig::kPartitionTimeExtractPattern] =
+      "$dt $hm:30:00";
+  tableParams[FileSystemWriteConfig::kPartitionCommitWatermarkTimeZone] =
+      "America/Los_Angeles";
+  // A UTC session while the commit zone is Los Angeles.
+  auto queryCtx = createQueryCtx("UTC", false);
+  // The fixture writes dt=2025-07-11/hm=14 and hm=15; point the partition
+  // values at the gap day through a dedicated input row.
+  const auto gapRow = createInputRowWithPartition("2024-03-10", "02");
+  std::unique_ptr<DataSink> dataSink = fsConnector->createDataSink(
+      inputType,
+      createFsTableHandle({0, 1}, {"dt", "hm"}, tableParams),
+      queryCtx.get(),
+      CommitStrategy::kNoCommit);
+  FileSystemDataSink* fsDataSink =
+      reinterpret_cast<FileSystemDataSink*>(dataSink.get());
+  ASSERT_TRUE(fsDataSink != nullptr);
+  fsDataSink->appendData(gapRow);
+
+  ASSERT_NO_THROW({
+    fsDataSink->setWatermark(1'710'066'600'000L - 1); // 10:29:59.999Z
+    fsDataSink->snapshot(0);
+    const std::vector<std::string> committed = fsDataSink->commit(0);
+    ASSERT_TRUE(committed.empty());
+    fsDataSink->setWatermark(1'710'066'600'001L); // just past 10:30:00Z
+    const std::vector<std::string> ready = fsDataSink->commit(1);
+    ASSERT_EQ(ready.size(), 1);
+    ASSERT_EQ(ready[0], "dt=2024-03-10/hm=02");
+  });
+
+  auto fs =
+      filesystems::getFileSystem(dataPath, fsConnector->connectorConfig());
+  for (const auto& writerInfo : fsDataSink->getWriteInfos()) {
+    const auto writerParams = writerInfo->writerParameters;
+    const std::string targetFilePath =
+        writerParams.targetDirectory() + "/" + writerParams.targetFileName();
+    if (fs->exists(targetFilePath)) {
+      fs->remove(targetFilePath);
+    }
+  }
+}
+
+// A partition time inside a DST overlap (a wall clock that occurs twice)
+// takes the earlier offset, so 2024-11-03 01:30 is 08:30Z (PDT), not 09:30Z.
+TEST_F(FileSystemConnectorTest, testPartitionTimeCommitDstOverlap) {
+  std::shared_ptr<connector::Connector> fsConnector =
+      getConnector(fileSystemConnectorId);
+  std::unordered_map<std::string, std::string> tableParams;
+  tableParams[FileSystemWriteConfig::kPartitionCommitTrigger] =
+      "partition-time";
+  tableParams[FileSystemWriteConfig::kPartitionCommitDelay] = "0 sec";
+  tableParams[FileSystemWriteConfig::kPartitionTimeExtractPattern] =
+      "$dt $hm:30:00";
+  tableParams[FileSystemWriteConfig::kPartitionCommitWatermarkTimeZone] =
+      "America/Los_Angeles";
+  auto queryCtx = createQueryCtx("UTC", false);
+  const auto overlapRow = createInputRowWithPartition("2024-11-03", "01");
+  std::unique_ptr<DataSink> dataSink = fsConnector->createDataSink(
+      inputType,
+      createFsTableHandle({0, 1}, {"dt", "hm"}, tableParams),
+      queryCtx.get(),
+      CommitStrategy::kNoCommit);
+  FileSystemDataSink* fsDataSink =
+      reinterpret_cast<FileSystemDataSink*>(dataSink.get());
+  ASSERT_TRUE(fsDataSink != nullptr);
+  fsDataSink->appendData(overlapRow);
+
+  ASSERT_NO_THROW({
+    fsDataSink->setWatermark(1'730'622'600'000L - 1); // 08:29:59.999Z
+    fsDataSink->snapshot(0);
+    const std::vector<std::string> committed = fsDataSink->commit(0);
+    ASSERT_TRUE(committed.empty());
+    fsDataSink->setWatermark(1'730'622'600'001L); // just past 08:30:00Z
+    const std::vector<std::string> ready = fsDataSink->commit(1);
+    ASSERT_EQ(ready.size(), 1);
+    ASSERT_EQ(ready[0], "dt=2024-11-03/hm=01");
+  });
+
+  auto fs =
+      filesystems::getFileSystem(dataPath, fsConnector->connectorConfig());
+  for (const auto& writerInfo : fsDataSink->getWriteInfos()) {
+    const auto writerParams = writerInfo->writerParameters;
+    const std::string targetFilePath =
+        writerParams.targetDirectory() + "/" + writerParams.targetFileName();
+    if (fs->exists(targetFilePath)) {
+      fs->remove(targetFilePath);
+    }
+  }
+}
+
+// Flink's fixed-offset id grammar allows minutes (GMT-08:30), but velox's zone
+// lookup reads only the hour digits: such a commit zone is rejected instead of
+// silently committing half an hour early.
+TEST_F(
+    FileSystemConnectorTest,
+    testPartitionTimeCommitRejectsMinuteOffsetZone) {
+  std::shared_ptr<connector::Connector> fsConnector =
+      getConnector(fileSystemConnectorId);
+  std::unordered_map<std::string, std::string> tableParams;
+  tableParams[FileSystemWriteConfig::kPartitionCommitTrigger] =
+      "partition-time";
+  tableParams[FileSystemWriteConfig::kPartitionCommitDelay] = "0 sec";
+  tableParams[FileSystemWriteConfig::kPartitionTimeExtractPattern] =
+      "$dt $hm:30:00";
+  tableParams[FileSystemWriteConfig::kPartitionCommitWatermarkTimeZone] =
+      "GMT-08:30";
+  auto queryCtx = createQueryCtx("UTC", false);
+  const auto row = createInputRowWithPartition("2025-07-11", "14");
+  std::unique_ptr<DataSink> dataSink = fsConnector->createDataSink(
+      inputType,
+      createFsTableHandle({0, 1}, {"dt", "hm"}, tableParams),
+      queryCtx.get(),
+      CommitStrategy::kNoCommit);
+  FileSystemDataSink* fsDataSink =
+      reinterpret_cast<FileSystemDataSink*>(dataSink.get());
+  ASSERT_TRUE(fsDataSink != nullptr);
+  fsDataSink->appendData(row);
+
+  try {
+    fsDataSink->setWatermark(0);
+    fsDataSink->snapshot(0);
+    fsDataSink->commit(0);
+    FAIL() << "expected the minute-offset commit zone to be rejected";
+  } catch (const VeloxUserError& err) {
+    ASSERT_NE(
+        std::string(err.what()).find("non-zero-minute"), std::string::npos);
+  }
+
+  auto fs =
+      filesystems::getFileSystem(dataPath, fsConnector->connectorConfig());
+  for (const auto& writerInfo : fsDataSink->getWriteInfos()) {
+    const auto writerParams = writerInfo->writerParameters;
+    const std::string targetFilePath =
+        writerParams.targetDirectory() + "/" + writerParams.targetFileName();
+    if (fs->exists(targetFilePath)) {
+      fs->remove(targetFilePath);
+    }
   }
 }
 
@@ -808,46 +1139,6 @@ TEST_F(FileSystemConnectorTest, testPartitionTimeCommitLateDataRecommit) {
       fs->remove(fmt::format("{}/{}", partitionDir, file));
     }
   }
-}
-
-TEST_F(FileSystemConnectorTest, testPartitionTimeCommitWithSessionTimezone) {
-  std::shared_ptr<connector::Connector> fsConnector =
-      getConnector(fileSystemConnectorId);
-  std::unordered_map<std::string, std::string> tableParams;
-  tableParams[FileSystemWriteConfig::kPartitionCommitTrigger] =
-      "partition-time";
-  tableParams[FileSystemWriteConfig::kPartitionCommitDelay] = "0 sec";
-  tableParams[FileSystemWriteConfig::kPartitionTimeExtractPattern] =
-      "$dt $hm:00:00";
-  auto queryCtx = createQueryCtx("Asia/Shanghai", true);
-  std::unique_ptr<DataSink> dataSink = fsConnector->createDataSink(
-      inputType,
-      createFsTableHandle({0, 1}, {"dt", "hm"}, tableParams),
-      queryCtx.get(),
-      CommitStrategy::kNoCommit);
-  FileSystemDataSink* fsDataSink =
-      reinterpret_cast<FileSystemDataSink*>(dataSink.get());
-  ASSERT_TRUE(fsDataSink != nullptr);
-
-  fsDataSink->appendData(createSingleInputRow());
-  // 2025-07-11 14:00:00 in Asia/Shanghai is 2025-07-11 06:00:00 UTC.
-  constexpr int64_t kPartitionTimestampSecondsUtc = 1'752'213'600L;
-  fsDataSink->setWatermark(kPartitionTimestampSecondsUtc * 1'000L - 1);
-  fsDataSink->snapshot(0);
-  ASSERT_TRUE(fsDataSink->commit(0).empty());
-
-  fsDataSink->setWatermark(kPartitionTimestampSecondsUtc * 1'000L + 1);
-  const std::vector<std::string> committed = fsDataSink->commit(1);
-  ASSERT_EQ(committed.size(), 1);
-  ASSERT_EQ(committed[0], "dt=2025-07-11/hm=14");
-
-  auto fs =
-      filesystems::getFileSystem(dataPath, fsConnector->connectorConfig());
-  const auto writerParams = fsDataSink->getWriteInfos()[0]->writerParameters;
-  const std::string targetFilePath =
-      writerParams.targetDirectory() + "/" + writerParams.targetFileName();
-  ASSERT_TRUE(fs->exists(targetFilePath));
-  fs->remove(targetFilePath);
 }
 
 TEST_F(FileSystemConnectorTest, testPartitionTimeCommitWithRolling) {

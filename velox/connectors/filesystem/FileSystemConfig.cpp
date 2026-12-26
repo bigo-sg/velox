@@ -150,6 +150,11 @@ const int32_t FileSystemWriteConfig::getPartitionCommitDelayMillis() {
   return parseDurationConfigToMillis(configVal, kPartitionCommitDelay);
 }
 
+const std::string FileSystemWriteConfig::getPartitionCommitWatermarkTimeZone() {
+  return checkAndGetConfigValue<std::string, false>(
+      kPartitionCommitWatermarkTimeZone, "");
+}
+
 const std::string FileSystemWriteConfig::getPartitionTimeExtractPattern() {
   return checkAndGetConfigValue<std::string, false>(
       kPartitionTimeExtractPattern, "");

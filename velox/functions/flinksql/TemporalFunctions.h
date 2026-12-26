@@ -22,10 +22,12 @@
 
 #include "velox/core/QueryConfig.h"
 #include "velox/functions/Macros.h"
+#include "velox/functions/flinksql/DateTimeFunctions.h"
 #include "velox/functions/flinksql/RecordClock.h"
 #include "velox/functions/flinksql/SessionTimeZone.h"
 #include "velox/functions/lib/TimeUtils.h"
 #include "velox/type/Timestamp.h"
+#include "velox/type/TimestampConversion.h"
 #include "velox/type/Type.h"
 #include "velox/type/tz/TimeZoneMap.h"
 
@@ -209,6 +211,179 @@ struct DateFromInstantFunction {
             localTimepoint(std::chrono::milliseconds(local.toMillis()));
     result = std::chrono::floor<date::days>((localTimepoint).time_since_epoch())
                  .count();
+    return true;
+  }
+
+ private:
+  const tz::TimeZone* timeZone_ = nullptr;
+};
+
+// LTZ -> VARCHAR: render a TIMESTAMP carrying a genuine instant (the gluten
+// planner's erased representation of a Timestamp_LTZ column) in the session
+// timezone, in Flink's TIMESTAMP_LTZ string form (space separator, three
+// fractional digits). The planner routes CAST(TIMESTAMP_LTZ AS VARCHAR) here
+// by name once adjust_timestamp_to_session_timezone is off — velox's generic
+// cast only applies the session zone with that flag on.
+template <typename TExec>
+struct LtzToStringFunction {
+  VELOX_DEFINE_FUNCTION_TYPES(TExec);
+
+  FOLLY_ALWAYS_INLINE void initialize(
+      const std::vector<TypePtr>& /*inputTypes*/,
+      const core::QueryConfig& config,
+      const arg_type<Timestamp>* /*instant*/,
+      const arg_type<int32_t>* /*precision*/) {
+    timeZone_ = detail::getSessionTimeZone(config);
+    if (timeZone_ != nullptr) {
+      detail::checkFixedOffsetHasNoMinutes(config.sessionTimezone());
+    }
+  }
+
+  FOLLY_ALWAYS_INLINE bool call(
+      out_type<Varchar>& result,
+      const arg_type<Timestamp>& instant,
+      const arg_type<int32_t>& precision) {
+    detail::checkFlinkPrecision(precision);
+    auto local = instant;
+    if (timeZone_ != nullptr) {
+      local.toTimezone(*timeZone_);
+    }
+    // Flink keeps trailing zeros up to the source precision and pads the year
+    // to four digits.
+    TimestampToStringOptions options{
+        .precision = detail::flinkPrecisionToTimestampPrecision(precision),
+        .zeroPaddingYear = true,
+        .dateTimeSeparator = ' '};
+    auto text = local.toString(options);
+    // velox formats only 3/6/9 fractional digits: cut the rendered fraction
+    // down to the Flink precision (TIMESTAMP_LTZ(0) drops the "." as well).
+    size_t size = text.size();
+    const int32_t digits = precision < 9 ? precision : 9;
+    const auto width = static_cast<int32_t>(options.precision);
+    if (digits < width) {
+      size -= width - digits + (digits == 0 ? 1 : 0);
+    }
+    result.reserve(size);
+    text.copy(result.data(), size);
+    result.resize(size);
+    return true;
+  }
+
+ private:
+  const tz::TimeZone* timeZone_ = nullptr;
+};
+
+// VARCHAR -> LTZ: parse a session-timezone wall clock into the instant it
+// denotes (Flink's CAST(VARCHAR AS TIMESTAMP_LTZ)). The planner routes the
+// cast here by name; velox's generic cast only applies the session zone with
+// the adjust flag on. Parsing is Flink's CAST grammar only — the
+// DEFAULT_TIMESTAMP_FORMATTER: a space separator, "24:00:00" is midnight the
+// next day, and a 'T' separator or any zone/offset suffix ("Z", "+08:00") is
+// rejected. Like Flink's CAST an unparseable string fails the row instead of
+// yielding NULL (to_timestamp is the NULL-yielding variant).
+template <typename TExec>
+struct StringToLtzFunction {
+  VELOX_DEFINE_FUNCTION_TYPES(TExec);
+
+  FOLLY_ALWAYS_INLINE void initialize(
+      const std::vector<TypePtr>& /*inputTypes*/,
+      const core::QueryConfig& config,
+      const arg_type<Varchar>* /*text*/,
+      const arg_type<int32_t>* /*precision*/) {
+    timeZone_ = detail::getSessionTimeZone(config);
+    if (timeZone_ != nullptr) {
+      detail::checkFixedOffsetHasNoMinutes(config.sessionTimezone());
+    }
+  }
+
+  FOLLY_ALWAYS_INLINE bool call(
+      out_type<Timestamp>& result,
+      const arg_type<Varchar>& text,
+      const arg_type<int32_t>& precision) {
+    detail::checkFlinkPrecision(precision);
+    const std::string_view input(text.data(), text.size());
+    const auto wall = flinkParseTimestamp(input);
+    VELOX_USER_CHECK(
+        wall.has_value(),
+        "Cannot parse '{}' as TIMESTAMP_LTZ",
+        std::string(input));
+    static const tz::TimeZone& kUtc = *tz::locateZone("UTC");
+    Timestamp instant(
+        detail::wallClockToInstant(wall.value(), timeZone_ ? *timeZone_ : kUtc),
+        wall.value().getNanos());
+    // Truncate to the TARGET precision like Flink's CAST: flinkParseTimestamp
+    // keeps milliseconds, coarser targets drop further digits.
+    const int32_t digits = precision < 9 ? precision : 9;
+    uint64_t unit = 1;
+    for (int32_t i = digits; i < 9; ++i) {
+      unit *= 10;
+    }
+    result = Timestamp(instant.getSeconds(), instant.getNanos() / unit * unit);
+    return true;
+  }
+
+ private:
+  const tz::TimeZone* timeZone_ = nullptr;
+};
+
+// LTZ -> TIMESTAMP: the session-timezone wall clock of a TIMESTAMP carrying
+// a genuine instant (Flink's timestampWithLocalZoneToTimestamp). The planner
+// routes CAST(TIMESTAMP_LTZ AS TIMESTAMP) here by name once
+// adjust_timestamp_to_session_timezone is off — the generic cast would render
+// the instant's UTC wall clock instead.
+template <typename TExec>
+struct LtzToTimestampFunction {
+  VELOX_DEFINE_FUNCTION_TYPES(TExec);
+
+  FOLLY_ALWAYS_INLINE void initialize(
+      const std::vector<TypePtr>& /*inputTypes*/,
+      const core::QueryConfig& config,
+      const arg_type<Timestamp>* /*instant*/) {
+    timeZone_ = detail::getSessionTimeZone(config);
+  }
+
+  FOLLY_ALWAYS_INLINE bool call(
+      out_type<Timestamp>& result,
+      const arg_type<Timestamp>& instant) {
+    result = instant;
+    if (timeZone_ != nullptr) {
+      result.toTimezone(*timeZone_);
+    }
+    return true;
+  }
+
+ private:
+  const tz::TimeZone* timeZone_ = nullptr;
+};
+
+// TIMESTAMP -> LTZ: the instant denoted by a session-timezone wall clock
+// (Flink's timestampToTimestampWithLocalZone). The planner routes
+// CAST(TIMESTAMP AS TIMESTAMP_LTZ) here by name; the generic cast would read
+// the wall clock as UTC.
+template <typename TExec>
+struct TimestampToLtzFunction {
+  VELOX_DEFINE_FUNCTION_TYPES(TExec);
+
+  FOLLY_ALWAYS_INLINE void initialize(
+      const std::vector<TypePtr>& /*inputTypes*/,
+      const core::QueryConfig& config,
+      const arg_type<Timestamp>* /*wall*/) {
+    timeZone_ = detail::getSessionTimeZone(config);
+  }
+
+  FOLLY_ALWAYS_INLINE bool call(
+      out_type<Timestamp>& result,
+      const arg_type<Timestamp>& wall) {
+    result = wall;
+    if (timeZone_ != nullptr) {
+      try {
+        result.toGMT(*timeZone_);
+      } catch (const VeloxUserError&) {
+        // A wall clock inside a DST gap: Flink's atZone() lands after the
+        // transition (the same instant the lenient pre-gap offset yields).
+        detail::resolveDstGap(result, *timeZone_);
+      }
+    }
     return true;
   }
 

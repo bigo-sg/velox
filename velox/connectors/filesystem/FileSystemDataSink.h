@@ -381,6 +381,12 @@ class FileSystemDataSink : public DataSink {
   std::shared_ptr<memory::MemoryPool> createWriterPool(
       const FsWriterId& writerId);
 
+  /// Epoch millis of a partition's extracted wall clock, resolved against the
+  /// partition commit time zone the way Flink's
+  /// LocalDateTime.atZone(zone).toInstant() does: a wall clock inside a DST
+  /// gap is shifted forward past the gap instead of being rejected. Preserves
+  /// the pattern's fractional seconds (Flink compares at millisecond
+  /// precision).
   const int64_t extractTimestampFromPartitionName(
       const std::string& partitionName);
 };
