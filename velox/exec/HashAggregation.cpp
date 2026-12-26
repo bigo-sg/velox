@@ -75,6 +75,11 @@ void HashAggregation::initialize() {
   std::vector<AggregateInfo> aggregateInfos = toAggregateInfo(
       *aggregationNode_, *operatorCtx_, numHashers, expressionEvaluator);
 
+  supportsSpill_ = std::all_of(
+      aggregateInfos.begin(), aggregateInfos.end(), [](const auto& aggregate) {
+        return aggregate.function->supportsSpill();
+      });
+
   // Check that aggregate result type match the output type.
   for (auto i = 0; i < aggregateInfos.size(); i++) {
     const auto& aggResultType = aggregateInfos[i].function->resultType();
@@ -110,7 +115,7 @@ void HashAggregation::initialize() {
       isRawInput(aggregationNode_->step()),
       aggregationNode_->globalGroupingSets(),
       groupIdChannel,
-      spillConfig_.has_value() ? &spillConfig_.value() : nullptr,
+      canSpill() ? spillConfig() : nullptr,
       &nonReclaimableSection_,
       operatorCtx_.get(),
       &spillStats_);
@@ -190,9 +195,16 @@ void HashAggregation::addInput(RowVectorPtr input) {
   // NOTE: we should not trigger partial output flush in case of global
   // aggregation as the final aggregator will handle it the same way as the
   // partial aggregator. Hence, we have to use more memory anyway.
-  const bool abandonPartialEarly = isPartialOutput_ && !isGlobal_ &&
+  //
+  // A flush is also off for an aggregate that cannot go through its
+  // intermediate rows: the flush resets the accumulators, and the final
+  // stage would merge two partial rows of one group. Such a partial operator
+  // keeps its groups until the end, the way the global one does.
+  const bool flushPartialOutput =
+      isPartialOutput_ && !isGlobal_ && supportsSpill_;
+  const bool abandonPartialEarly = flushPartialOutput &&
       abandonPartialAggregationEarly(groupingSet_->numDistinct());
-  if (isPartialOutput_ && !isGlobal_ &&
+  if (flushPartialOutput &&
       (abandonPartialEarly ||
        groupingSet_->isPartialFull(maxPartialAggregationMemoryUsage_))) {
     partialFull_ = true;
