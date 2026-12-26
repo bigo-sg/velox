@@ -162,9 +162,9 @@ void registerTemporalFunctions(const std::string& prefix) {
   registerFunction<CurrentDateFunction, Date>({prefix + "current_date"});
   registerFunction<DateFromInstantFunction, Date, Timestamp>(
       {prefix + "date_from_instant"});
-  registerFunction<LtzToStringFunction, Varchar, Timestamp>(
+  registerFunction<LtzToStringFunction, Varchar, Timestamp, int32_t>(
       {prefix + "ltz_to_string"});
-  registerFunction<StringToLtzFunction, Timestamp, Varchar>(
+  registerFunction<StringToLtzFunction, Timestamp, Varchar, int32_t>(
       {prefix + "string_to_ltz"});
   registerFunction<LtzToTimestampFunction, Timestamp, Timestamp>(
       {prefix + "ltz_to_timestamp"});

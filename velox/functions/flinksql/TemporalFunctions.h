@@ -231,26 +231,40 @@ struct LtzToStringFunction {
   FOLLY_ALWAYS_INLINE void initialize(
       const std::vector<TypePtr>& /*inputTypes*/,
       const core::QueryConfig& config,
-      const arg_type<Timestamp>* /*instant*/) {
+      const arg_type<Timestamp>* /*instant*/,
+      const arg_type<int32_t>* /*precision*/) {
     timeZone_ = detail::getSessionTimeZone(config);
+    if (timeZone_ != nullptr) {
+      detail::checkFixedOffsetHasNoMinutes(config.sessionTimezone());
+    }
   }
 
   FOLLY_ALWAYS_INLINE bool call(
       out_type<Varchar>& result,
-      const arg_type<Timestamp>& instant) {
+      const arg_type<Timestamp>& instant,
+      const arg_type<int32_t>& precision) {
     auto local = instant;
     if (timeZone_ != nullptr) {
       local.toTimezone(*timeZone_);
     }
-    // Flink pads the year to four digits ("0001-01-01 00:00:00.000").
+    // Flink keeps trailing zeros up to the source precision and pads the year
+    // to four digits.
     TimestampToStringOptions options{
-        .precision = TimestampPrecision::kMilliseconds,
+        .precision = detail::flinkPrecisionToTimestampPrecision(precision),
         .zeroPaddingYear = true,
         .dateTimeSeparator = ' '};
-    const auto text = local.toString(options);
-    result.reserve(text.size());
-    text.copy(result.data(), text.size());
-    result.resize(text.size());
+    auto text = local.toString(options);
+    // velox formats only 3/6/9 fractional digits: cut the rendered fraction
+    // down to the Flink precision (TIMESTAMP_LTZ(0) drops the "." as well).
+    size_t size = text.size();
+    const int32_t digits = precision < 9 ? precision : 9;
+    const auto width = static_cast<int32_t>(options.precision);
+    if (digits < width) {
+      size -= width - digits + (digits == 0 ? 1 : 0);
+    }
+    result.reserve(size);
+    text.copy(result.data(), size);
+    result.resize(size);
     return true;
   }
 
@@ -273,29 +287,36 @@ struct StringToLtzFunction {
   FOLLY_ALWAYS_INLINE void initialize(
       const std::vector<TypePtr>& /*inputTypes*/,
       const core::QueryConfig& config,
-      const arg_type<Varchar>* /*text*/) {
+      const arg_type<Varchar>* /*text*/,
+      const arg_type<int32_t>* /*precision*/) {
     timeZone_ = detail::getSessionTimeZone(config);
+    if (timeZone_ != nullptr) {
+      detail::checkFixedOffsetHasNoMinutes(config.sessionTimezone());
+    }
   }
 
   FOLLY_ALWAYS_INLINE bool call(
       out_type<Timestamp>& result,
-      const arg_type<Varchar>& text) {
+      const arg_type<Varchar>& text,
+      const arg_type<int32_t>& precision) {
     const std::string_view input(text.data(), text.size());
-    // Flink's CAST grammar only (DEFAULT_TIMESTAMP_FORMATTER): a space
-    // separator, no zone/offset suffix — "…Z" and "…+08:00" are rejected like
-    // Flink, "24:00:00" is the next day's midnight. An unparseable string
-    // fails the row (CAST does not yield NULL).
     const auto wall = flinkParseTimestamp(input);
     VELOX_USER_CHECK(
         wall.has_value(),
         "Cannot parse '{}' as TIMESTAMP_LTZ",
         std::string(input));
-    // The wall clock is read in the session zone with atZone() semantics: a
-    // DST-gap time lands after the transition instead of failing.
     static const tz::TimeZone& kUtc = *tz::locateZone("UTC");
-    result = Timestamp(
+    Timestamp instant(
         detail::wallClockToInstant(wall.value(), timeZone_ ? *timeZone_ : kUtc),
         wall.value().getNanos());
+    // Truncate to the TARGET precision like Flink's CAST: flinkParseTimestamp
+    // keeps milliseconds, coarser targets drop further digits.
+    const int32_t digits = precision < 9 ? precision : 9;
+    uint64_t unit = 1;
+    for (int32_t i = digits; i < 9; ++i) {
+      unit *= 10;
+    }
+    result = Timestamp(instant.getSeconds(), instant.getNanos() / unit * unit);
     return true;
   }
 

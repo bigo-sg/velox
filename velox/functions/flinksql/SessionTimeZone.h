@@ -36,32 +36,75 @@ inline const tz::TimeZone* getSessionTimeZone(const core::QueryConfig& config) {
 }
 
 // Resolves a session-zone wall clock into the instant it denotes, the way
-// Flink's LocalDateTime.atZone(zone).toInstant() does: a wall clock inside a
-// DST gap lands after the transition (the later offset) instead of failing.
-// Returns UTC epoch seconds.
+// Flink's LocalDateTime.atZone(zone).toInstant() does. Java's rule for the two
+// pathological cases: a wall clock inside a DST gap lands AFTER the transition
+// (the later offset), and a wall clock that occurs twice at the end of DST
+// takes the EARLIER offset. Returns UTC epoch seconds.
 inline int64_t wallClockToInstant(Timestamp wall, const tz::TimeZone& zone) {
   const auto wallSeconds = std::chrono::seconds(wall.getSeconds());
-  std::chrono::seconds utc;
+  // Ambiguous (occurs twice): the earlier offset is Flink's choice.
   try {
-    utc = zone.to_sys(wallSeconds, tz::TimeZone::TChoose::kLatest);
+    return zone.to_sys(wallSeconds, tz::TimeZone::TChoose::kEarliest).count();
   } catch (const tzdb::nonexistent_local_time&) {
-    // Some tzdb builds still throw for a gap under kLatest: step forward
-    // second by second until the wall clock exists (at most the gap length).
+    // A gap: land after the transition. kLatest usually returns it directly;
+    // step forward second by second for tzdb builds that still throw.
+    try {
+      return zone.to_sys(wallSeconds, tz::TimeZone::TChoose::kLatest).count();
+    } catch (const tzdb::nonexistent_local_time&) {
+    }
     auto probe = wallSeconds;
     for (; probe < wallSeconds + std::chrono::hours(2);
          probe += std::chrono::seconds(1)) {
       try {
-        utc = zone.to_sys(probe, tz::TimeZone::TChoose::kLatest);
-        break;
+        return zone.to_sys(probe, tz::TimeZone::TChoose::kLatest).count();
       } catch (const tzdb::nonexistent_local_time&) {
       }
     }
-    if (probe >= wallSeconds + std::chrono::hours(2)) {
-      VELOX_USER_FAIL(
-          "Unresolvable DST gap for wall clock {}", wall.toString());
-    }
+    VELOX_USER_FAIL("Unresolvable DST gap for wall clock {}", wall.toString());
   }
-  return utc.count();
+}
+
+// Flink's TimeZone.getTimeZone accepts fixed-offset IDs of the form
+// GMT[+-]HH:mm (and GMT[+-]HH), but velox's zone lookup only reads the hour
+// digits and would silently turn GMT-08:30 into GMT-08:00. Reject the minutes
+// rather than shift the value.
+inline void checkFixedOffsetHasNoMinutes(std::string_view zoneId) {
+  constexpr std::string_view kGmt = "GMT";
+  if (zoneId.size() < 3 || zoneId.substr(0, 3) != kGmt) {
+    return;
+  }
+  std::string_view rest = zoneId.substr(3);
+  if (rest.empty() || (rest[0] != '+' && rest[0] != '-')) {
+    return;
+  }
+  std::string_view digits = rest.substr(1);
+  const bool hasColon = digits.find(':') != std::string_view::npos;
+  const std::string_view minutes =
+      hasColon ? digits.substr(digits.find(':') + 1) : std::string_view();
+  if (!minutes.empty() && minutes != "00") {
+    VELOX_USER_FAIL(
+        "Unsupported fixed-offset zone '{}': non-zero-minute offsets are not supported; use a region zone id instead.",
+        std::string(zoneId));
+  }
+}
+
+// Maps a Flink TIMESTAMP(n) precision (0..9 fractional digits) onto velox's
+// TimestampPrecision buckets; used by the LTZ string routes the planner passes
+// the precision to.
+inline TimestampPrecision flinkPrecisionToTimestampPrecision(int32_t digits) {
+  switch (digits) {
+    case 0: // rendered at millis, then cut down to the Flink precision
+    case 1:
+    case 2:
+    case 3:
+      return TimestampPrecision::kMilliseconds;
+    case 4:
+    case 5:
+    case 6:
+      return TimestampPrecision::kMicroseconds;
+    default:
+      return TimestampPrecision::kNanoseconds;
+  }
 }
 
 } // namespace facebook::velox::functions::flinksql::detail

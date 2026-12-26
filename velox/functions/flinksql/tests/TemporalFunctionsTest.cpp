@@ -137,17 +137,21 @@ class FlinkLtzStringCastTest : public functions::test::FunctionBaseTest {
     memory::MemoryManager::testingSetInstance({});
   }
 
-  std::string ltzToString(Timestamp instant) {
+  std::string ltzToString(Timestamp instant, int32_t precision = 3) {
     auto result = this->template evaluate<SimpleVector<StringView>>(
-        "ltz_to_string(c0)",
-        makeRowVector({makeFlatVector<Timestamp>({instant})}));
+        "ltz_to_string(c0, c1)",
+        makeRowVector(
+            {makeFlatVector<Timestamp>({instant}),
+             makeFlatVector<int32_t>(std::vector<int32_t>{precision})}));
     return result->valueAt(0).str();
   }
 
-  Timestamp stringToLtz(const std::string& text) {
+  Timestamp stringToLtz(const std::string& text, int32_t precision = 3) {
     auto result = this->template evaluate<SimpleVector<Timestamp>>(
-        "string_to_ltz(c0)",
-        makeRowVector({makeFlatVector<StringView>({StringView(text)})}));
+        "string_to_ltz(c0, c1)",
+        makeRowVector(
+            {makeFlatVector<StringView>({StringView(text)}),
+             makeFlatVector<int32_t>(std::vector<int32_t>{precision})}));
     return result->valueAt(0);
   }
 };
@@ -262,6 +266,63 @@ TEST_F(FlinkLtzStringCastTest, timestampToLtzDstGapLandsAfterTransition) {
     // the same instant: 03:30 PDT = 10:30Z.
     ASSERT_TRUE((result->valueAt(0)) == (Timestamp{1710066600, 0}));
   });
+}
+
+// The routes carry the Flink type precision the planner passes: ltz_to_string
+// pads/truncates the fraction to the SOURCE precision (Flink's CAST keeps
+// trailing zeros), string_to_ltz truncates to the TARGET precision. Plain
+// TIMESTAMP_LTZ is precision 6.
+TEST_F(FlinkLtzStringCastTest, routesCarryTheTypePrecision) {
+  setTimezone("UTC");
+  // 2024-03-15T10:15:30.123456789Z.
+  const Timestamp instant{1710497730, 123456789};
+  EXPECT_EQ("2024-03-15 10:15:30", ltzToString(instant, 0));
+  EXPECT_EQ("2024-03-15 10:15:30.123", ltzToString(instant, 3));
+  EXPECT_EQ("2024-03-15 10:15:30.123456", ltzToString(instant, 6));
+  EXPECT_EQ("2024-03-15 10:15:30.123456789", ltzToString(instant, 9));
+  // Trailing zeros are kept up to the precision, like Flink.
+  EXPECT_EQ(
+      "2024-03-15 10:15:30.000000", ltzToString(Timestamp{1710497730, 0}, 6));
+  // string_to_ltz truncates: the parser floors to millis, coarser targets
+  // floor further.
+  ASSERT_TRUE(
+      (Timestamp{1710497730, 0}) ==
+      (stringToLtz("2024-03-15 10:15:30.123", 0)));
+  ASSERT_TRUE(
+      (Timestamp{1710497730, 123000000}) ==
+      (stringToLtz("2024-03-15 10:15:30.123456", 3)));
+  ASSERT_TRUE(
+      (Timestamp{1710497730, 123000000}) ==
+      (stringToLtz("2024-03-15 10:15:30.123456", 6)));
+  ASSERT_TRUE(
+      (Timestamp{1710497730, 123000000}) ==
+      (stringToLtz("2024-03-15 10:15:30.123456", 9)));
+}
+
+// A wall clock that occurs twice at the end of DST takes the EARLIER offset
+// like Flink's atZone(): America/Los_Angeles folds 02:00 back to 01:00 on
+// 2024-11-03, so 01:30 is 08:30Z (PDT), not 09:30Z (PST).
+TEST_F(FlinkLtzStringCastTest, stringToLtzOverlapTakesEarlierOffset) {
+  setTimezone("America/Los_Angeles");
+  ASSERT_TRUE(
+      (Timestamp{1730622600, 0}) == (stringToLtz("2024-11-03 01:30:00")));
+}
+
+// Flink accepts fixed-offset IDs of the form GMT[+-]HH:mm, but velox's zone
+// lookup only reads the hour digits; a non-zero-minute offset is rejected
+// rather than silently changed to the whole hour.
+TEST_F(FlinkLtzStringCastTest, rejectsNonZeroMinuteFixedOffsetZone) {
+  queryCtx_->testingOverrideConfigUnsafe({
+      {core::QueryConfig::kSessionTimezone, "GMT-08:30"},
+      {core::QueryConfig::kAdjustTimestampToTimezone, "false"},
+  });
+  ASSERT_ANY_THROW(stringToLtz("1970-01-01 00:00:00"));
+  // Whole-hour fixed offsets keep working: GMT-08:00 is 08:00Z.
+  queryCtx_->testingOverrideConfigUnsafe({
+      {core::QueryConfig::kSessionTimezone, "GMT-08:00"},
+      {core::QueryConfig::kAdjustTimestampToTimezone, "false"},
+  });
+  ASSERT_TRUE((Timestamp{28800, 0}) == (stringToLtz("1970-01-01 00:00:00")));
 }
 
 TEST_F(FlinkLtzStringCastTest, bothDirectionsIgnoreAdjustFlag) {

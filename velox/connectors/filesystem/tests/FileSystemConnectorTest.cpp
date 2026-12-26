@@ -1003,6 +1003,104 @@ TEST_F(FileSystemConnectorTest, testPartitionTimeCommitDstGap) {
   }
 }
 
+// A partition time inside a DST overlap (a wall clock that occurs twice)
+// takes the earlier offset, so 2024-11-03 01:30 is 08:30Z (PDT), not 09:30Z.
+TEST_F(FileSystemConnectorTest, testPartitionTimeCommitDstOverlap) {
+  std::shared_ptr<connector::Connector> fsConnector =
+      getConnector(fileSystemConnectorId);
+  std::unordered_map<std::string, std::string> tableParams;
+  tableParams[FileSystemWriteConfig::kPartitionCommitTrigger] =
+      "partition-time";
+  tableParams[FileSystemWriteConfig::kPartitionCommitDelay] = "0 sec";
+  tableParams[FileSystemWriteConfig::kPartitionTimeExtractPattern] =
+      "$dt $hm:30:00";
+  tableParams[FileSystemWriteConfig::kPartitionCommitWatermarkTimeZone] =
+      "America/Los_Angeles";
+  auto queryCtx = createQueryCtx("UTC", false);
+  const auto overlapRow = createInputRowWithPartition("2024-11-03", "01");
+  std::unique_ptr<DataSink> dataSink = fsConnector->createDataSink(
+      inputType,
+      createFsTableHandle({0, 1}, {"dt", "hm"}, tableParams),
+      queryCtx.get(),
+      CommitStrategy::kNoCommit);
+  FileSystemDataSink* fsDataSink =
+      reinterpret_cast<FileSystemDataSink*>(dataSink.get());
+  ASSERT_TRUE(fsDataSink != nullptr);
+  fsDataSink->appendData(overlapRow);
+
+  ASSERT_NO_THROW({
+    fsDataSink->setWatermark(1'730'622'600'000L - 1); // 08:29:59.999Z
+    fsDataSink->snapshot(0);
+    const std::vector<std::string> committed = fsDataSink->commit(0);
+    ASSERT_TRUE(committed.empty());
+    fsDataSink->setWatermark(1'730'622'600'001L); // just past 08:30:00Z
+    const std::vector<std::string> ready = fsDataSink->commit(1);
+    ASSERT_EQ(ready.size(), 1);
+    ASSERT_EQ(ready[0], "dt=2024-11-03/hm=01");
+  });
+
+  auto fs =
+      filesystems::getFileSystem(dataPath, fsConnector->connectorConfig());
+  for (const auto& writerInfo : fsDataSink->getWriteInfos()) {
+    const auto writerParams = writerInfo->writerParameters;
+    const std::string targetFilePath =
+        writerParams.targetDirectory() + "/" + writerParams.targetFileName();
+    if (fs->exists(targetFilePath)) {
+      fs->remove(targetFilePath);
+    }
+  }
+}
+
+// Flink's fixed-offset id grammar allows minutes (GMT-08:30), but velox's zone
+// lookup reads only the hour digits: such a commit zone is rejected instead of
+// silently committing half an hour early.
+TEST_F(
+    FileSystemConnectorTest,
+    testPartitionTimeCommitRejectsMinuteOffsetZone) {
+  std::shared_ptr<connector::Connector> fsConnector =
+      getConnector(fileSystemConnectorId);
+  std::unordered_map<std::string, std::string> tableParams;
+  tableParams[FileSystemWriteConfig::kPartitionCommitTrigger] =
+      "partition-time";
+  tableParams[FileSystemWriteConfig::kPartitionCommitDelay] = "0 sec";
+  tableParams[FileSystemWriteConfig::kPartitionTimeExtractPattern] =
+      "$dt $hm:30:00";
+  tableParams[FileSystemWriteConfig::kPartitionCommitWatermarkTimeZone] =
+      "GMT-08:30";
+  auto queryCtx = createQueryCtx("UTC", false);
+  const auto row = createInputRowWithPartition("2025-07-11", "14");
+  std::unique_ptr<DataSink> dataSink = fsConnector->createDataSink(
+      inputType,
+      createFsTableHandle({0, 1}, {"dt", "hm"}, tableParams),
+      queryCtx.get(),
+      CommitStrategy::kNoCommit);
+  FileSystemDataSink* fsDataSink =
+      reinterpret_cast<FileSystemDataSink*>(dataSink.get());
+  ASSERT_TRUE(fsDataSink != nullptr);
+  fsDataSink->appendData(row);
+
+  try {
+    fsDataSink->setWatermark(0);
+    fsDataSink->snapshot(0);
+    fsDataSink->commit(0);
+    FAIL() << "expected the minute-offset commit zone to be rejected";
+  } catch (const VeloxUserError& err) {
+    ASSERT_NE(
+        std::string(err.what()).find("non-zero-minute"), std::string::npos);
+  }
+
+  auto fs =
+      filesystems::getFileSystem(dataPath, fsConnector->connectorConfig());
+  for (const auto& writerInfo : fsDataSink->getWriteInfos()) {
+    const auto writerParams = writerInfo->writerParameters;
+    const std::string targetFilePath =
+        writerParams.targetDirectory() + "/" + writerParams.targetFileName();
+    if (fs->exists(targetFilePath)) {
+      fs->remove(targetFilePath);
+    }
+  }
+}
+
 TEST_F(FileSystemConnectorTest, testPartitionTimeCommitLateDataRecommit) {
   std::shared_ptr<connector::Connector> fsConnector =
       getConnector(fileSystemConnectorId);

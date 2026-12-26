@@ -972,23 +972,18 @@ const int64_t FileSystemDataSink::extractTimestampFromPartitionName(
           });
 
   // The extracted pattern is a wall clock; resolve it against the partition
-  // commit time zone (sink.partition-commit.watermark-time-zone, Flink's
-  // sink.partition-commit.watermark-time-zone) before comparing with the
-  // watermark. This zone is deliberately independent of
-  // adjust_timestamp_to_session_timezone: that presto flag governs the
-  // wall-as-UTC storage convention of the no-timezone TIMESTAMP, while a
-  // partition-time trigger always needs a zone to turn the partition's wall
-  // clock into an instant. Falls back to the session timezone, then UTC.
+  // commit zone before comparing it with the watermark. Flink defaults
+  // sink.partition-commit.watermark-time-zone to UTC; the session timezone and
+  // the adjust flag are never consulted.
   const auto commitZoneName =
       writeConfig_->getPartitionCommitWatermarkTimeZone();
-  // Flink defaults the commit zone to UTC (not the session zone): with the
-  // option unset an Asia/Shanghai session must not commit hm=14 at 06:00Z.
   const std::string zoneName = commitZoneName.empty() ? "UTC" : commitZoneName;
+  functions::flinksql::detail::checkFixedOffsetHasNoMinutes(zoneName);
   const auto* commitTimeZone = tz::locateZone(zoneName);
-  // atZone() semantics: a DST-gap wall clock lands after the transition.
-  const int64_t utcSeconds =
-      facebook::velox::functions::flinksql::detail::wallClockToInstant(
-          timestamp, *commitTimeZone);
+  // atZone() semantics: a DST-gap wall clock lands after the transition, an
+  // ambiguous one takes the earlier offset.
+  const int64_t utcSeconds = functions::flinksql::detail::wallClockToInstant(
+      timestamp, *commitTimeZone);
   timestamp = Timestamp(utcSeconds, timestamp.getNanos());
 
   return timestamp.toMillis();
