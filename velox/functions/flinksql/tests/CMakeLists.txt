@@ -49,7 +49,7 @@ if(${VELOX_ENABLE_AGGREGATES})
   target_sources(
     velox_functions_flinksql_test
     PRIVATE AverageAggregationTest.cpp CountAggregationTest.cpp
-            SumAggregationTest.cpp)
+            MinMaxAggregationTest.cpp SumAggregationTest.cpp)
   target_link_libraries(
     velox_functions_flinksql_test velox_functions_flink_aggregates
     velox_functions_aggregates_test_lib velox_aggregates)
