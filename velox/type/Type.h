@@ -720,6 +720,12 @@ class ScalarType : public CanProvideCustomComparisonType<KIND> {
     return Type::hasSameTypeId(other);
   }
 
+  // Declared here so that a kind can specialize type identity (operator==)
+  // the same way it can specialize equivalence.
+  bool equals(const Type& other) const override {
+    return Type::equals(other);
+  }
+
   // TODO: velox implementation is in cpp
   folly::dynamic serialize() const override {
     folly::dynamic obj = folly::dynamic::object;
@@ -1253,6 +1259,59 @@ using DoubleType = ScalarType<TypeKind::DOUBLE>;
 using TimestampType = ScalarType<TypeKind::TIMESTAMP>;
 using VarcharType = ScalarType<TypeKind::VARCHAR>;
 using VarbinaryType = ScalarType<TypeKind::VARBINARY>;
+
+/// The Flink TIMESTAMP(p) / TIMESTAMP(p) WITH LOCAL TIME ZONE types: the velox
+/// TIMESTAMP storage (and, hence, functions) plus the Flink precision and
+/// time-zone kind as metadata that travels with the type through serde. The
+/// metadata takes part in neither the type name (so every function signature
+/// over TIMESTAMP accepts them) nor the weak type equivalence that signature
+/// matching uses. It does take part in type identity (operator==): two types
+/// that differ in precision or time-zone kind are not the same type.
+template <>
+inline bool ScalarType<TypeKind::TIMESTAMP>::equivalent(
+    const Type& other) const {
+  return other.kind() == TypeKind::TIMESTAMP;
+}
+
+class FlinkTimestampType : public TimestampType {
+ public:
+  explicit FlinkTimestampType(int precision, bool localZoned = false);
+
+  int precision() const {
+    return precision_;
+  }
+
+  bool localZoned() const {
+    return localZoned_;
+  }
+
+  std::string toString() const override {
+    return (localZoned_ ? "TIMESTAMP_LTZ(" : "TIMESTAMP(") +
+        std::to_string(precision_) + ")";
+  }
+
+  bool equivalent(const Type& other) const override;
+
+  /// Identity with the precision and the time-zone kind included.
+  bool equals(const Type& other) const override;
+
+  folly::dynamic serialize() const override;
+
+ private:
+  const int precision_;
+  const bool localZoned_;
+};
+
+template <>
+inline bool ScalarType<TypeKind::TIMESTAMP>::equals(const Type& other) const {
+  // A plain TIMESTAMP is not identical to a Flink timestamp type, which
+  // carries precision and time-zone metadata.
+  return other.kind() == TypeKind::TIMESTAMP &&
+      dynamic_cast<const FlinkTimestampType*>(&other) == nullptr;
+}
+
+std::shared_ptr<const FlinkTimestampType> FLINK_TIMESTAMP(int precision);
+std::shared_ptr<const FlinkTimestampType> FLINK_TIMESTAMP_LTZ(int precision);
 
 constexpr long kMillisInSecond = 1000;
 constexpr long kMillisInMinute = 60 * kMillisInSecond;

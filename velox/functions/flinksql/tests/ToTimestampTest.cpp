@@ -449,4 +449,33 @@ TEST_F(ToTimestampTest, TwoArgColumnFormatMultiRow) {
   EXPECT_TRUE(mixedResult->isNullAt(1));
 }
 
+// The Flink TIMESTAMP(p) types carry precision and time-zone kind as metadata
+// on the velox TIMESTAMP storage: a call declared with one of them accepts a
+// function registered for TIMESTAMP, and a column of the type keeps its
+// metadata through a projection.
+TEST_F(ToTimestampTest, FlinkTimestampTypeMetadataTravelsWithExpressions) {
+  auto input = makeRowVector(
+      {makeNullableFlatVector<std::string>({std::nullopt}, VARCHAR())});
+  auto expr = std::make_shared<core::CallTypedExpr>(
+      FLINK_TIMESTAMP(3),
+      std::vector<core::TypedExprPtr>{std::make_shared<core::ConstantTypedExpr>(
+          VARCHAR(), variant(std::string("2026-09-11 10:00:00")))},
+      "to_timestamp");
+  auto result = evaluate(expr, input);
+  EXPECT_EQ("TIMESTAMP(3)", result->type()->toString());
+  EXPECT_STREQ("TIMESTAMP", result->type()->name());
+  EXPECT_EQ(
+      3,
+      std::dynamic_pointer_cast<const FlinkTimestampType>(result->type())
+          ->precision());
+
+  auto data = makeRowVector({makeNullableFlatVector<Timestamp>(
+      {Timestamp(1789120800, 0)}, FLINK_TIMESTAMP_LTZ(6))});
+  auto ltzResult = evaluate("c0", data);
+  EXPECT_EQ("TIMESTAMP_LTZ(6)", ltzResult->type()->toString());
+  EXPECT_EQ(
+      Timestamp(1789120800, 0),
+      ltzResult->asFlatVector<Timestamp>()->valueAt(0));
+}
+
 } // namespace facebook::velox::functions::flinksql::test

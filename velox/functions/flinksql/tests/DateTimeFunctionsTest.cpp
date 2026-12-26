@@ -71,6 +71,51 @@ TEST_F(DateTimeFunctionsTest, fromUnixtimeDefaultFormat) {
   EXPECT_EQ("9999-12-31 23:59:59", fromUnixtime(253402300799));
 }
 
+TEST_F(DateTimeFunctionsTest, fromUnixtimeLowerMillisecondBoundary) {
+  // 1152921504606846976 * 1000 wraps to the smallest millisecond value. Such
+  // instants lie beyond the date library's year range; Flink formats them
+  // with the zone's standard offset.
+  setSessionTimezone("UTC");
+  EXPECT_EQ("292269055-12-02 16:47:04", fromUnixtime(1152921504606846976L));
+  EXPECT_EQ("292278994-08-17 07:12:55", fromUnixtime(9223372036854775L));
+
+  setSessionTimezone("Asia/Shanghai");
+  EXPECT_EQ("292269055-12-03 00:47:04", fromUnixtime(1152921504606846976L));
+
+  setSessionTimezone("America/New_York");
+  EXPECT_EQ("292269055-12-02 11:47:04", fromUnixtime(1152921504606846976L));
+  EXPECT_EQ("292278994-08-17 02:12:55", fromUnixtime(9223372036854775L));
+}
+
+TEST_F(DateTimeFunctionsTest, fromUnixtimeBeforeGregorianCutover) {
+  // Java's calendar renders instants before 1582-10-15 in the Julian calendar.
+  setSessionTimezone("UTC");
+  EXPECT_EQ("1582-10-15 00:00:00", fromUnixtime(-12219292800L));
+  EXPECT_EQ("1582-10-04 23:59:59", fromUnixtime(-12219292801L));
+  EXPECT_EQ("0001-01-03 00:00:00", fromUnixtime(-62135596800L));
+  EXPECT_EQ("0999-12-27 00:00:00", fromUnixtime(-30610224000L));
+}
+
+TEST_F(DateTimeFunctionsTest, fromUnixtimeOutOfRangeWrapsLikeFlink) {
+  // Flink's `unixtime * 1000` overflows silently: the extremes wrap to -1000 ms
+  // and 0 ms instead of failing the job.
+  setSessionTimezone("UTC");
+  EXPECT_EQ(
+      "1969-12-31 23:59:59", fromUnixtime(std::numeric_limits<int64_t>::max()));
+  EXPECT_EQ(
+      "1970-01-01 00:00:00", fromUnixtime(std::numeric_limits<int64_t>::min()));
+  EXPECT_EQ(
+      "", fromUnixtime(std::numeric_limits<int64_t>::max(), std::string("")));
+
+  // A wrapped value that is not a whole second still floors to the second
+  // before, as java.util.Date does: 18446744073709551000 ms wraps to -616 ms.
+  EXPECT_EQ("1969-12-31 23:59:59", fromUnixtime(18446744073709551L));
+
+  setSessionTimezone("Asia/Shanghai");
+  EXPECT_EQ(
+      "1970-01-01 07:59:59", fromUnixtime(std::numeric_limits<int64_t>::max()));
+}
+
 TEST_F(DateTimeFunctionsTest, fromUnixtimeSessionTimezone) {
   setSessionTimezone("Asia/Shanghai");
   EXPECT_EQ("2025-10-09 16:53:20", fromUnixtime(1760000000));
@@ -117,11 +162,37 @@ TEST_F(DateTimeFunctionsTest, unixTimestampDefaultFormat) {
 
   setSessionTimezone("Asia/Shanghai");
   EXPECT_EQ(1789092000, unixTimestamp("2026-09-11 10:00:00"));
+
+  // Flink parses with SimpleDateFormat, which ignores the text left after
+  // the pattern.
+  EXPECT_EQ(1789092000, unixTimestamp("2026-09-11 10:00:00.000"));
+  EXPECT_EQ(1789092000, unixTimestamp("2026-09-11 10:00:00.123456"));
+  EXPECT_EQ(1789092000, unixTimestamp("2026-09-11 10:00:00abc"));
+}
+
+TEST_F(DateTimeFunctionsTest, unixTimestampTextAfterPattern) {
+  setSessionTimezone("UTC");
+  // SimpleDateFormat.parse ignores the text after the pattern and keeps its
+  // lenient calendar: February 30 rolls over to March 1.
+  EXPECT_EQ(1709251200, unixTimestamp("2024-02-30 00:00:00suffix"));
+  // A long text after the pattern is not parsed once per character.
+  EXPECT_EQ(
+      1704067200,
+      unixTimestamp("2024-01-01 00:00:00" + std::string(16 * 1024, 'x')));
 }
 
 TEST_F(DateTimeFunctionsTest, unixTimestampCustomFormat) {
   setSessionTimezone("Asia/Shanghai");
   EXPECT_EQ(1789056000, unixTimestamp("2026-09-11", "yyyy-MM-dd"));
+  EXPECT_EQ(
+      1789092000,
+      unixTimestamp("2026-09-11 10:00:00.123", "yyyy-MM-dd HH:mm:ss"));
+  EXPECT_EQ(
+      1789092000,
+      unixTimestamp("2026-09-11 10:00:00abc", "yyyy-MM-dd HH:mm:ss"));
+  EXPECT_EQ(
+      1789092000,
+      unixTimestamp("2026-09-11 10:00:00.123", "yyyy-MM-dd HH:mm:ss.SSS"));
 }
 
 TEST_F(DateTimeFunctionsTest, unixTimestampDstRepeatedTime) {

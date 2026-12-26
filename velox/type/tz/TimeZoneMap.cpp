@@ -194,7 +194,7 @@ std::string normalizeTimeZone(const std::string& originalZoneId) {
   bool startsWithGmt = startsWith(zoneId, "gmt");
   bool startsWithUt = !startsWithUtc && startsWith(zoneId, "ut");
 
-  // Check for Etc/GMT(+/-)H[H] UTC(+/-)H[H] GMT(+/-)H[H] UT(+/-)H[H] patterns.
+  // Check for Etc/GMT, UTC, GMT or UT followed by a signed offset.
   if ((zoneId.size() > 4 && (startsWithUtc || startsWithGmt)) ||
       (zoneId.size() > 3 && startsWithUt)) {
     if (startsWithUtc || startsWithGmt) {
@@ -204,34 +204,17 @@ std::string normalizeTimeZone(const std::string& originalZoneId) {
       zoneId = zoneId.substr(2);
     }
 
-    char signChar = zoneId[0];
-
-    if (signChar == '+' || signChar == '-') {
+    if (zoneId[0] == '+' || zoneId[0] == '-') {
+      std::string offset(zoneId);
       // ETC flips the sign for GMT.
       if (startsWithEtc && startsWithGmt) {
-        signChar = (signChar == '-') ? '+' : '-';
+        offset[0] = (offset[0] == '-') ? '+' : '-';
       }
-
-      // Extract the tens and ones characters for the hour.
-      char hourTens;
-      char hourOnes;
-
-      if (zoneId.size() == 2) {
-        hourTens = '0';
-        hourOnes = zoneId[1];
-      } else {
-        hourTens = zoneId[1];
-        hourOnes = zoneId[2];
+      if (offset.size() == 2) {
+        offset.insert(1, 1, '0');
       }
-
-      // Prevent it from returning -00:00, which is just utc.
-      if (hourTens == '0' && hourOnes == '0') {
-        return "utc";
-      }
-
-      if (isDigit(hourTens) && isDigit(hourOnes)) {
-        return std::string() + signChar + hourTens + hourOnes + ":00";
-      }
+      offset = normalizeTimeZoneOffset(offset);
+      return offset == "+00:00" || offset == "-00:00" ? "utc" : offset;
     }
   }
 

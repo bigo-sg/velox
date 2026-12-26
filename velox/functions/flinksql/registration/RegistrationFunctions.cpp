@@ -26,6 +26,7 @@ void registerFunctions(const std::string& prefix) {
   registerLogicalFunctions(prefix);
   registerStringFunctions(prefix);
   registerTemporalFunctions(prefix);
+  registerTimestampCastFunctions(prefix);
 }
 
 } // namespace facebook::velox::functions::flinksql

@@ -30,6 +30,7 @@ namespace detail {
 
 constexpr int64_t kMillisPerDay = 86'400'000;
 constexpr int64_t kMicrosPerMilli = 1'000;
+constexpr uint64_t kNanosPerMilli = 1'000'000;
 
 // Calendar-aware date add with end-of-month clamping, copied from
 // prestosql/DateTimeImpl.h to avoid a cross-namespace include.
@@ -100,8 +101,7 @@ inline Timestamp addToTimestamp(
       Timestamp::fromMillis(outTimestamp.time_since_epoch().count());
   return Timestamp(
       milliTimestamp.getSeconds(),
-      milliTimestamp.getNanos() +
-          timestamp.getNanos() % static_cast<uint64_t>(kMicrosPerMilli));
+      milliTimestamp.getNanos() + timestamp.getNanos() % kNanosPerMilli);
 }
 
 // Flink adds interval millis to a TIMESTAMP keeping its sub-millisecond part

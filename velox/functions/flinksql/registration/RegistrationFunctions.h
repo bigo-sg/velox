@@ -30,5 +30,6 @@ void registerJsonFunctions(const std::string& prefix = "");
 void registerLogicalFunctions(const std::string& prefix = "");
 void registerStringFunctions(const std::string& prefix = "");
 void registerTemporalFunctions(const std::string& prefix = "");
+void registerTimestampCastFunctions(const std::string& prefix = "");
 
 } // namespace facebook::velox::functions::flinksql
