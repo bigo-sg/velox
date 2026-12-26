@@ -243,6 +243,7 @@ struct LtzToStringFunction {
       out_type<Varchar>& result,
       const arg_type<Timestamp>& instant,
       const arg_type<int32_t>& precision) {
+    detail::checkFlinkPrecision(precision);
     auto local = instant;
     if (timeZone_ != nullptr) {
       local.toTimezone(*timeZone_);
@@ -299,6 +300,7 @@ struct StringToLtzFunction {
       out_type<Timestamp>& result,
       const arg_type<Varchar>& text,
       const arg_type<int32_t>& precision) {
+    detail::checkFlinkPrecision(precision);
     const std::string_view input(text.data(), text.size());
     const auto wall = flinkParseTimestamp(input);
     VELOX_USER_CHECK(

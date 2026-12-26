@@ -325,6 +325,24 @@ TEST_F(FlinkLtzStringCastTest, rejectsNonZeroMinuteFixedOffsetZone) {
   ASSERT_TRUE((Timestamp{28800, 0}) == (stringToLtz("1970-01-01 00:00:00")));
 }
 
+// The precision argument is validated before any formatting or scaling: a
+// Flink TIMESTAMP(n) precision runs from 0 to 9, and the planner only ever
+// passes those, but the entries are callable directly.
+TEST_F(FlinkLtzStringCastTest, rejectsPrecisionOutsideZeroToNine) {
+  const Timestamp instant{1710497730, 123456789};
+  for (int32_t precision : {-55, -1, 10, 100}) {
+    ASSERT_ANY_THROW(ltzToString(instant, precision));
+    ASSERT_ANY_THROW(stringToLtz("2024-03-15 10:15:30.123", precision));
+  }
+  try {
+    ltzToString(instant, -55);
+    FAIL() << "expected the negative precision to be rejected";
+  } catch (const VeloxUserError& err) {
+    ASSERT_NE(
+        std::string(err.what()).find("between 0 and 9"), std::string::npos);
+  }
+}
+
 TEST_F(FlinkLtzStringCastTest, bothDirectionsIgnoreAdjustFlag) {
   queryCtx_->testingOverrideConfigUnsafe({
       {core::QueryConfig::kSessionTimezone, "Asia/Shanghai"},

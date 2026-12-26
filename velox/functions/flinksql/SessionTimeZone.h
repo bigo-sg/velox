@@ -88,6 +88,16 @@ inline void checkFixedOffsetHasNoMinutes(std::string_view zoneId) {
   }
 }
 
+// A Flink TIMESTAMP(n) precision runs from 0 to 9. The planner only ever
+// passes those, but the entries taking a precision are callable directly, and
+// the formatting/scaling below assumes the range.
+inline void checkFlinkPrecision(int32_t precision) {
+  VELOX_USER_CHECK(
+      precision >= 0 && precision <= 9,
+      "TIMESTAMP_LTZ precision must be between 0 and 9 (both inclusive), got {}",
+      precision);
+}
+
 // Maps a Flink TIMESTAMP(n) precision (0..9 fractional digits) onto velox's
 // TimestampPrecision buckets; used by the LTZ string routes the planner passes
 // the precision to.
