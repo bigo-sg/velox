@@ -40,6 +40,10 @@ using namespace facebook::velox::functions::aggregate;
 namespace facebook::velox::aggregate::flinksql::test {
 namespace {
 
+TypePtr stateTypeFor(const TypePtr& t) {
+  return ROW({t, BIGINT(), MAP(t, BIGINT())});
+}
+
 using Step = core::AggregationNode::Step;
 
 class AggregateLab {
@@ -251,7 +255,7 @@ class MinMaxAggregateTest : public testing::Test,
       const std::vector<T>& inputValues,
       T small,
       T large) {
-    const auto intermediateType = MAP(type, BIGINT());
+    const auto intermediateType = stateTypeFor(type);
     const auto input = makeFlatVector<T>(inputValues, type);
     for (const auto& name : {"min_with_retract", "max_with_retract"}) {
       AggregateLab partial(
@@ -278,7 +282,7 @@ class MinMaxAggregateTest : public testing::Test,
     if (vector->isNullAt(0)) {
       return result;
     }
-    const auto* maps = vector->as<MapVector>();
+    const auto* maps = vector->as<RowVector>()->childAt(2)->as<MapVector>();
     const auto* keys = maps->mapKeys()->asFlatVector<int32_t>();
     const auto* values = maps->mapValues()->asFlatVector<int64_t>();
     for (vector_size_t i = maps->offsetAt(0);
@@ -348,17 +352,17 @@ TEST_F(MinMaxAggregateTest, ordinaryEmptyAllNullAndGrouped) {
       "min_with_retract",
       Step::kPartial,
       INTEGER(),
-      MAP(INTEGER(), BIGINT()),
+      stateTypeFor(INTEGER()),
       2);
   partial.addRaw(input, false, {0, 1, 0, 1});
-  auto state = partial.extractAccumulators(MAP(INTEGER(), BIGINT()));
+  auto state = partial.extractAccumulators(stateTypeFor(INTEGER()));
 
   AggregateLab final(
       pool(),
       "min_with_retract",
       Step::kFinal,
       INTEGER(),
-      MAP(INTEGER(), BIGINT()),
+      stateTypeFor(INTEGER()),
       2);
   final.addIntermediate(state, false, {0, 1});
   expectValues<int32_t>(final.extractValues(INTEGER()), {3, 8});
@@ -400,7 +404,7 @@ TEST_F(MinMaxAggregateTest, ordinaryFloatingPointUsesJavaOperators) {
 TEST_F(MinMaxAggregateTest, retractFloatingPointUsesJavaCompareTo) {
   const auto testType = [&](auto tag, const TypePtr& type) {
     using T = decltype(tag);
-    const auto intermediateType = MAP(type, BIGINT());
+    const auto intermediateType = stateTypeFor(type);
     const T nan = std::numeric_limits<T>::quiet_NaN();
     const auto input =
         makeFlatVector<T>(std::vector<T>{nan, T{1}, -T{0}, T{0}}, type);
@@ -474,7 +478,7 @@ TEST_F(MinMaxAggregateTest, retractAllTypesAndNullInputs) {
       Timestamp(100, 100),
       Timestamp(100, 900));
 
-  const auto intermediateType = MAP(INTEGER(), BIGINT());
+  const auto intermediateType = stateTypeFor(INTEGER());
   AggregateLab nulls(
       pool(), "min_with_retract", Step::kSingle, INTEGER(), intermediateType);
   const auto nullInput = makeAllNullFlatVector<int32_t>(3);
@@ -485,7 +489,7 @@ TEST_F(MinMaxAggregateTest, retractAllTypesAndNullInputs) {
 }
 
 TEST_F(MinMaxAggregateTest, retractNonCurrentAndRepeatedCurrentExtreme) {
-  const auto intermediateType = MAP(INTEGER(), BIGINT());
+  const auto intermediateType = stateTypeFor(INTEGER());
   AggregateLab min(
       pool(), "min_with_retract", Step::kSingle, INTEGER(), intermediateType);
   min.addRaw(makeFlatVector<int32_t>({1, 1, 2, 3}), true);
@@ -508,7 +512,7 @@ TEST_F(MinMaxAggregateTest, retractNonCurrentAndRepeatedCurrentExtreme) {
 }
 
 TEST_F(MinMaxAggregateTest, retractAllAndOverRetractDebt) {
-  const auto intermediateType = MAP(INTEGER(), BIGINT());
+  const auto intermediateType = stateTypeFor(INTEGER());
   AggregateLab all(
       pool(), "min_with_retract", Step::kSingle, INTEGER(), intermediateType);
   all.addRaw(makeFlatVector<int32_t>({1, 2}), true);
@@ -523,13 +527,13 @@ TEST_F(MinMaxAggregateTest, retractAllAndOverRetractDebt) {
   debt.addRaw(makeFlatVector<int32_t>(std::vector<int32_t>{5}), true);
   expectValue<int32_t>(debt.extractValues(INTEGER()), 5);
   debt.addRaw(makeFlatVector<int32_t>({3, 3}), true);
-  expectValue<int32_t>(debt.extractValues(INTEGER()), 5);
+  expectValue<int32_t>(debt.extractValues(INTEGER()), 3);
   debt.addRaw(makeFlatVector<int32_t>(std::vector<int32_t>{3}), true);
   expectValue<int32_t>(debt.extractValues(INTEGER()), 3);
 }
 
 TEST_F(MinMaxAggregateTest, retractVarcharOwnsKeysAcrossRestore) {
-  const auto intermediateType = MAP(VARCHAR(), BIGINT());
+  const auto intermediateType = stateTypeFor(VARCHAR());
   const auto apple = "apple-long-value-111"_sv;
   const auto pear = "pear-long-value-000"_sv;
   const auto zebra = "zebra-long-value-222"_sv;
@@ -564,8 +568,10 @@ TEST_F(MinMaxAggregateTest, retractVarcharOwnsKeysAcrossRestore) {
   expectValue<StringView>(max.extractValues(VARCHAR()), pear);
 
   const auto debt = "ghost-long-negative"_sv;
-  VectorPtr debtState =
-      makeMapVector<StringView, int64_t>({{{debt, -1}}}, intermediateType);
+  VectorPtr debtState = makeRowVector(
+      {makeNullableFlatVector<StringView>({std::nullopt}),
+       makeFlatVector<int64_t>(std::vector<int64_t>{0}),
+       makeMapVector<StringView, int64_t>({{{debt, -1}}})});
   AggregateLab negative(
       pool(), "min_with_retract", Step::kFinal, VARCHAR(), intermediateType);
   negative.addIntermediate(debtState, true);
@@ -579,8 +585,8 @@ TEST_F(MinMaxAggregateTest, retractVarcharOwnsKeysAcrossRestore) {
   expectValue<StringView>(negative.extractValues(VARCHAR()), debt);
 }
 
-TEST_F(MinMaxAggregateTest, negativeCountsNeverParticipateInExtreme) {
-  const auto intermediateType = MAP(INTEGER(), BIGINT());
+TEST_F(MinMaxAggregateTest, negativeCountsDoNotSetInitialExtreme) {
+  const auto intermediateType = stateTypeFor(INTEGER());
   AggregateLab min(
       pool(), "min_with_retract", Step::kSingle, INTEGER(), intermediateType);
   min.retract(makeFlatVector<int32_t>(std::vector<int32_t>{1}));
@@ -595,19 +601,21 @@ TEST_F(MinMaxAggregateTest, negativeCountsNeverParticipateInExtreme) {
 }
 
 TEST_F(MinMaxAggregateTest, mergeSignedMapsAndNegativeOnlyRoundTrip) {
-  const auto intermediateType = MAP(INTEGER(), BIGINT());
+  const auto intermediateType = stateTypeFor(INTEGER());
   AggregateLab positive(
       pool(), "max_with_retract", Step::kPartial, INTEGER(), intermediateType);
   positive.addRaw(makeFlatVector<int32_t>({1, 1, 2, 5, 5, 5}));
   auto positiveState = positive.extractAccumulators(intermediateType);
 
-  auto negativeState = makeMapVector<int32_t, int64_t>(
-      {{{1, -2}, {5, -4}, {7, -2}}}, intermediateType);
+  auto negativeState = makeRowVector(
+      {makeNullableFlatVector<int32_t>({std::nullopt}),
+       makeFlatVector<int64_t>(std::vector<int64_t>{0}),
+       makeMapVector<int32_t, int64_t>({{{1, -2}, {5, -4}, {7, -2}}})});
   AggregateLab merged(
       pool(), "max_with_retract", Step::kFinal, INTEGER(), intermediateType);
   merged.addIntermediate(positiveState, true);
   merged.addIntermediate(negativeState, true);
-  expectValue<int32_t>(merged.extractValues(INTEGER()), 2);
+  expectValue<int32_t>(merged.extractValues(INTEGER()), 7);
   EXPECT_EQ(
       (std::map<int32_t, int64_t>{{2, 1}, {5, -1}, {7, -2}}),
       readIntMap(merged.extractAccumulators(intermediateType)));
@@ -633,13 +641,51 @@ TEST_F(MinMaxAggregateTest, mergeSignedMapsAndNegativeOnlyRoundTrip) {
   restored.addIntermediate(restoredState, true);
   expectValue<int32_t>(restored.extractValues(INTEGER()), std::nullopt);
   restored.addRaw(makeFlatVector<int32_t>({2, 7, 7}), true);
-  expectValue<int32_t>(restored.extractValues(INTEGER()), 2);
+  expectValue<int32_t>(restored.extractValues(INTEGER()), 7);
   restored.addRaw(makeFlatVector<int32_t>(std::vector<int32_t>{7}), true);
   expectValue<int32_t>(restored.extractValues(INTEGER()), 7);
 }
 
+TEST_F(MinMaxAggregateTest, cancelledKeyRemainsExtremeAfterRestore) {
+  const auto state = stateTypeFor(VARCHAR());
+  const auto middle = "middle-long-value"_sv;
+  for (const auto& name : {"min_with_retract", "max_with_retract"}) {
+    const auto key = std::string(name) == "min_with_retract"
+        ? "apple-long-value"_sv
+        : "zebra-long-value"_sv;
+    AggregateLab restored(pool(), name, Step::kFinal, VARCHAR(), state);
+    {
+      AggregateLab partial(pool(), name, Step::kPartial, VARCHAR(), state);
+      partial.retract(makeFlatVector<StringView>(std::vector<StringView>{key}));
+      partial.addRaw(makeFlatVector<StringView>({middle, key}));
+      expectValue<StringView>(partial.extractValues(VARCHAR()), key);
+      restored.addIntermediate(partial.extractAccumulators(state), true);
+    }
+    expectValue<StringView>(restored.extractValues(VARCHAR()), key);
+    restored.retract(
+        makeFlatVector<StringView>(std::vector<StringView>{middle}));
+    EXPECT_TRUE(restored.extractValues(VARCHAR())->isNullAt(0));
+  }
+}
+
+TEST_F(MinMaxAggregateTest, rebuildAfterMergingAllPartialStates) {
+  const auto state = stateTypeFor(INTEGER());
+  AggregateLab partial(
+      pool(), "max_with_retract", Step::kPartial, INTEGER(), state, 3);
+  partial.addRaw(makeFlatVector<int32_t>({4, 1}), false, {0, 2});
+  partial.retract(makeFlatVector<int32_t>({4, 5}), {1, 2});
+  auto input = partial.extractAccumulators(state);
+  for (bool single : {true, false}) {
+    AggregateLab result(
+        pool(), "max_with_retract", Step::kFinal, INTEGER(), state);
+    result.addIntermediate(input, single, {0, 0, 0});
+    // Flink scans all remaining keys, including the negative entry for 5.
+    expectValue<int32_t>(result.extractValues(INTEGER()), 5);
+  }
+}
+
 TEST_F(MinMaxAggregateTest, groupedRetraction) {
-  const auto intermediateType = MAP(INTEGER(), BIGINT());
+  const auto intermediateType = stateTypeFor(INTEGER());
   AggregateLab min(
       pool(),
       "min_with_retract",
@@ -661,22 +707,22 @@ TEST_F(MinMaxAggregateTest, rejectsInvalidRetractState) {
     for (const auto step : {Step::kIntermediate, Step::kFinal}) {
       const TypePtr result = step == Step::kFinal
           ? TypePtr(INTEGER())
-          : TypePtr(MAP(INTEGER(), BIGINT()));
+          : TypePtr(stateTypeFor(INTEGER()));
       for (const auto& state : std::vector<TypePtr>{
                INTEGER(),
                MAP(INTEGER(), INTEGER()),
-               MAP(INTEGER(), DOUBLE())}) {
+               ROW({INTEGER(), BIGINT(), MAP(INTEGER(), DOUBLE())})}) {
         VELOX_ASSERT_THROW(
             exec::Aggregate::create(
                 name, step, {state}, result, core::QueryConfig({})),
-            "requires MAP(T, BIGINT)");
+            "requires ROW(T, BIGINT, MAP(T, BIGINT))");
       }
     }
   }
 }
 
 TEST_F(MinMaxAggregateTest, companionsAndUnsupportedRegistrations) {
-  const auto intermediateType = MAP(INTEGER(), BIGINT());
+  const auto intermediateType = stateTypeFor(INTEGER());
   for (const auto& name :
        {"min", "max", "min_with_retract", "max_with_retract"}) {
     const auto companions = exec::getCompanionFunctionSignatures(name);

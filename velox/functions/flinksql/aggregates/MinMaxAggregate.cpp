@@ -92,19 +92,20 @@ std::vector<exec::AggregateFunctionSignaturePtr> retractableSignatures() {
         "varchar",
         "date",
         "timestamp"}) {
-    signatures.push_back(
-        exec::AggregateFunctionSignatureBuilder()
-            .returnType(type)
-            .intermediateType(fmt::format("map({},bigint)", type))
-            .argumentType(type)
-            .build());
+    signatures.push_back(exec::AggregateFunctionSignatureBuilder()
+                             .returnType(type)
+                             .intermediateType(fmt::format(
+                                 "row({0},bigint,map({0},bigint))", type))
+                             .argumentType(type)
+                             .build());
   }
   signatures.push_back(
       exec::AggregateFunctionSignatureBuilder()
           .integerVariable("a_precision")
           .integerVariable("a_scale")
           .returnType("DECIMAL(a_precision, a_scale)")
-          .intermediateType("map(DECIMAL(a_precision, a_scale),bigint)")
+          .intermediateType(
+              "row(DECIMAL(a_precision, a_scale),bigint,map(DECIMAL(a_precision, a_scale),bigint))")
           .argumentType("DECIMAL(a_precision, a_scale)")
           .build());
   return signatures;
@@ -295,6 +296,10 @@ class OrdinaryFloatingMinMaxAggregate final : public exec::Aggregate {
   DecodedVector decoded_;
 };
 
+TypePtr retractStateType(const TypePtr& type) {
+  return ROW({type, BIGINT(), MAP(type, BIGINT())});
+}
+
 template <bool kMin>
 struct RetractableMinMaxAggregate {
   template <typename T>
@@ -306,13 +311,15 @@ struct RetractableMinMaxAggregate {
         MinMaxEqual<T>,
         AlignedStlAllocator<std::pair<const T, int64_t>, 16>>;
 
-    // This is the only authoritative state. The extreme/activeDistinct fields
-    // below are caches derived from positive entries and are not serialized.
+    // Flink updates the extreme before cancelling a negative count. It may
+    // therefore outlive its map entry and must be owned and serialized
+    // separately.
     CountMap counts;
     ::facebook::velox::aggregate::ValueSet strings_;
     T extreme{};
     int64_t activeDistinct{0};
     bool hasExtreme{false};
+    bool needsRebuild{false};
 
     explicit Accumulator(HashStringAllocator* allocator)
         : counts{AlignedStlAllocator<std::pair<const T, int64_t>, 16>(
@@ -320,6 +327,7 @@ struct RetractableMinMaxAggregate {
           strings_(allocator) {}
 
     ~Accumulator() {
+      clearExtreme();
       if constexpr (std::is_same_v<T, StringView>) {
         for (const auto& [value, count] : counts) {
           strings_.free(value);
@@ -335,13 +343,33 @@ struct RetractableMinMaxAggregate {
       }
     }
 
+    void clearExtreme() {
+      if (hasExtreme) {
+        releaseValue(extreme);
+        hasExtreme = false;
+      }
+    }
+
+    void setExtreme(const T& input) {
+      auto copy = ownValue(input);
+      clearExtreme();
+      extreme = copy;
+      hasExtreme = true;
+    }
+
     void rebuildExtreme() {
-      hasExtreme = false;
-      for (const auto& [value, count] : counts) {
-        if (count > 0 && (!hasExtreme || isBetter(value, extreme))) {
-          extreme = value;
-          hasExtreme = true;
+      // Flink updateMin/updateMax scans MapView.keys(), including negative
+      // keys.
+      const T* best = nullptr;
+      for (const auto& entry : counts) {
+        if (!best || isBetter(entry.first, *best)) {
+          best = &entry.first;
         }
+      }
+      if (best) {
+        setExtreme(*best);
+      } else {
+        clearExtreme();
       }
     }
 
@@ -359,54 +387,38 @@ struct RetractableMinMaxAggregate {
       }
     }
 
-    void add(const T& value, int64_t delta) {
-      if (delta == 0) {
-        return;
-      }
-
-      auto iterator = counts.find(value);
-      const bool inserted = iterator == counts.end();
-      if (inserted) {
-        iterator = counts.emplace(ownValue(value), delta).first;
-      }
-      const int64_t oldCount = inserted ? 0 : iterator->second;
-      // Match Java's signed-long wraparound for raw Flink compatibility.
-      // Valid SQL changelogs never approach this boundary.
-      const int64_t newCount = static_cast<int64_t>(
-          static_cast<uint64_t>(oldCount) + static_cast<uint64_t>(delta));
-      const bool removingExtreme = oldCount > 0 && newCount <= 0 &&
-          hasExtreme && MinMaxEqual<T>{}(value, extreme);
-
-      if (!inserted) {
-        if (newCount == 0) {
-          const auto key = iterator->first;
-          counts.erase(iterator);
-          releaseValue(key);
-        } else {
-          iterator->second = newCount;
+    // Returns true if merging or retracting removed the current extreme.
+    bool updateCount(const T& input, int64_t delta) {
+      auto it = counts.find(input);
+      const int64_t old = it == counts.end() ? 0 : it->second;
+      const int64_t next = static_cast<int64_t>(
+          static_cast<uint64_t>(old) + static_cast<uint64_t>(delta));
+      if (it == counts.end()) {
+        if (next != 0) {
+          counts.emplace(ownValue(input), next);
         }
+      } else if (next == 0) {
+        const auto key = it->first;
+        counts.erase(it);
+        releaseValue(key);
+      } else {
+        it->second = next;
       }
+      activeDistinct += (next > 0) - (old > 0);
+      return old > 0 && next <= 0 && hasExtreme &&
+          MinMaxEqual<T>{}(input, extreme);
+    }
 
-      if (oldCount <= 0 && newCount > 0) {
-        ++activeDistinct;
-      } else if (oldCount > 0 && newCount <= 0) {
-        --activeDistinct;
+    void add(const T& input, int64_t delta) {
+      if (delta > 0 && (activeDistinct == 0 || isBetter(input, extreme))) {
+        setExtreme(input);
       }
-
-      if (newCount > 0) {
-        const auto& canonicalValue = iterator->first;
-        if (!hasExtreme || isBetter(canonicalValue, extreme)) {
-          extreme = canonicalValue;
-          hasExtreme = true;
-        }
-      } else if (removingExtreme) {
-        // Only losing the last positive copy of the cached extreme requires a
-        // scan. Negative entries never participate in the new extreme.
+      const bool removed = updateCount(input, delta);
+      if (!activeDistinct) {
+        clearExtreme();
+      } else if (removed) {
         rebuildExtreme();
       }
-
-      VELOX_DCHECK_GE(activeDistinct, 0);
-      VELOX_DCHECK_EQ(hasExtreme, activeDistinct > 0);
     }
   };
 
@@ -480,13 +492,27 @@ struct RetractableMinMaxAggregate {
         const std::vector<VectorPtr>& args,
         bool /*mayPushdown*/) override {
       const auto* maps = decodeIntermediate(args[0], rows);
+      bool rebuild = false;
       rows.applyToSelected([&](vector_size_t row) {
         if (decodedIntermediate_.isNullAt(row)) {
           return;
         }
         auto tracker = trackRowSize(groups[row]);
-        mergeIntermediateRow(groups[row], row, *maps);
+        rebuild |= mergeIntermediateRow(groups[row], row, *maps);
       });
+      // Flink refreshes a removed extreme after consuming the entire iterable.
+      if (rebuild) {
+        rows.applyToSelected([&](vector_size_t row) {
+          if (!decodedIntermediate_.isNullAt(row)) {
+            auto* acc = value<Accumulator<T>>(groups[row]);
+            if (acc->needsRebuild) {
+              auto tracker = trackRowSize(groups[row]);
+              acc->rebuildExtreme();
+              acc->needsRebuild = false;
+            }
+          }
+        });
+      }
     }
 
     void addSingleGroupIntermediateResults(
@@ -501,6 +527,11 @@ struct RetractableMinMaxAggregate {
           mergeIntermediateRow(group, row, *maps);
         }
       });
+      auto* acc = value<Accumulator<T>>(group);
+      if (acc->needsRebuild) {
+        acc->rebuildExtreme();
+        acc->needsRebuild = false;
+      }
     }
 
     void extractValues(char** groups, int32_t numGroups, VectorPtr* result)
@@ -528,7 +559,12 @@ struct RetractableMinMaxAggregate {
         int32_t numGroups,
         VectorPtr* result) override {
       VELOX_CHECK(result);
-      auto* mapVector = (*result)->as<MapVector>();
+      auto* states = (*result)->as<RowVector>();
+      VELOX_CHECK_NOT_NULL(states);
+      states->resize(numGroups);
+      auto* extremes = states->childAt(0)->asFlatVector<T>();
+      auto* sizes = states->childAt(1)->asFlatVector<int64_t>();
+      auto* mapVector = states->childAt(2)->as<MapVector>();
       VELOX_CHECK_NOT_NULL(mapVector);
       mapVector->resize(numGroups);
 
@@ -549,7 +585,6 @@ struct RetractableMinMaxAggregate {
       VELOX_CHECK_NOT_NULL(flatKeys);
       VELOX_CHECK_NOT_NULL(flatValues);
 
-      auto* rawNulls = mapVector->mutableRawNulls();
       vector_size_t offset = 0;
       for (int32_t i = 0; i < numGroups; ++i) {
         const auto* accumulator = value<Accumulator<T>>(groups[i]);
@@ -557,11 +592,18 @@ struct RetractableMinMaxAggregate {
             static_cast<vector_size_t>(accumulator->counts.size());
         mapVector->setOffsetAndSize(i, offset, mapSize);
         if (mapSize == 0) {
-          mapVector->setNull(i, true);
+          states->setNull(i, true);
           continue;
         }
 
-        clearNull(rawNulls, i);
+        states->setNull(i, false);
+        sizes->set(i, accumulator->activeDistinct);
+        if (accumulator->activeDistinct) {
+          extremes->set(i, accumulator->extreme);
+        } else {
+          extremes->setNull(i, true);
+        }
+        mapVector->setNull(i, false);
         for (const auto& [key, count] : accumulator->counts) {
           flatKeys->set(offset, key);
           flatValues->set(offset, count);
@@ -603,28 +645,46 @@ struct RetractableMinMaxAggregate {
         const VectorPtr& input,
         const SelectivityVector& rows) {
       decodedIntermediate_.decode(*input, rows);
-      const auto* maps =
-          dynamic_cast<const MapVector*>(decodedIntermediate_.base());
+      const auto* states = decodedIntermediate_.base()->as<RowVector>();
+      VELOX_USER_CHECK(
+          states && states->type()->equivalent(*retractStateType(valueType_)),
+          "Unexpected MIN/MAX retract intermediate type");
+      decodedExtremes_.decode(*states->childAt(0));
+      decodedSizes_.decode(*states->childAt(1));
+      decodedMaps_.decode(*states->childAt(2));
+      const auto* maps = decodedMaps_.base()->as<MapVector>();
       VELOX_CHECK_NOT_NULL(maps);
-      VELOX_CHECK(
-          maps->type()->childAt(0)->equivalent(*valueType_) &&
-              maps->type()->childAt(1)->equivalent(*BIGINT()),
-          "Unexpected MIN/MAX retract intermediate map type: {}",
-          maps->type()->toString());
       decodedMapKeys_.decode(*maps->mapKeys());
       decodedMapValues_.decode(*maps->mapValues());
       return maps;
     }
 
-    void mergeIntermediateRow(
+    bool mergeIntermediateRow(
         char* group,
         vector_size_t row,
         const MapVector& maps) {
-      const auto mapRow = decodedIntermediate_.index(row);
+      const auto index = decodedIntermediate_.index(row);
+      VELOX_USER_CHECK(
+          !decodedSizes_.isNullAt(index) && !decodedMaps_.isNullAt(index),
+          "Missing MIN/MAX retract state");
+      const auto mapRow = decodedMaps_.index(index);
       const auto offset = maps.offsetAt(mapRow);
       const auto size = maps.sizeAt(mapRow);
       auto* accumulator = value<Accumulator<T>>(group);
 
+      const auto incoming = decodedSizes_.valueAt<int64_t>(index);
+      VELOX_USER_CHECK(
+          incoming >= 0 && incoming <= size, "Invalid MIN/MAX distinct count");
+      if (incoming > 0) {
+        VELOX_USER_CHECK(
+            !decodedExtremes_.isNullAt(index), "Missing MIN/MAX extreme");
+        const auto input = decodedExtremes_.valueAt<T>(index);
+        if (!accumulator->activeDistinct ||
+            accumulator->isBetter(input, accumulator->extreme)) {
+          accumulator->setExtreme(input);
+        }
+      }
+      bool rebuild = false;
       for (vector_size_t i = offset; i < offset + size; ++i) {
         VELOX_USER_CHECK(
             !decodedMapKeys_.isNullAt(i),
@@ -632,13 +692,21 @@ struct RetractableMinMaxAggregate {
         VELOX_USER_CHECK(
             !decodedMapValues_.isNullAt(i),
             "MIN/MAX retract intermediate map contains a null count");
-        accumulator->add(
+        rebuild |= accumulator->updateCount(
             decodedMapKeys_.valueAt<T>(i),
             decodedMapValues_.valueAt<int64_t>(i));
       }
+      accumulator->needsRebuild |= rebuild;
+      VELOX_USER_CHECK(
+          !accumulator->activeDistinct || accumulator->hasExtreme,
+          "Missing MIN/MAX extreme");
       updateGroupNull(group);
+      return rebuild;
     }
 
+    DecodedVector decodedExtremes_;
+    DecodedVector decodedSizes_;
+    DecodedVector decodedMaps_;
     TypePtr valueType_;
     DecodedVector decodedValue_;
     DecodedVector decodedIntermediate_;
@@ -663,8 +731,9 @@ std::unique_ptr<exec::Aggregate> createRetractableMinMax(
   VELOX_CHECK_EQ(argTypes.size(), 1, "{} takes one argument", name);
   if (!exec::isRawInput(step)) {
     VELOX_USER_CHECK(
-        argTypes[0]->isMap() && argTypes[0]->childAt(1)->equivalent(*BIGINT()),
-        "{} requires MAP(T, BIGINT) intermediate state, got {}",
+        argTypes[0]->isRow() && argTypes[0]->size() == 3 &&
+            argTypes[0]->equivalent(*retractStateType(argTypes[0]->childAt(0))),
+        "{} requires ROW(T, BIGINT, MAP(T, BIGINT)) intermediate state, got {}",
         name,
         argTypes[0]->toString());
   }
