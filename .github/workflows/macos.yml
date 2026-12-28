@@ -25,16 +25,6 @@ on:
       - "scripts/setup-macos.sh"
       - ".github/workflows/macos.yml"
 
-  pull_request:
-    paths:
-      - "velox/**"
-      - "!velox/docs/**"
-      - "CMakeLists.txt"
-      - "CMake/**"
-      - "third_party/**"
-      - "scripts/setup-macos.sh"
-      - ".github/workflows/macos.yml"
-
 permissions:
   contents: read
 

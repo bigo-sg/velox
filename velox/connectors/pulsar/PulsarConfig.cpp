@@ -79,6 +79,12 @@ std::string ConnectionConfig::getFormat() const {
   return checkAndGetConfigValue<std::string, true>(kFormat, "");
 }
 
+bool ConnectionConfig::getIgnoreParseErrors() const {
+  const auto value =
+      checkAndGetConfigValue<std::string, false>(kIgnoreParseErrors, "false");
+  return parseBooleanConfig(kIgnoreParseErrors, value);
+}
+
 std::string ConnectionConfig::getSubscriptionType() const {
   return checkAndGetConfigValue<std::string, false>(
       kSubscriptionType, defaultSubscriptionType);

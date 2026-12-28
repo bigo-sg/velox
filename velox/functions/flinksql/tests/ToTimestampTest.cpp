@@ -386,9 +386,11 @@ TEST_F(ToTimestampTest, TwoArgDeviationsPinned) {
   EXPECT_EQ(
       Timestamp(1789084800, 0),
       toTimestampOnce(std::string("+2026-09-11"), std::string(kIso)));
-  // G22 seconds-domain big year (pinned per build mode): the debug build
-  // throws inside parse() and the catch turns it into NULL; the release
-  // semantics would be Timestamp(9223372048665599, 0) (Flink: NULL).
+  // G22 seconds-domain big year: NULL on both build modes (Flink: NULL). The
+  // debug build throws inside parse() - the Timestamp constructor's range
+  // DCHECK - and the catch turns it into NULL; release builds are guarded
+  // after parse() by the seconds-range check in
+  // flinkParseTimestampWithFormatter.
   EXPECT_EQ(
       std::nullopt,
       toTimestampOnce(

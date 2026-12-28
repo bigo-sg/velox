@@ -159,7 +159,7 @@ class WindowContext : public FunctionContext<TimeWindow> {
           windowState,
       std::shared_ptr<InternalTimerService<int64_t, TimeWindow>> timerService,
       std::shared_ptr<TriggerContext> triggerContext,
-      std::shared_ptr<StreamOperatorStateHandler> stateHandler,
+      KeyedStateBackend* keyedStateBackend,
       int shiftTimeZone,
       bool isEventTime,
       int64_t allowedLateness);
@@ -202,7 +202,7 @@ class WindowContext : public FunctionContext<TimeWindow> {
       previousWindowState_;
   std::shared_ptr<InternalTimerService<int64_t, TimeWindow>> timerService_;
   std::shared_ptr<TriggerContext> triggerContext_;
-  std::shared_ptr<StreamOperatorStateHandler> stateHandler_;
+  KeyedStateBackend* keyedStateBackend_;
   int shiftTimeZone_;
   bool isEventTime_;
   int64_t allowedLateness_;

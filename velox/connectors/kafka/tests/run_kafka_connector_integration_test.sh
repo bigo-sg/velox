@@ -20,6 +20,9 @@ usage() {
 Usage:
   run_kafka_connector_integration_test.sh <velox-build-dir>
 
+Configure Velox with -DVELOX_ENABLE_KAFKA_INTEGRATION_TESTS=ON, then build
+the velox_kafka_connector_test target.
+
 Environment:
   KAFKA_HOME          Kafka installation directory. If unset, Kafka commands are
                       downloaded from Apache archive into the build directory.
@@ -36,7 +39,7 @@ Environment:
   KAFKA_TEST_CONTROLLER_PORT
                       Kafka KRaft controller port. Default: 19093
   KAFKA_TEST_TOPIC   Kafka topic used by the connector test. Default: test_kafka
-  KAFKA_TEST_FILTER  Optional gtest filter.
+  KAFKA_TEST_FILTER  Optional gtest filter. Default: KafkaConnectorBrokerTest.*
 
 Example:
   velox/connectors/kafka/tests/run_kafka_connector_integration_test.sh \
@@ -49,14 +52,16 @@ if [[ $# -ne 1 ]]; then
   exit 2
 fi
 
-BUILD_DIR="$1"
+BUILD_DIR="$(cd "$1" && pwd)"
 TEST_BINARY="${BUILD_DIR}/velox/connectors/kafka/tests/velox_kafka_connector_test"
 
 if [[ ! -x "${TEST_BINARY}" ]]; then
   echo "Kafka connector test binary not found or not executable: ${TEST_BINARY}" >&2
-  echo "Build it first: ninja -C ${BUILD_DIR} velox_kafka_connector_test" >&2
+  echo "Build it first: cmake --build ${BUILD_DIR} --target velox_kafka_connector_test" >&2
   exit 2
 fi
+
+: "${KAFKA_TEST_FILTER:=KafkaConnectorBrokerTest.*}"
 
 find_kafka_command() {
   local command_name="$1"
@@ -148,7 +153,6 @@ ensure_kafka_home
 
 KAFKA_STORAGE="$(find_kafka_command kafka-storage.sh)"
 KAFKA_SERVER_START="$(find_kafka_command kafka-server-start.sh)"
-KAFKA_SERVER_STOP="$(find_kafka_command kafka-server-stop.sh)"
 KAFKA_TOPICS="$(find_kafka_command kafka-topics.sh)"
 
 KAFKA_TEST_HOST="${KAFKA_TEST_HOST:-127.0.0.1}"
@@ -167,7 +171,7 @@ KAFKA_PID=""
 cleanup() {
   local exit_code=$?
   if [[ -n "${KAFKA_PID}" ]] && kill -0 "${KAFKA_PID}" >/dev/null 2>&1; then
-    LOG_DIR="${TEST_ROOT}/script-logs" "${KAFKA_SERVER_STOP}" >/dev/null 2>&1 || true
+    kill "${KAFKA_PID}" >/dev/null 2>&1 || true
     for _ in {1..30}; do
       if ! kill -0 "${KAFKA_PID}" >/dev/null 2>&1; then
         break
@@ -175,8 +179,9 @@ cleanup() {
       sleep 1
     done
     if kill -0 "${KAFKA_PID}" >/dev/null 2>&1; then
-      kill "${KAFKA_PID}" >/dev/null 2>&1 || true
+      kill -KILL "${KAFKA_PID}" >/dev/null 2>&1 || true
     fi
+    wait "${KAFKA_PID}" >/dev/null 2>&1 || true
   fi
   rm -rf "${TEST_ROOT}"
   exit "${exit_code}"
@@ -237,13 +242,13 @@ if ! "${KAFKA_TOPICS}" \
     --replication-factor 1 >/dev/null
 fi
 
-cat > "${BUILD_DIR}/kafka.conf" <<EOF
+cat > "${TEST_ROOT}/kafka.conf" <<EOF
 kafka.test.instance=${KAFKA_TEST_INSTANCE}
 kafka.test.topic=${KAFKA_TEST_TOPIC}
 EOF
 
 if [[ -n "${KAFKA_TEST_FILTER:-}" ]]; then
-  (cd "${BUILD_DIR}" && "${TEST_BINARY}" --gtest_filter="${KAFKA_TEST_FILTER}")
+  (cd "${TEST_ROOT}" && "${TEST_BINARY}" --gtest_filter="${KAFKA_TEST_FILTER}")
 else
-  (cd "${BUILD_DIR}" && "${TEST_BINARY}")
+  (cd "${TEST_ROOT}" && "${TEST_BINARY}")
 fi

@@ -17,8 +17,8 @@
 #include <cstdint>
 
 #include "velox/experimental/stateful/join/JoinRecordStateView.h"
+#include "velox/experimental/stateful/state/KeyedStateBackend.h"
 #include "velox/experimental/stateful/state/StateTtlConfig.h"
-#include "velox/experimental/stateful/state/StreamOperatorStateHandler.h"
 
 namespace facebook::velox::stateful {
 
@@ -26,7 +26,7 @@ namespace facebook::velox::stateful {
 class JoinRecordStateViews {
  public:
   static JoinRecordStateViewPtr create(
-      StreamOperatorStateHandler* stateHandler,
+      KeyedStateBackend* keyedStateBackend,
       std::string stateName,
       // JoinInputSideSpec inputSideSpec,
       // InternalTypeInfo<RowData> recordType,
@@ -37,7 +37,7 @@ class JoinRecordStateViews {
 class InputSideHasNoUniqueKey : public JoinRecordStateView {
  public:
   InputSideHasNoUniqueKey(
-      StreamOperatorStateHandler* stateHandler,
+      KeyedStateBackend* keyedStateBackend,
       std::string& stateName,
       StateTtlConfig ttlConfig);
 

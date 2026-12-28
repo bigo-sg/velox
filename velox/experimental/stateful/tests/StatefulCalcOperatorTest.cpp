@@ -161,8 +161,8 @@ class StatefulCalcOperatorTest : public exec::test::OperatorTestBase {
   core::PlanNodePtr valuesSource() {
     return std::make_shared<core::ValuesNode>(
         core::PlanNodeId{"vals"},
-        std::vector<RowVectorPtr>{
-            makeRowVector({"c"}, {makeFlatVector<int64_t>({1})})});
+        std::vector<RowVectorPtr>{makeRowVector(
+            {"c"}, {makeFlatVector<int64_t>(std::vector<int64_t>{1})})});
   }
 
   core::TypedExprPtr fieldC() {

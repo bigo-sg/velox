@@ -35,14 +35,14 @@ GroupAggregator::GroupAggregator(
       stateRetentionTime_(stateRetentionTime),
       generateUpdateBefore_(generateUpdateBefore) {}
 
-void GroupAggregator::open(StreamOperatorStateHandler* stateHandler) {
+void GroupAggregator::open(KeyedStateBackend* keyedStateBackend) {
   StateDescriptor stateDesc("deduplicate-state");
   // TODO: support ttl
   // StateTtlConfig ttlConfig = createTtlConfig(stateRetentionTime);
   // if (ttlConfig.isEnabled()) {
   //    stateDesc.enableTimeToLive(ttlConfig);
   // }
-  accState_ = stateHandler->getValueState(stateDesc);
+  accState_ = keyedStateBackend->getOrCreateValueState(stateDesc);
 }
 
 RowVectorPtr GroupAggregator::processElements(int64_t key, RowVectorPtr input) {

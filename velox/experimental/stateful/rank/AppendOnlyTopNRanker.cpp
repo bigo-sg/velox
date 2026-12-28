@@ -50,7 +50,7 @@ void AppendOnlyTopNRanker::initialize() {
   veloxRanker_->initialize();
 }
 
-void AppendOnlyTopNRanker::open(StreamOperatorStateHandler* stateHandler) {
+void AppendOnlyTopNRanker::open(KeyedStateBackend* keyedStateBackend) {
   /**
   int lruCacheSize = Math.max(1, (int) (cacheSize / getDefaultTopNSize()));
   CacheBuilder<Object, Object> cacheBuilder = CacheBuilder.newBuilder();
@@ -70,7 +70,7 @@ void AppendOnlyTopNRanker::open(StreamOperatorStateHandler* stateHandler) {
   // if (ttlConfig.isEnabled()) {
   //    stateDesc.enableTimeToLive(ttlConfig);
   // }
-  dataState_ = stateHandler->getRankMapState(stateDesc);
+  dataState_ = keyedStateBackend->getOrCreateRankMapState(stateDesc);
 }
 
 RowVectorPtr AppendOnlyTopNRanker::processElements(
