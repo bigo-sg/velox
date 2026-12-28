@@ -87,6 +87,8 @@ class TableScan : public SourceOperator {
   // Returns true if a new split is fetched from the task otherwise false.
   bool getSplit();
 
+  void updateDeserializeFailures(OperatorStats& stats);
+
   // Sets 'maxPreloadSplits' and 'splitPreloader' if prefetching splits is
   // appropriate. The preloader will be applied to the 'first 'maxPreloadSplits'
   // of the Task's split queue for 'this' when getting splits.
@@ -160,5 +162,6 @@ class TableScan : public SourceOperator {
   // The total number of raw input rows read up till the last finished split.
   // This is used to detect if a finished split is empty or not.
   uint64_t rawInputRowsSinceLastSplit_{0};
+  uint64_t reportedDeserializeFailures_{0};
 };
 } // namespace facebook::velox::exec

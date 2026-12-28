@@ -434,17 +434,21 @@ void parseTimeSeparator(
   }
 }
 
-// String format is hh:mm:ss.microseconds (seconds and microseconds are
-// optional).
+struct ParsedTime {
+  int64_t secondsSinceMidnight;
+  int32_t nanos;
+};
+
+// String format is hh:mm:ss.fraction (seconds and fraction are optional).
 // ISO 8601
 bool tryParseTimeString(
     const char* buf,
     size_t len,
     size_t& pos,
-    int64_t& result,
+    ParsedTime& result,
     TimestampParseMode parseMode) {
   static constexpr int sep = ':';
-  int32_t hour = 0, min = 0, sec = 0, micros = 0;
+  int32_t hour = 0, min = 0, sec = 0, nanos = 0;
   pos = 0;
 
   if (len == 0) {
@@ -473,7 +477,7 @@ bool tryParseTimeString(
 
   if (pos >= len || buf[pos] != sep) {
     if (parseMode == TimestampParseMode::kIso8601) {
-      result = fromTime(hour, 0, 0, 0);
+      result = {hour * kMinsPerHour * kSecsPerMinute, 0};
       return true;
     }
     return false;
@@ -503,7 +507,7 @@ bool tryParseTimeString(
       return false;
     }
 
-    // Try to read microseconds.
+    // Try to read the fractional second.
     if (pos < len) {
       if (buf[pos] == '.') {
         ++pos;
@@ -515,17 +519,16 @@ bool tryParseTimeString(
         return false;
       }
 
-      // We expect microseconds.
-      int32_t mult = 100000;
+      int32_t mult = 100000000;
       for (; pos < len && characterIsDigit(buf[pos]); pos++, mult /= 10) {
         if (mult > 0) {
-          micros += (buf[pos] - '0') * mult;
+          nanos += (buf[pos] - '0') * mult;
         }
       }
     }
   }
 
-  result = fromTime(hour, min, sec, micros);
+  result = {(hour * kMinsPerHour + min) * kSecsPerMinute + sec, nanos};
   return true;
 }
 
@@ -646,9 +649,9 @@ bool tryParseTimestampString(
     size_t len,
     size_t& pos,
     Timestamp& result,
-    TimestampParseMode parseMode) {
+    TimestampParseMode parseMode,
+    TimestampPrecision precision = TimestampPrecision::kMicroseconds) {
   int64_t daysSinceEpoch = 0;
-  int64_t microsSinceMidnight = 0;
 
   if (parseMode == TimestampParseMode::kIso8601) {
     // Leading spaces are not allowed.
@@ -688,8 +691,8 @@ bool tryParseTimestampString(
   parseTimeSeparator(buf, pos, parseMode);
 
   size_t timePos = 0;
-  if (!tryParseTimeString(
-          buf + pos, len - pos, timePos, microsSinceMidnight, parseMode)) {
+  ParsedTime time;
+  if (!tryParseTimeString(buf + pos, len - pos, timePos, time, parseMode)) {
     // The rest of the string is not a valid time, but it could be relevant to
     // the caller (e.g. it could be a time zone), return the date we parsed
     // and let them decide what to do with the rest.
@@ -698,7 +701,15 @@ bool tryParseTimestampString(
   }
 
   pos += timePos;
-  result = fromDatetime(daysSinceEpoch, microsSinceMidnight);
+  auto nanos = time.nanos;
+  if (precision == TimestampPrecision::kMicroseconds) {
+    nanos -= nanos % kNanosPerMicro;
+  } else if (precision == TimestampPrecision::kMilliseconds) {
+    constexpr auto kNanosPerMilli = kNanosPerMicro * kMicrosPerMsec;
+    nanos -= nanos % kNanosPerMilli;
+  }
+  result = Timestamp(
+      daysSinceEpoch * kSecsPerDay + time.secondsSinceMidnight, nanos);
   return true;
 }
 
@@ -949,10 +960,20 @@ Status parserError(const char* str, size_t len) {
 
 Expected<Timestamp>
 fromTimestampString(const char* str, size_t len, TimestampParseMode parseMode) {
+  return fromTimestampString(
+      str, len, parseMode, TimestampPrecision::kMicroseconds);
+}
+
+Expected<Timestamp> fromTimestampString(
+    const char* str,
+    size_t len,
+    TimestampParseMode parseMode,
+    TimestampPrecision precision) {
   size_t pos = 0;
   Timestamp resultTimestamp;
 
-  if (!tryParseTimestampString(str, len, pos, resultTimestamp, parseMode)) {
+  if (!tryParseTimestampString(
+          str, len, pos, resultTimestamp, parseMode, precision)) {
     return folly::makeUnexpected(parserError(str, len));
   }
   skipSpaces(str, len, pos);

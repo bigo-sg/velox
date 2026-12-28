@@ -61,6 +61,8 @@ class KafkaConsumer {
   void assign(const cppkafka::TopicPartitionList& tps);
   /// Consume a batch of messages.
   const void consumeBatch(std::vector<KafkaMessage>& msgs, size_t& msgBytes);
+  /// Makes processed offsets available to Kafka's periodic auto-commit.
+  void storeOffsets(const cppkafka::TopicPartitionList& tps);
   /// Commit offsets for the given topic partitions.
   void commit(const cppkafka::TopicPartitionList& tps);
   /// For test, Get the kafka topics that already subscribed.

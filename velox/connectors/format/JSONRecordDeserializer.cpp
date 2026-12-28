@@ -14,9 +14,9 @@
  * limitations under the License.
  */
 
-#include "velox/connectors/kafka/format/JSONRecordDeserializer.h"
+#include "velox/connectors/format/JSONRecordDeserializer.h"
 
-namespace facebook::velox::connector::kafka {
+namespace facebook::velox::connector::format {
 
 using IntDeserializer = BaseDeserializer<int32_t>;
 using BigIntDeseralizer = BaseDeserializer<int64_t>;
@@ -82,7 +82,7 @@ const std::shared_ptr<JSONDeserializer> JSONDeserializer::create(
   }
 }
 
-const void KafkaJSONRecordDeserializer::deserialize(
+bool JSONRecordDeserializer::deserialize(
     const std::string& message,
     const size_t index,
     VectorPtr& vec) {
@@ -94,10 +94,16 @@ const void KafkaJSONRecordDeserializer::deserialize(
     } else {
       deserializer_->deserialize(std::move(element), index, vec);
     }
+    return true;
   } catch (const std::exception& e) {
     LOG(WARNING) << "Failed to deserialize record: " << message
                  << " , error: " << e.what();
+    if (!ignoreParseErrors_) {
+      throw;
+    }
+    ++deserializeFailed_;
+    return false;
   }
 }
 
-} // namespace facebook::velox::connector::kafka
+} // namespace facebook::velox::connector::format

@@ -27,6 +27,8 @@
 #include "velox/dwio/common/Options.h"
 #include "velox/dwio/parquet/writer/Writer.h"
 #include "velox/exec/OperatorUtils.h"
+#include "velox/functions/flinksql/SessionTimeZone.h"
+#include "velox/type/tz/TimeZoneMap.h"
 
 namespace facebook::velox::connector::filesystem {
 #define WRITER_NON_RECLAIMABLE_SECTION_GUARD(index)       \
@@ -795,8 +797,9 @@ std::vector<std::string> FileSystemDataSink::commit(int64_t checkpointId) {
         if (trigger == "partition-time") {
           const int64_t partitionTimestamp =
               extractTimestampFromPartitionName(partitionName.value());
+          // Flink: watermark > partitionTime + delay (strict), in millis.
           readyToCommitPartition =
-              watermark_ >= partitionTimestamp * 1000 + commitDelayMillis;
+              watermark_ > partitionTimestamp + commitDelayMillis;
         } else if (trigger == "process-time") {
           const auto it = partitionCreateTimeMs_.find(partitionName.value());
           VELOX_CHECK(
@@ -968,20 +971,22 @@ const int64_t FileSystemDataSink::extractTimestampFromPartitionName(
                 status.message());
           });
 
-  // When enabled, interpret the extracted pattern in session timezone before
-  // converting to UTC epoch seconds for watermark comparison.
-  const tz::TimeZone* sessionTimeZone = nullptr;
-  if (queryCtx_->adjustTimestampToTimezone() &&
-      !queryCtx_->sessionTimezone().empty()) {
-    sessionTimeZone = tz::locateZone(queryCtx_->sessionTimezone());
-  }
-  if (sessionTimeZone != nullptr) {
-    timestamp = util::fromParsedTimestampWithTimeZone(
-        util::ParsedTimestampWithTimeZone{timestamp, nullptr, std::nullopt},
-        sessionTimeZone);
-  }
+  // The extracted pattern is a wall clock; resolve it against the partition
+  // commit zone before comparing it with the watermark. Flink defaults
+  // sink.partition-commit.watermark-time-zone to UTC; the session timezone and
+  // the adjust flag are never consulted.
+  const auto commitZoneName =
+      writeConfig_->getPartitionCommitWatermarkTimeZone();
+  const std::string zoneName = commitZoneName.empty() ? "UTC" : commitZoneName;
+  functions::flinksql::detail::checkFixedOffsetHasNoMinutes(zoneName);
+  const auto* commitTimeZone = tz::locateZone(zoneName);
+  // atZone() semantics: a DST-gap wall clock lands after the transition, an
+  // ambiguous one takes the earlier offset.
+  const int64_t utcSeconds = functions::flinksql::detail::wallClockToInstant(
+      timestamp, *commitTimeZone);
+  timestamp = Timestamp(utcSeconds, timestamp.getNanos());
 
-  return timestamp.getSeconds();
+  return timestamp.toMillis();
 }
 
 const std::pair<std::string, std::string> FsFileNameGenerator::gen(

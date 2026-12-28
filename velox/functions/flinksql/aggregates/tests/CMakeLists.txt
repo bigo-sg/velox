@@ -11,8 +11,21 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-velox_add_library(velox_kafka_connector_format OBJECT
-                  JSONRecordDeserializer.cpp StreamJSONRecordDeserializer.cpp)
 
-velox_link_libraries(velox_kafka_connector_format velox_common_io
-                     velox_connector simdjson::simdjson)
+add_executable(velox_functions_flink_aggregates_test AverageAggregateTest.cpp
+                                                     CountAggregateTest.cpp)
+
+add_test(NAME velox_functions_flink_aggregates_test
+         COMMAND velox_functions_flink_aggregates_test)
+
+target_link_libraries(
+  velox_functions_flink_aggregates_test
+  velox_functions_flink_aggregates
+  velox_core
+  velox_exec
+  velox_functions_lib
+  velox_type
+  velox_vector
+  velox_vector_test_lib
+  GTest::gtest
+  GTest::gtest_main)
