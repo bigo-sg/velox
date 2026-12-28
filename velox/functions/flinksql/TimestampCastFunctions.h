@@ -266,57 +266,6 @@ struct TruncateTimestampFunction {
   int64_t precision_{9};
 };
 
-template <typename TExec>
-struct TimestampToLtzFunction {
-  VELOX_DEFINE_FUNCTION_TYPES(TExec);
-
-  FOLLY_ALWAYS_INLINE void initialize(
-      const std::vector<TypePtr>& /*inputTypes*/,
-      const core::QueryConfig& config,
-      const arg_type<Timestamp>* /*timestamp*/) {
-    zone_ = detail::getSessionTimeZone(config);
-  }
-
-  FOLLY_ALWAYS_INLINE bool call(
-      out_type<Timestamp>& result,
-      const arg_type<Timestamp>& timestamp) {
-    result = zone_ != nullptr
-        ? Timestamp(
-              detail::wallClockToInstant(timestamp, *zone_),
-              timestamp.getNanos())
-        : timestamp;
-    return true;
-  }
-
- private:
-  const tz::TimeZone* zone_{nullptr};
-};
-
-template <typename TExec>
-struct LtzToTimestampFunction {
-  VELOX_DEFINE_FUNCTION_TYPES(TExec);
-
-  FOLLY_ALWAYS_INLINE void initialize(
-      const std::vector<TypePtr>& /*inputTypes*/,
-      const core::QueryConfig& config,
-      const arg_type<Timestamp>* /*timestamp*/) {
-    zone_ = detail::getSessionTimeZone(config);
-  }
-
-  FOLLY_ALWAYS_INLINE bool call(
-      out_type<Timestamp>& result,
-      const arg_type<Timestamp>& timestamp) {
-    result = timestamp;
-    if (zone_ != nullptr) {
-      result.toTimezone(*zone_);
-    }
-    return true;
-  }
-
- private:
-  const tz::TimeZone* zone_{nullptr};
-};
-
 // Flink's CAST(date AS TIMESTAMP): the date's midnight as a wall clock.
 template <typename TExec>
 struct DateToTimestampFunction {

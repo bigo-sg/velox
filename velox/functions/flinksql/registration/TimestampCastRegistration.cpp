@@ -31,10 +31,6 @@ void registerTimestampCastFunctions(const std::string& prefix) {
       {prefix + "try_string_to_timestamp"});
   registerFunction<TruncateTimestampFunction, Timestamp, Timestamp, int64_t>(
       {prefix + "truncate_timestamp"});
-  registerFunction<TimestampToLtzFunction, Timestamp, Timestamp>(
-      {prefix + "timestamp_to_ltz"});
-  registerFunction<LtzToTimestampFunction, Timestamp, Timestamp>(
-      {prefix + "ltz_to_timestamp"});
   registerFunction<TimestampToDateFunction, Date, Timestamp>(
       {prefix + "timestamp_to_date"});
   registerFunction<DateToTimestampFunction, Timestamp, Date>(
