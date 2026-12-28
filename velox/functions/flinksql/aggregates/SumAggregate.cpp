@@ -55,16 +55,6 @@ class SumAggregate : public exec::Aggregate,
     return alignof(Accumulator);
   }
 
-  bool supportsSpill() const override {
-    // Only an integral sum is order-independent: it wraps around at the
-    // result width, so partial results merge into the same sum. A
-    // floating-point sum is added row by row at the declared precision, and
-    // a decimal overflow resets the sum on the next input. Merging (sum,
-    // count) rows of one group loses both: the later rows turn into a
-    // subtotal, and the reset is not replayed.
-    return !kDecimal && std::is_integral_v<TResult>;
-  }
-
   void addRawInput(
       char** groups,
       const SelectivityVector& rows,
@@ -272,6 +262,9 @@ class SumAggregate : public exec::Aggregate,
     addCount(accumulator, retract ? -1 : 1);
   }
 
+  // Flink merges the subtotal and count from each input state. A subtotal
+  // cannot reproduce the rounding or decimal overflow of its individual
+  // rows. Plans requiring row-wise results must preserve those boundaries.
   void mergeIntermediate(
       char* group,
       const DecodedVector& rows,

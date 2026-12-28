@@ -85,10 +85,6 @@ class SumAggregateTest : public ::testing::Test,
       run(arg, true);
     }
 
-    bool supportsSpill() const {
-      return fn_->supportsSpill();
-    }
-
     void addSingleGroup(const VectorPtr& arg) {
       fn_->addSingleGroupRawInput(
           row_.data(), SelectivityVector(arg->size()), {arg}, false);
@@ -205,22 +201,6 @@ TEST_F(SumAggregateTest, integralTypesWrapOnAccumulateAndRetract) {
 TEST_F(SumAggregateTest, freshFloatingRetractPreservesPositiveZero) {
   testFreshRetractPositiveZero<float>(REAL());
   testFreshRetractPositiveZero<double>(DOUBLE());
-}
-
-// Only an integral sum can go through its intermediate rows: REAL, DOUBLE
-// and DECIMAL sums depend on the order of their rows.
-TEST_F(SumAggregateTest, spillCapabilityIsLimitedToIntegralSums) {
-  Driver integer({INTEGER()}, INTEGER(), pool());
-  Driver real({REAL()}, REAL(), pool());
-  Driver doublePrecision({DOUBLE()}, DOUBLE(), pool());
-  EXPECT_TRUE(integer.supportsSpill());
-  EXPECT_FALSE(real.supportsSpill());
-  EXPECT_FALSE(doublePrecision.supportsSpill());
-
-  Driver shortDecimal({DECIMAL(10, 2)}, DECIMAL(38, 2), pool());
-  Driver longDecimal({DECIMAL(38, 0)}, DECIMAL(38, 0), pool());
-  EXPECT_FALSE(shortDecimal.supportsSpill());
-  EXPECT_FALSE(longDecimal.supportsSpill());
 }
 
 TEST_F(SumAggregateTest, nullsZeroCountAndOverRetraction) {

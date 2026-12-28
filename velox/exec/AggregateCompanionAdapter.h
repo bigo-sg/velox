@@ -36,8 +36,6 @@ class AggregateCompanionFunctionBase : public Aggregate {
 
   bool isFixedSize() const override final;
 
-  bool supportsSpill() const override final;
-
   void destroy(folly::Range<char**> groups) override final;
 
   void initializeNewGroups(
