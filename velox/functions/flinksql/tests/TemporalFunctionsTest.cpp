@@ -31,6 +31,7 @@
 #include "velox/type/Timestamp.h"
 #include "velox/type/Type.h"
 
+#include <folly/ScopeGuard.h>
 #include <folly/init/Init.h>
 #include <gtest/gtest.h>
 
@@ -398,18 +399,25 @@ TEST_F(FlinkDateFromInstantTest, emptySessionTimezoneFallsBackToUtc) {
 }
 
 TEST_F(FlinkTemporalTest, currentDateIgnoresAdjustFlag) {
+  // 1970-01-01 18:00 UTC is 1970-01-02 02:00 in Shanghai.
+  RecordClock::refresh(Timestamp(18 * 3600, 0));
+  const auto resetClock = folly::makeGuard([] { RecordClock::reset(); });
+
   queryCtx_->testingOverrideConfigUnsafe({
       {core::QueryConfig::kSessionTimezone, "Asia/Shanghai"},
       {core::QueryConfig::kAdjustTimestampToTimezone, "false"},
   });
-  const auto off = evaluateCurrentDate();
+  EXPECT_EQ(evaluateCurrentDate(), 1);
   queryCtx_->testingOverrideConfigUnsafe({
       {core::QueryConfig::kSessionTimezone, "Asia/Shanghai"},
       {core::QueryConfig::kAdjustTimestampToTimezone, "true"},
   });
-  const auto on = evaluateCurrentDate();
-  ASSERT_EQ(off, on);
-  ASSERT_EQ(expectedDateInZone(*tz::locateZone("Asia/Shanghai")), off);
+  EXPECT_EQ(evaluateCurrentDate(), 1);
+  queryCtx_->testingOverrideConfigUnsafe({
+      {core::QueryConfig::kSessionTimezone, "UTC"},
+      {core::QueryConfig::kAdjustTimestampToTimezone, "false"},
+  });
+  EXPECT_EQ(evaluateCurrentDate(), 0);
 }
 
 // CURRENT_TIME: the session-timezone wall clock as millisecond-of-day INT.

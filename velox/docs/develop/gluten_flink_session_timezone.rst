@@ -3,10 +3,8 @@ Gluten-Flink session time zone on Velox
 =========================================
 
 Flink Table uses ``table.local-time-zone`` for session-scoped timestamp semantics.
-Gluten-Flink maps this to Velox ``QueryConfig``:
-
-* ``session_timezone`` ← ``table.local-time-zone`` (IANA id, e.g. ``Asia/Shanghai``)
-* ``adjust_timestamp_to_session_timezone`` ← streaming default ``true`` for GFV
+Gluten-Flink passes the resolved time zone, such as ``Asia/Shanghai``, to Velox
+through the ``session_timezone`` query setting.
 
 The Flink SQL functions ``from_unixtime``, ``unix_timestamp``, and
 ``current_date`` use the session time zone independently of the adjustment flag.

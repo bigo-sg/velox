@@ -63,6 +63,9 @@ class FileSystemWriteConfig {
   /// format=parquet and connector=hive.
   static constexpr const char* kWriteInt96Timestamp =
       "parquet.write.int96.timestamp";
+  /// Flink table option that selects INT64 instead of INT96 when true.
+  static constexpr const char* kWriteInt64Timestamp =
+      "parquet.write.int64.timestamp";
   /// Interpret INT96 input as wall time in this zone before encoding it in UTC.
   static constexpr const char* kWriteInt96TimestampTimezone =
       "parquet.write.int96.timestamp.time-zone";
@@ -111,8 +114,9 @@ class FileSystemWriteConfig {
   /// Whether Parquet timestamps should be written as INT96 for Hive
   /// compatibility.
   const bool writeInt96AsTimestamp();
-  std::string int96TimestampTimezone(
-      const config::ConfigBase& sessionProperties) const;
+  std::string parquetTimestampInputTimezone(
+      const config::ConfigBase& sessionProperties,
+      bool writeInt96) const;
   const bool exists(const std::string& configKey) {
     return config_ && config_->valueExists(configKey);
   }
@@ -126,14 +130,16 @@ class FileSystemWriteConfig {
       const std::unordered_map<std::string, std::string>& configs) const {
     std::unordered_map<std::string, std::string> rawConfigs =
         config_->rawConfigsCopy();
+    // Both timestamp encoding keys represent the same setting.
+    if (configs.count(kWriteInt96Timestamp) ||
+        configs.count(kWriteInt64Timestamp)) {
+      rawConfigs.erase(kWriteInt96Timestamp);
+      rawConfigs.erase(kWriteInt64Timestamp);
+    }
     rawConfigs.insert(configs.begin(), configs.end());
-    // These table options select the writer format and INT96 convention.
+    // These table options select the writer format and timestamp convention.
     for (const auto* key :
-         {kFormat,
-          kConnector,
-          kHiveVersion,
-          kWriteInt96Timestamp,
-          kWriteInt96TimestampTimezone}) {
+         {kFormat, kConnector, kHiveVersion, kWriteInt96TimestampTimezone}) {
       if (auto it = configs.find(key); it != configs.end()) {
         rawConfigs.insert_or_assign(key, it->second);
       }

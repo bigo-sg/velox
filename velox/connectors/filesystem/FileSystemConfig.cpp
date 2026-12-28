@@ -168,17 +168,27 @@ bool FileSystemWriteConfig::isHiveTable() const {
 }
 
 const bool FileSystemWriteConfig::writeInt96AsTimestamp() {
-  if (auto writeInt96 = config_->get<bool>(kWriteInt96Timestamp)) {
-    return *writeInt96;
+  const auto writeInt96 = config_->get<bool>(kWriteInt96Timestamp);
+  if (auto writeInt64 = config_->get<bool>(kWriteInt64Timestamp)) {
+    VELOX_USER_CHECK(
+        !writeInt96 || *writeInt96 != *writeInt64,
+        "Conflicting Parquet timestamp options '{}' and '{}'.",
+        kWriteInt96Timestamp,
+        kWriteInt64Timestamp);
+    return !*writeInt64;
   }
-  return isHiveTable() && config_->get<std::string>(kFormat, "") == "parquet";
+  return writeInt96.value_or(
+      isHiveTable() && config_->get<std::string>(kFormat, "") == "parquet");
 }
 
-std::string FileSystemWriteConfig::int96TimestampTimezone(
-    const config::ConfigBase& sessionProperties) const {
-  if (auto timezone = config_->get<std::string>(kWriteInt96TimestampTimezone);
-      timezone && !timezone->empty()) {
-    return *timezone;
+std::string FileSystemWriteConfig::parquetTimestampInputTimezone(
+    const config::ConfigBase& sessionProperties,
+    bool writeInt96) const {
+  if (writeInt96) {
+    if (auto timezone = config_->get<std::string>(kWriteInt96TimestampTimezone);
+        timezone && !timezone->empty()) {
+      return *timezone;
+    }
   }
   if (!isHiveTable()) {
     return "";
@@ -186,24 +196,23 @@ std::string FileSystemWriteConfig::int96TimestampTimezone(
   const auto hiveVersion = config_->get<std::string>(kHiveVersion, "");
   const bool isHive2 = hiveVersion.rfind("2.", 0) == 0;
   const bool isHive3 = hiveVersion.rfind("3.", 0) == 0;
+  const auto* encoding = writeInt96 ? "INT96" : "INT64";
   VELOX_USER_CHECK(
       (isHive2 || isHive3) && hiveVersion.size() > 2 && hiveVersion[2] >= '0' &&
           hiveVersion[2] <= '9',
-      "Hive INT96 writes require '{}' for Hive 2.x or 3.x, got '{}'. Set "
-      "'{}' explicitly to select the reader's timestamp convention.",
+      "Hive {} writes require '{}' for Hive 2.x or 3.x, got '{}'.",
+      encoding,
       kHiveVersion,
-      hiveVersion,
-      kWriteInt96TimestampTimezone);
+      hiveVersion);
   if (isHive3) {
     return "";
   }
   auto timezone = sessionProperties.get<std::string>(kJvmTimezone, "");
   VELOX_USER_CHECK(
       !timezone.empty(),
-      "Hive {} INT96 writes need the TaskManager JVM time zone. Set '{}' "
-      "explicitly when the connector session does not provide '{}'.",
+      "Hive {} {} writes need the TaskManager JVM time zone ('{}').",
       hiveVersion,
-      kWriteInt96TimestampTimezone,
+      encoding,
       kJvmTimezone);
   return timezone;
 }

@@ -35,6 +35,22 @@ namespace facebook::velox::connector::filesystem {
   memory::NonReclaimableSectionGuard nonReclaimableGuard( \
       writerInfo_[(index)]->nonReclaimableSectionHolder.get())
 
+namespace {
+
+bool containsTimestamp(const Type& type) {
+  if (type.isTimestamp()) {
+    return true;
+  }
+  for (auto i = 0; i < type.size(); ++i) {
+    if (containsTimestamp(*type.childAt(i))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+} // namespace
+
 // Returns the type of non-partition data columns.
 RowTypePtr getNonPartitionTypes(
     const std::vector<column_index_t>& dataCols,
@@ -126,13 +142,18 @@ const std::unique_ptr<dwio::common::Writer> FileSystemDataSink::createWriter(
     // surface as LongWritable and fail Hive reads with ClassCastException.
     parquetOptions->writeInt96AsTimestamp =
         writeConfig_->writeInt96AsTimestamp();
-    if (parquetOptions->writeInt96AsTimestamp) {
-      const auto timezone =
-          writeConfig_->int96TimestampTimezone(*connectorSessionProperties);
+    if (parquetOptions->writeInt96AsTimestamp ||
+        containsTimestamp(*options->schema)) {
+      const auto timezone = writeConfig_->parquetTimestampInputTimezone(
+          *connectorSessionProperties, parquetOptions->writeInt96AsTimestamp);
       if (!timezone.empty()) {
         const auto* zone = tz::locateZone(timezone);
         if (zone->id() != 0) {
-          parquetOptions->int96TimestampInputTimezone = zone;
+          parquetOptions->timestampInputTimezone = zone;
+        }
+        if (!parquetOptions->writeInt96AsTimestamp) {
+          // The Arrow timezone marks the Parquet INT64 values as UTC instants.
+          parquetOptions->parquetWriteTimestampTimeZone = "UTC";
         }
       }
     }

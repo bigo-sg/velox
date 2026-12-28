@@ -20,7 +20,7 @@
 namespace facebook::velox::functions::flinksql {
 
 // Per-record wall clock shared by the flinksql temporal functions
-// (CURRENT_TIMESTAMP / NOW / LOCALTIMESTAMP / LOCALTIME).
+// (CURRENT_TIMESTAMP / NOW / LOCALTIMESTAMP / LOCALTIME / CURRENT_DATE).
 //
 // Flink streaming semantics evaluate these functions once per input record:
 // every occurrence in the same record observes the same instant, and
@@ -37,11 +37,11 @@ namespace facebook::velox::functions::flinksql {
 // Timestamp::now() per call, which is the pre-RecordClock behavior.
 class RecordClock {
  public:
-  // Pins the calling thread's clock to the current instant. Called at every
-  // record-emission boundary (StatefulOperator::pushOutput).
-  static void refresh() {
+  // Pins the calling thread's clock. Called at every record-emission boundary
+  // (StatefulOperator::pushOutput).
+  static void refresh(Timestamp instant = Timestamp::now()) {
     auto& s = state();
-    s.instant = Timestamp::now();
+    s.instant = instant;
     s.pinned = true;
   }
 

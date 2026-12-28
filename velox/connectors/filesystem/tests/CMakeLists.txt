@@ -38,10 +38,8 @@ target_link_libraries(
   -Wl,--no-whole-archive)
 
 if(VELOX_ENABLE_PARQUET)
-  target_link_libraries(
-    velox_filesystem_connector_test
-    velox_dwio_parquet_writer
-    velox_dwio_parquet_reader)
+  target_link_libraries(velox_filesystem_connector_test
+                        velox_dwio_parquet_writer velox_dwio_parquet_reader)
 endif()
 
 target_compile_options(velox_filesystem_connector_test
