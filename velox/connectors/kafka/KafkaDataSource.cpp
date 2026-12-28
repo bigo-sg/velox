@@ -18,11 +18,11 @@
 #include <folly/json.h>
 #include <limits>
 #include "velox/common/base/RuntimeMetrics.h"
+#include "velox/connectors/format/CSVRecordDeserializer.h"
+#include "velox/connectors/format/RawRecordDeserializer.h"
+#include "velox/connectors/format/StreamJSONRecordDeserializer.h"
 #include "velox/connectors/kafka/KafkaConnectorSplit.h"
 #include "velox/connectors/kafka/KafkaTableHandle.h"
-#include "velox/connectors/kafka/format/CSVRecordDeserializer.h"
-#include "velox/connectors/kafka/format/RawRecordDeserializer.h"
-#include "velox/connectors/kafka/format/StreamJSONRecordDeserializer.h"
 #include "velox/vector/BaseVector.h"
 
 namespace facebook::velox::connector::kafka {
@@ -127,13 +127,13 @@ void KafkaDataSource::createRecordDeserializer(
     const std::string& format,
     const RowTypePtr& outputType) {
   if (format == "json") {
-    deserializer_ = std::make_shared<KafkaStreamJSONRecordDeserializer>(
-        outputType, queryCtx_->memoryPool());
+    deserializer_ = std::make_shared<format::StreamJSONRecordDeserializer>(
+        outputType, queryCtx_->memoryPool(), config_->getIgnoreParseErrors());
   } else if (format == "csv") {
-    deserializer_ = std::make_shared<KafkaCSVRecordDeserializer>(
+    deserializer_ = std::make_shared<format::CSVRecordDeserializer>(
         outputType, queryCtx_->memoryPool());
   } else if (format == "raw") {
-    deserializer_ = std::make_shared<KafkaRawRecordDeserializer>(
+    deserializer_ = std::make_shared<format::RawRecordDeserializer>(
         outputType, queryCtx_->memoryPool());
   } else {
     VELOX_FAIL_UNSUPPORTED_INPUT_UNCATCHABLE(
@@ -270,7 +270,6 @@ std::optional<RowVectorPtr> KafkaDataSource::blockOnPollTimeout(
 std::optional<RowVectorPtr> KafkaDataSource::next(
     uint64_t,
     velox::ContinueFuture& future) {
-  std::optional<RowVectorPtr> res;
   size_t consumedMsgBytes = 0;
   if (queue_.empty()) {
     // consume the data batch from kafka, and stored the consumed data in the
@@ -292,22 +291,42 @@ std::optional<RowVectorPtr> KafkaDataSource::next(
   // batch data one by one.
   size_t processDataSize = batchSize_ > 1 ? queue_.size() : batchSize_;
   outRow_->resize(processDataSize);
-  // Deserialize the consumed data. The `processDataSize` determines how many
-  // data would be deserialized at once.
+  TopicPartitionOffsets batchOffsets;
+  uint64_t batchBytes = 0;
+  vector_size_t writtenRows = 0;
   for (size_t pos = 0; pos < processDataSize; ++pos) {
     const auto& message = queue_[pos + consumePos_];
-    deserializer_->deserialize(message.payload, pos, outRow_);
-    completedBytes_ += message.payload.size();
-    completedRows_ += 1;
-    nextOffsets_[{message.topic, message.partition}] = message.offset + 1;
+    if (deserializer_->deserialize(message.payload, writtenRows, outRow_)) {
+      ++writtenRows;
+    }
+    batchBytes += message.payload.size();
+    batchOffsets[{message.topic, message.partition}] = message.offset + 1;
   }
-  res.emplace(std::dynamic_pointer_cast<RowVector>(outRow_));
+
+  const auto output = std::static_pointer_cast<RowVector>(
+      writtenRows == processDataSize ? outRow_
+                                     : outRow_->slice(0, writtenRows));
+  // Publish offsets only after the batch is ready to return. Include rows
+  // skipped with json.ignore-parse-errors to avoid replaying them.
+  if (config_->getEnableAutoCommit()) {
+    cppkafka::TopicPartitionList offsetsToStore;
+    offsetsToStore.reserve(batchOffsets.size());
+    for (const auto& [partition, offset] : batchOffsets) {
+      offsetsToStore.emplace_back(partition.first, partition.second, offset);
+    }
+    consumer_->storeOffsets(offsetsToStore);
+  }
+  for (const auto& [partition, offset] : batchOffsets) {
+    nextOffsets_.insert_or_assign(partition, offset);
+  }
+  completedBytes_ += batchBytes;
+  completedRows_ += processDataSize;
   consumePos_ += processDataSize;
   if (consumePos_ >= queue_.size()) {
     queue_.clear();
     consumePos_ = 0;
   }
-  return res;
+  return output;
 }
 
 std::vector<std::string> KafkaDataSource::snapshotState(int64_t checkpointId) {
@@ -484,9 +503,12 @@ KafkaDataSource::offsetsFromCheckpointRecords(
   return selectedOffsets;
 }
 
+uint64_t KafkaDataSource::getDeserializeFailed() const {
+  return deserializer_ ? deserializer_->getDeserializeFailed() : 0;
+}
+
 std::unordered_map<std::string, RuntimeCounter>
 KafkaDataSource::runtimeStats() {
-  std::unordered_map<std::string, RuntimeCounter> stats;
-  return stats;
+  return {{kDeserializeFailed, RuntimeCounter(getDeserializeFailed())}};
 }
 } // namespace facebook::velox::connector::kafka

@@ -15,23 +15,13 @@
  */
 #pragma once
 
-#include "velox/connectors/kafka/format/KafkaRecordDeserializer.h"
+#include <string>
 
-namespace facebook::velox::connector::kafka {
-/// Class for kafka record deserialization of csv format.
-class KafkaCSVRecordDeserializer : public KafkaRecordDeserializer {
- public:
-  KafkaCSVRecordDeserializer(
-      const RowTypePtr& outputType,
-      memory::MemoryPool* memoryPool)
-      : KafkaRecordDeserializer(outputType, memoryPool) {}
+namespace facebook::velox::aggregate::flinksql {
 
-  const void deserialize(
-      const std::string& message,
-      const size_t index,
-      VectorPtr& vec) override {
-    VELOX_NYI("Not implemented.");
-  }
-};
+void registerAverageAggregate(
+    const std::string& prefix,
+    bool withCompanionFunctions,
+    bool overwrite);
 
-} // namespace facebook::velox::connector::kafka
+} // namespace facebook::velox::aggregate::flinksql

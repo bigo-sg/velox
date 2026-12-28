@@ -90,19 +90,6 @@ formatFlinkTimestamp(const Timestamp& timestamp, int precision, char* out) {
   return n;
 }
 
-// Flink reads a wall clock as a local time of the session timezone
-// (java.time ZoneRules.atZone): an ambiguous wall clock takes the earlier
-// instant, a wall clock inside a DST gap is shifted forward by the gap length.
-inline Timestamp wallClockToInstant(
-    const Timestamp& wallClock,
-    const tz::TimeZone& zone) {
-  const auto local = std::chrono::seconds(wallClock.getSeconds());
-  const auto corrected = zone.correct_nonexistent_time(local);
-  return Timestamp(
-      zone.to_sys(corrected, tz::TimeZone::TChoose::kEarliest).count(),
-      wallClock.getNanos());
-}
-
 // Flink's DateTimeUtils.truncate, used by the casts to a lower precision: the
 // fraction is untouched when the nanos printed without padding have at most
 // `precision` digits (so 1 nano survives a cast to TIMESTAMP(6)), otherwise
@@ -293,8 +280,11 @@ struct TimestampToLtzFunction {
   FOLLY_ALWAYS_INLINE bool call(
       out_type<Timestamp>& result,
       const arg_type<Timestamp>& timestamp) {
-    result = zone_ != nullptr ? detail::wallClockToInstant(timestamp, *zone_)
-                              : timestamp;
+    result = zone_ != nullptr
+        ? Timestamp(
+              detail::wallClockToInstant(timestamp, *zone_),
+              timestamp.getNanos())
+        : timestamp;
     return true;
   }
 

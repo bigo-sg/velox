@@ -18,6 +18,9 @@ velox_add_library(velox_functions_flink_impl StringFunctions.cpp
 velox_link_libraries(velox_functions_flink_impl velox_functions_lib
                      velox_functions_lib_date_time_formatter Folly::folly)
 
+if(${VELOX_ENABLE_AGGREGATES})
+  add_subdirectory(aggregates)
+endif()
 add_subdirectory(registration)
 
 if(${VELOX_BUILD_TESTING})
