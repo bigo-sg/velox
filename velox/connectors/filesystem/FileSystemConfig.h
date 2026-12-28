@@ -45,6 +45,13 @@ class FileSystemWriteConfig {
       "sink.partition-commit.policy.kind";
   static constexpr const char* kPartitionCommitDelay =
       "sink.partition-commit.delay";
+  /// The time zone in which a partition-time trigger interprets the
+  /// timestamp extracted from the partition path (Flink's
+  /// sink.partition-commit.watermark-time-zone). Independent of
+  /// adjust_timestamp_to_session_timezone: the extracted wall clock must be
+  /// resolved against a zone before it can be compared with the watermark.
+  static constexpr const char* kPartitionCommitWatermarkTimeZone =
+      "sink.partition-commit.watermark-time-zone";
   static constexpr const char* kPartitionTimeExtractPattern =
       "partition.time-extractor.timestamp-pattern";
   static constexpr const char* kFileCompression = "sink.file.compression";
@@ -80,6 +87,8 @@ class FileSystemWriteConfig {
   /// Returns sink.partition-commit.policy.kind for Flink-side use only.
   const std::string getPartitionCommitPolicy();
   const int32_t getPartitionCommitDelayMillis();
+  /// Returns sink.partition-commit.watermark-time-zone; empty when unset.
+  const std::string getPartitionCommitWatermarkTimeZone();
   const std::string getPartitionTimeExtractPattern();
   const common::CompressionKind getFileCompressionType();
   const int32_t getZstdCompressionLevel();
