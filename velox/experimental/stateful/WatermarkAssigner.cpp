@@ -109,12 +109,8 @@ void WatermarkAssigner::processWatermarkStatus(bool idle) {
   if (idleTracker_.isIdle() == idle) {
     return;
   }
-  if (!idle && idleTracker_.isEnabled()) {
-    // Start a fresh idle timeout when the upstream input becomes active.
-    idleTracker_.onRecord(TimeWindowUtil::getCurrentProcessingTime());
-  } else {
-    idleTracker_.setIdle(idle);
-  }
+  // Upstream status changes preserve the time of the last input record.
+  idleTracker_.setIdle(idle);
   emitWatermarkStatus(idle);
 }
 

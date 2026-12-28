@@ -24,15 +24,15 @@
 namespace facebook::velox::stateful {
 
 // Shared one-shot idle timer helper for watermark-generating operators. It
-// owns the background scheduler, prevents duplicate timer registrations, skips
-// scheduling after the owner is already idle, and clamps past idle deadlines to
-// the current time.
+// prevents duplicate timer registrations, skips scheduling after the owner is
+// already idle, and clamps past idle deadlines to the current time.
 class IdleTimerManager {
  public:
   using TimerCallback = std::function<void(int64_t)>;
 
   explicit IdleTimerManager(
       std::unique_ptr<ProcessingTimeScheduler> scheduler = nullptr);
+  explicit IdleTimerManager(ProcessingTimeScheduler& scheduler);
 
   void schedule(
       int64_t now,

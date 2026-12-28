@@ -121,6 +121,28 @@ TEST(WatermarkPeriodicTimerTest, canRearmAfterFire) {
   EXPECT_EQ(1, schedulerPtr->activeTaskCount());
 }
 
+TEST(WatermarkPeriodicTimerTest, sharedSchedulerKeepsRegistrationsIndependent) {
+  FakeProcessingTimeScheduler scheduler;
+  WatermarkPeriodicTimer idle(scheduler);
+  WatermarkPeriodicTimer periodic(scheduler);
+  std::vector<int64_t> fired;
+
+  ASSERT_TRUE(idle.scheduleAt(1'500, [](int64_t) { ADD_FAILURE(); }));
+  ASSERT_TRUE(periodic.scheduleAt(
+      1'200, [&](int64_t timestamp) { fired.push_back(timestamp); }));
+  EXPECT_EQ(2, scheduler.activeTaskCount());
+
+  idle.shutdown();
+  EXPECT_EQ(1, scheduler.activeTaskCount());
+  scheduler.fireLast();
+  EXPECT_EQ((std::vector<int64_t>{1'200}), fired);
+  EXPECT_EQ(0, scheduler.activeTaskCount());
+  EXPECT_FALSE(idle.scheduleAt(1'600, [](int64_t) {}));
+  EXPECT_TRUE(periodic.scheduleAt(1'400, [](int64_t) {}));
+  periodic.shutdown();
+  EXPECT_EQ(0, scheduler.activeTaskCount());
+}
+
 TEST(WatermarkPeriodicTimerTest, overdueTimerCanRearmOnSchedulerThread) {
   auto scheduler = std::make_unique<SystemProcessingTimeScheduler>();
   const auto now = scheduler->getCurrentProcessingTime();

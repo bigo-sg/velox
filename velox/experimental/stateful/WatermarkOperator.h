@@ -55,8 +55,9 @@ class WatermarkOperator : public StatefulOperator {
   void wakeDriver(int64_t timestamp);
 
   const bool emitWhileIdle_;
-  IdleTimerManager idleTimer_;
-  WatermarkPeriodicTimer periodicTimer_;
+  SystemProcessingTimeScheduler timerScheduler_;
+  IdleTimerManager idleTimer_{timerScheduler_};
+  WatermarkPeriodicTimer periodicTimer_{timerScheduler_};
   std::atomic<bool> periodicAdvancePending_{false};
   bool maxWatermarkEmitted_{false};
 };

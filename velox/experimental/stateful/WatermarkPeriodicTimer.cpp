@@ -41,7 +41,8 @@ bool WatermarkPeriodicTimer::scheduleAt(
     return false;
   }
   if (!scheduler_) {
-    scheduler_ = std::make_unique<SystemProcessingTimeScheduler>();
+    ownedScheduler_ = std::make_unique<SystemProcessingTimeScheduler>();
+    scheduler_ = ownedScheduler_.get();
   }
   auto task = ProcessingTimerTask(
       fireAt, [this, callback = std::move(callback)](int64_t timestamp) {
@@ -61,21 +62,23 @@ bool WatermarkPeriodicTimer::scheduleAt(
 }
 
 void WatermarkPeriodicTimer::shutdown() {
-  std::unique_ptr<ProcessingTimeScheduler> scheduler;
+  std::unique_ptr<ProcessingTimeScheduler> ownedScheduler;
+  ProcessingTimeScheduler* scheduler;
   std::optional<std::string> pendingTaskId;
   {
     std::lock_guard<std::mutex> lock(mutex_);
     stopped_ = true;
-    scheduler = std::move(scheduler_);
+    ownedScheduler = std::move(ownedScheduler_);
+    scheduler = std::exchange(scheduler_, nullptr);
     pendingTaskId.swap(pendingTaskId_);
   }
-  if (scheduler) {
-    if (pendingTaskId) {
-      scheduler->cancel(*pendingTaskId);
-      scheduler->unregister(*pendingTaskId);
-    }
+  if (pendingTaskId) {
+    scheduler->cancel(*pendingTaskId);
+    scheduler->unregister(*pendingTaskId);
+  }
+  if (ownedScheduler) {
     // Joining under mutex_ would deadlock a callback trying to re-arm.
-    scheduler->close();
+    ownedScheduler->close();
   }
 }
 

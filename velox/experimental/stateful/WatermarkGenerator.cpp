@@ -105,11 +105,9 @@ int64_t extractWatermark(
 WatermarkGenerator::WatermarkGenerator(
     std::unique_ptr<exec::Operator> op,
     const int64_t idleTimeout,
-    const int rowtimeFieldIndex,
     const int64_t watermarkInterval)
     : op_(std::move(op)),
       idleTimeout_(idleTimeout),
-      rowtimeFieldIndex_(rowtimeFieldIndex),
       watermarkInterval_(watermarkInterval),
       idleTracker_(idleTimeout) {}
 
@@ -124,15 +122,22 @@ std::optional<int64_t> WatermarkGenerator::generate(const RowVectorPtr& input) {
 void WatermarkGenerator::generate(
     const RowVectorPtr& input,
     const EmitCallback& emit) {
-  watermark::validateRowtimeNoNulls(input, rowtimeFieldIndex_);
   op_->addInput(input);
   RowVectorPtr timestampVector =
       watermark::getTimestampVector(op_.get(), input);
   const auto projection = watermark::decodeWatermarkProjection(timestampVector);
+  // Preserve the initial eager interval relative to epoch zero. Pending
+  // progress starts at Long.MIN_VALUE, so the periodic tick can also emit
+  // the first zero or negative watermark.
+  const auto eagerBaseline =
+      lastWatermark_ == watermark::kInitialSourceWatermark &&
+          watermarkInterval_ > 0
+      ? 0
+      : lastWatermark_;
   currentWatermark_ = watermark::extractWatermark(
       projection,
       currentWatermark_,
-      lastWatermark_,
+      eagerBaseline,
       watermarkInterval_,
       [&](int64_t watermark, vector_size_t index) {
         lastWatermark_ = watermark;

@@ -61,6 +61,8 @@ void WatermarkSource::advance() {
               intermediateResult->slice(nextRow, end - nextRow));
     pushOutput(StreamRecord::create(getPlanNodeId(), std::move(rows)));
     if (nextRow == 0) {
+      // Flink's source output delivers the record before notifying its
+      // watermark generator of the event and reactivating the output.
       markInputActive();
     }
     nextRow = end;

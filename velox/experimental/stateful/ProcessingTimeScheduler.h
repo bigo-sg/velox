@@ -96,11 +96,6 @@ class ProcessingTimeScheduler {
 // background thread when the wall-clock deadline is reached.
 class SystemProcessingTimeScheduler : public ProcessingTimeScheduler {
  public:
-  SystemProcessingTimeScheduler() : ProcessingTimeScheduler() {
-    executor_ = std::make_unique<folly::FunctionScheduler>();
-    executor_->start();
-  }
-
   std::optional<std::string> registerTimer(
       int64_t timestamp,
       ProcessingTimerTask task) override {
@@ -128,6 +123,10 @@ class SystemProcessingTimeScheduler : public ProcessingTimeScheduler {
     if (closed_) {
       return std::nullopt;
     }
+    if (!executor_) {
+      executor_ = std::make_unique<folly::FunctionScheduler>();
+      executor_->start();
+    }
     executor_->addFunctionOnce(
         std::move(task), taskName, std::chrono::milliseconds(delay));
     registry_.emplace(taskName);
@@ -151,7 +150,9 @@ class SystemProcessingTimeScheduler : public ProcessingTimeScheduler {
       registry_.clear();
     }
     // A running callback may need the registry lock before it can exit.
-    executor_->shutdown();
+    if (executor_) {
+      executor_->shutdown();
+    }
   }
 
  private:

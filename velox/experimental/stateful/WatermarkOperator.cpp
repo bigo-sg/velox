@@ -108,6 +108,7 @@ void WatermarkOperator::emitDownstreamWatermark(int64_t timestamp) {
 void WatermarkOperator::stopTimers() {
   periodicTimer_.shutdown();
   idleTimer_.shutdown();
+  timerScheduler_.close();
 }
 
 void WatermarkOperator::finish() {

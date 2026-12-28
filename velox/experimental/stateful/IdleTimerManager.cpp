@@ -24,6 +24,9 @@ IdleTimerManager::IdleTimerManager(
     std::unique_ptr<ProcessingTimeScheduler> scheduler)
     : timer_(std::move(scheduler)) {}
 
+IdleTimerManager::IdleTimerManager(ProcessingTimeScheduler& scheduler)
+    : timer_(scheduler) {}
+
 void IdleTimerManager::schedule(
     int64_t now,
     bool enabled,

@@ -32,17 +32,22 @@ namespace facebook::velox::stateful {
 // Always arms when intervalMs > 0 (independent of idle detection).
 //
 // Single-flight: at most one timer is registered with the scheduler at a time.
-// Callers must re-arm after each fire from inside the timer callback (matching
-// Flink's onProcessingTime re-registration). schedule() returns false if a
-// timer is already pending — do not treat that as success; the in-flight
-// callback is responsible for re-arming.
+// A timer can be re-armed once its registration is cleared at the start of
+// the callback. The callback or the driver can re-arm it. A call that finds
+// a pending timer returns false and leaves that registration in place.
 class WatermarkPeriodicTimer {
  public:
   using TimerCallback = std::function<void(int64_t)>;
 
   explicit WatermarkPeriodicTimer(
       std::unique_ptr<ProcessingTimeScheduler> scheduler = nullptr)
-      : scheduler_(std::move(scheduler)) {}
+      : ownedScheduler_(std::move(scheduler)),
+        scheduler_(ownedScheduler_.get()) {}
+
+  /// The caller owns the scheduler and must close it before destroying this
+  /// timer so any in-flight callback can exit.
+  explicit WatermarkPeriodicTimer(ProcessingTimeScheduler& scheduler)
+      : scheduler_(&scheduler) {}
 
   ~WatermarkPeriodicTimer() {
     shutdown();
@@ -54,12 +59,14 @@ class WatermarkPeriodicTimer {
   /// Arm a one-shot timer at a wall-clock deadline, including overdue timers.
   bool scheduleAt(int64_t fireAt, TimerCallback callback);
 
-  /// Prevent new registrations and wait for the scheduler to stop.
+  /// Cancel the pending timer and prevent new registrations. If this timer
+  /// owns the scheduler, also wait for the scheduler to stop.
   void shutdown();
 
  private:
   std::mutex mutex_;
-  std::unique_ptr<ProcessingTimeScheduler> scheduler_;
+  std::unique_ptr<ProcessingTimeScheduler> ownedScheduler_;
+  ProcessingTimeScheduler* scheduler_;
   std::optional<std::string> pendingTaskId_;
   bool stopped_{false};
 };

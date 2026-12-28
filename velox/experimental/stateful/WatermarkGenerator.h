@@ -35,6 +35,7 @@ namespace watermark {
 
 /// Flink Watermark.MAX_WATERMARK / Long.MAX_VALUE — end-of-event-time signal.
 constexpr int64_t kMaxWatermark = std::numeric_limits<int64_t>::max();
+constexpr int64_t kInitialSourceWatermark = std::numeric_limits<int64_t>::min();
 
 RowVectorPtr getTimestampVector(exec::Operator* op, const RowVectorPtr& input);
 
@@ -68,7 +69,6 @@ class WatermarkGenerator {
   WatermarkGenerator(
       std::unique_ptr<exec::Operator> op,
       const int64_t idleTimeout,
-      const int rowtimeFieldIndex,
       const int64_t watermarkInterval);
 
   /// Feeds one batch through the wrapped operator and updates watermark state.
@@ -76,7 +76,8 @@ class WatermarkGenerator {
   /// Returns a watermark only when the eager interval threshold is crossed.
   std::optional<int64_t> generate(const RowVectorPtr& input);
 
-  /// Validates the batch before reporting each watermark with its row index.
+  /// Reports each watermark with its row index. A null projection emits no
+  /// watermark for that row.
   void generate(const RowVectorPtr& input, const EmitCallback& emit);
 
   /// Periodic path (Flink onProcessingTime): emit current if it advanced past
@@ -146,10 +147,9 @@ class WatermarkGenerator {
  private:
   std::unique_ptr<exec::Operator> op_;
   const int64_t idleTimeout_;
-  const int rowtimeFieldIndex_;
   const int64_t watermarkInterval_;
-  int64_t currentWatermark_ = 0;
-  int64_t lastWatermark_ = 0;
+  int64_t currentWatermark_ = watermark::kInitialSourceWatermark;
+  int64_t lastWatermark_ = watermark::kInitialSourceWatermark;
   WatermarkIdleTracker idleTracker_;
 };
 } // namespace facebook::velox::stateful
