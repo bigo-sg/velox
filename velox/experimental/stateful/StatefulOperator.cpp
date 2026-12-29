@@ -207,13 +207,17 @@ void StatefulOperator::advanceWithFuture(ContinueFuture* future) {
 
 void StatefulOperator::advance() {
   sourceEmpty_ = true;
-  auto intermediateResult = operator_->getOutput();
-  if (!intermediateResult) {
-    return;
-  }
-  sourceEmpty_ = false;
-  pushOutput(std::make_shared<StreamRecord>(
-      getPlanNodeId(), std::move(intermediateResult)));
+  // A synchronous index lookup may emit multiple batches. The final null
+  // result releases the probe batch before the next input arrives.
+  do {
+    auto intermediateResult = operator_->getOutput();
+    if (!intermediateResult) {
+      return;
+    }
+    sourceEmpty_ = false;
+    pushOutput(std::make_shared<StreamRecord>(
+        getPlanNodeId(), std::move(intermediateResult)));
+  } while (operator_->operatorType() == "IndexLookupJoin");
 }
 
 void StatefulOperator::pushOutput(StreamElementPtr output) {

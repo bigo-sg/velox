@@ -13,6 +13,7 @@
 # limitations under the License.
 
 add_subdirectory(agg)
+add_subdirectory(lookup)
 add_subdirectory(join)
 add_subdirectory(rank)
 add_subdirectory(state)

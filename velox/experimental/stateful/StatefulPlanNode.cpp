@@ -40,6 +40,15 @@ void StatefulPlanNode::addDetails(std::stringstream& stream) const {
 
 folly::dynamic StatefulPlanNode::serialize() const {
   auto obj = PlanNode::serialize();
+  // PlanNode::serialize() derives the registry name from name(), which this
+  // class delegates to the wrapped node so the operator is named after it;
+  // the wrapper itself is registered under its own name.
+  obj["name"] = "StatefulPlanNode";
+  // The wrapper has no plan sources of its own: its input reaches it through
+  // the stateful chain, and sources() only delegates to the wrapped node for
+  // the planner. The serialized form is the one velox4j writes: the wrapper
+  // id and name, the wrapped node and the targets.
+  obj.erase("sources");
   obj["node"] = node_->serialize();
   obj["targets"] = folly::dynamic::array;
   for (const auto& target : targets_) {
