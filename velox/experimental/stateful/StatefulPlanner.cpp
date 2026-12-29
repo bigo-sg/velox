@@ -261,24 +261,17 @@ StatefulOperatorPtr StatefulPlanner::transformStreamJoinOperator(
       transformOperator(joinNode->sources()[0]);
   std::unique_ptr<exec::Operator> right =
       transformOperator(joinNode->sources()[1]);
-  std::unique_ptr<exec::Operator> probe = transformOperator(joinNode->probe());
 
-  std::unique_ptr<KeySelector> leftKeySelector = std::make_unique<KeySelector>(
-      joinNode->leftPartFuncSpec()->create(INT_MAX, false),
-      probe->pool(),
-      joinNode->numPartitions());
-  std::unique_ptr<KeySelector> rightKeySelector = std::make_unique<KeySelector>(
-      joinNode->rightPartFuncSpec()->create(INT_MAX, false),
-      probe->pool(),
-      joinNode->numPartitions());
+  // StreamJoin pulls from both scans and evaluates the join condition in its
+  // own ExprSet. EmptyOperator provides the operator context for that work.
+  auto op = std::make_unique<EmptyOperator>(nextOperatorId(), ctx_, joinNode);
 
   return std::make_unique<StreamJoin>(
       std::move(left),
       std::move(right),
-      std::move(leftKeySelector),
-      std::move(rightKeySelector),
-      std::move(probe),
-      std::move(targets));
+      std::move(op),
+      std::move(targets),
+      std::move(joinNode));
 }
 
 StatefulOperatorPtr StatefulPlanner::transformStreamWindowJoinOperator(

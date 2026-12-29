@@ -356,6 +356,25 @@ TEST_F(StateBackendTest, stateMapBasics) {
   EXPECT_EQ(1, map.size());
 }
 
+// Two empty handles may compare as placeholders, but an empty handle is not a
+// storable key. Rejection happens before lookup or mutation of an existing map.
+TEST_F(StateBackendTest, stateMapRejectsEmptyHandle) {
+  KeyLab lab(pool());
+  auto key = lab.key(kCollisionKeyA);
+  const VoidNamespace ns;
+  StateMap<char*> map;
+  char value{'v'};
+  map.put(key, ns, &value);
+
+  const StateKeyHandle empty;
+  VELOX_ASSERT_THROW(
+      map.put(empty, ns, &value),
+      "An empty StateKeyHandle (no handle) cannot enter a state");
+  EXPECT_EQ(1, map.size());
+  EXPECT_EQ(&value, map.get(key, ns));
+  EXPECT_TRUE(empty.equals(StateKeyHandle()));
+}
+
 // Key identity is the key value, not the row instance: a different
 // StateKeyHandle over an equal value hits the same entry.
 TEST_F(StateBackendTest, stateMapKeyEqualityByValue) {
