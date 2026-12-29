@@ -301,7 +301,9 @@ std::optional<int32_t> flinkParseDateWithFormat(
 // (java.time SMART) -> fromTemporalAccessor(acc, 3) ->
 // TimestampData.fromLocalDateTime. Rules R0-R6 are pinned by JDK17 probes;
 // every failure is a NULL row — the function has no job-failure path.
-std::optional<Timestamp> flinkParseTimestamp(std::string_view s) {
+std::optional<Timestamp> flinkParseTimestamp(
+    std::string_view s,
+    int precision) {
   const size_t n = s.size();
   size_t pos = 0;
 
@@ -455,10 +457,10 @@ std::optional<Timestamp> flinkParseTimestamp(std::string_view s) {
     return std::nullopt;
   }
 
-  // --- R6: construct seconds/nanos; floor the fraction to milliseconds ---
+  // --- R6: construct seconds/nanos; floor the fraction to the precision ---
   const int64_t seconds =
       daysFromCivil(y, mo, d) * 86400 + hour * 3600 + minute * 60 + second;
-  const uint64_t nanos = nano / 1'000'000 * 1'000'000;
+  const uint64_t nanos = truncateNanos(nano, precision);
   if (seconds < Timestamp::kMinSeconds || seconds > Timestamp::kMaxSeconds) {
     // TODO(D1): Flink wraps huge-year millis into garbage; GFV returns NULL.
     return std::nullopt;

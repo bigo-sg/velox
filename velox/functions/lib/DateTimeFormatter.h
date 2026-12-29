@@ -184,11 +184,13 @@ class DateTimeFormatter {
       std::unique_ptr<char[]>&& literalBuf,
       size_t bufSize,
       std::vector<DateTimeToken>&& tokens,
-      DateTimeFormatterType type)
+      DateTimeFormatterType type,
+      bool nanosFraction = false)
       : literalBuf_(std::move(literalBuf)),
         bufSize_(bufSize),
         tokens_(std::move(tokens)),
-        type_(type) {}
+        type_(type),
+        nanosFraction_(nanosFraction) {}
 
   const std::unique_ptr<char[]>& literalBuf() const {
     return literalBuf_;
@@ -206,6 +208,13 @@ class DateTimeFormatter {
   // Timestamp and timezone information if parsing succeeded. Otherwise,
   // Returns Unexpected with UserError status if parsing failed.
   Expected<DateTimeResult> parse(const std::string_view& input) const;
+
+  /// `ignoreTrailingText` makes the parse stop once the pattern is consumed,
+  /// like SimpleDateFormat.parse(String) does, instead of failing on the text
+  /// left in the input.
+  Expected<DateTimeResult> parse(
+      const std::string_view& input,
+      bool ignoreTrailingText) const;
 
   /// Returns max size of the formatted string. Can be used to preallocate
   /// memory before calling format() to avoid extra copy.
@@ -233,6 +242,7 @@ class DateTimeFormatter {
   size_t bufSize_;
   std::vector<DateTimeToken> tokens_;
   DateTimeFormatterType type_;
+  bool nanosFraction_{false};
 };
 
 Expected<std::shared_ptr<DateTimeFormatter>> buildMysqlDateTimeFormatter(
@@ -240,6 +250,12 @@ Expected<std::shared_ptr<DateTimeFormatter>> buildMysqlDateTimeFormatter(
 
 Expected<std::shared_ptr<DateTimeFormatter>> buildJodaDateTimeFormatter(
     const std::string_view& format);
+
+// Same as above, with the fraction-of-second pattern letters ('S') reading
+// the timestamp's nanos instead of its milliseconds.
+Expected<std::shared_ptr<DateTimeFormatter>> buildJodaDateTimeFormatter(
+    const std::string_view& format,
+    bool nanosFraction);
 
 Expected<std::shared_ptr<DateTimeFormatter>> buildSimpleDateTimeFormatter(
     const std::string_view& format,

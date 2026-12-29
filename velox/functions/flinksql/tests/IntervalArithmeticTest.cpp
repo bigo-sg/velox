@@ -26,6 +26,7 @@ namespace {
 // 2017-11-29 10:58:58.998 UTC in micros.
 constexpr int64_t kTsMicros = 1511947138998000;
 constexpr int64_t kHourMillis = 3'600'000;
+constexpr int64_t kSecondsPerDay = 86'400;
 
 class IntervalArithmeticTest : public functions::test::FunctionBaseTest {
  protected:
@@ -316,6 +317,28 @@ TEST_F(IntervalArithmeticTest, timestampPlusMinusIntervalPreservesNanos) {
   ASSERT_TRUE(minus.has_value());
   EXPECT_EQ(sec, minus->getSeconds());
   EXPECT_EQ(122456789, minus->getNanos());
+
+  // The calendar add of a year-month interval keeps the fraction too:
+  // 2017-11-29 .123456789 + 1 month = 2017-12-29 .123456789.
+  auto plusMonth = evaluateOnce<Timestamp>(
+      "plus(c0, c1)",
+      makeRowVector({
+          makeNullableFlatVector<Timestamp>({ts}, TIMESTAMP()),
+          makeNullableFlatVector<int32_t>({1}, INTERVAL_YEAR_MONTH()),
+      }));
+  ASSERT_TRUE(plusMonth.has_value());
+  EXPECT_EQ(sec + 30 * kSecondsPerDay, plusMonth->getSeconds());
+  EXPECT_EQ(123456789, plusMonth->getNanos());
+
+  auto minusMonth = evaluateOnce<Timestamp>(
+      "minus(c0, c1)",
+      makeRowVector({
+          makeNullableFlatVector<Timestamp>({ts}, TIMESTAMP()),
+          makeNullableFlatVector<int32_t>({1}, INTERVAL_YEAR_MONTH()),
+      }));
+  ASSERT_TRUE(minusMonth.has_value());
+  EXPECT_EQ(sec - 31 * kSecondsPerDay, minusMonth->getSeconds());
+  EXPECT_EQ(123456789, minusMonth->getNanos());
 }
 
 } // namespace

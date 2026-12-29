@@ -15,6 +15,7 @@
  */
 
 #include <gtest/gtest.h>
+#include <limits>
 #include <random>
 
 #include "velox/common/base/tests/GTestUtils.h"
@@ -87,6 +88,13 @@ TEST(TimestampTest, fromMillisAndMicros) {
   EXPECT_EQ(ts3, Timestamp::fromMicros(negativeSecond * 1'000'000));
   EXPECT_EQ(ts3, Timestamp::fromMillis(ts3.toMillis()));
   EXPECT_EQ(ts3, Timestamp::fromMicros(ts3.toMicros()));
+}
+
+TEST(TimestampTest, fromMillisSmallestValue) {
+  // The split used to overflow when multiplying the floored second back.
+  EXPECT_EQ(
+      Timestamp(-9'223'372'036'854'776, 192'000'000),
+      Timestamp::fromMillis(std::numeric_limits<int64_t>::min()));
 }
 
 TEST(TimestampTest, fromNanos) {

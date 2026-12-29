@@ -234,9 +234,6 @@ struct LtzToStringFunction {
       const arg_type<Timestamp>* /*instant*/,
       const arg_type<int32_t>* /*precision*/) {
     timeZone_ = detail::getSessionTimeZone(config);
-    if (timeZone_ != nullptr) {
-      detail::checkFixedOffsetHasNoMinutes(config.sessionTimezone());
-    }
   }
 
   FOLLY_ALWAYS_INLINE bool call(
@@ -291,9 +288,6 @@ struct StringToLtzFunction {
       const arg_type<Varchar>* /*text*/,
       const arg_type<int32_t>* /*precision*/) {
     timeZone_ = detail::getSessionTimeZone(config);
-    if (timeZone_ != nullptr) {
-      detail::checkFixedOffsetHasNoMinutes(config.sessionTimezone());
-    }
   }
 
   FOLLY_ALWAYS_INLINE bool call(
@@ -376,13 +370,10 @@ struct TimestampToLtzFunction {
       const arg_type<Timestamp>& wall) {
     result = wall;
     if (timeZone_ != nullptr) {
-      try {
-        result.toGMT(*timeZone_);
-      } catch (const VeloxUserError&) {
-        // A wall clock inside a DST gap: Flink's atZone() lands after the
-        // transition (the same instant the lenient pre-gap offset yields).
-        detail::resolveDstGap(result, *timeZone_);
-      }
+      // wallClockToInstant takes the earlier offset of an ambiguous wall clock
+      // and lands a DST gap after the transition, like Flink's atZone().
+      result = Timestamp(
+          detail::wallClockToInstant(wall, *timeZone_), wall.getNanos());
     }
     return true;
   }

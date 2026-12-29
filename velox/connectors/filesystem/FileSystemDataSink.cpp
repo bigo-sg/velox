@@ -307,12 +307,11 @@ uint32_t FileSystemDataSink::appendWriter(const FsWriterId& id) {
       writerParameters.writeDirectory(), writerParameters.writeFileName());
   auto writerPool = createWriterPool(id);
   auto sinkPool = createSinkPool(writerPool);
-  writerInfo_.emplace_back(
-      std::make_shared<FsWriterInfo>(
-          std::move(writerParameters),
-          std::move(writerPool),
-          std::move(sinkPool),
-          std::time(nullptr)));
+  writerInfo_.emplace_back(std::make_shared<FsWriterInfo>(
+      std::move(writerParameters),
+      std::move(writerPool),
+      std::move(sinkPool),
+      std::time(nullptr)));
   ioStats_.emplace_back(std::make_shared<io::IoStatistics>());
   // setMemoryReclaimers(writerInfo_.back().get(), ioStats_.back().get());
   auto writer =
@@ -978,7 +977,6 @@ const int64_t FileSystemDataSink::extractTimestampFromPartitionName(
   const auto commitZoneName =
       writeConfig_->getPartitionCommitWatermarkTimeZone();
   const std::string zoneName = commitZoneName.empty() ? "UTC" : commitZoneName;
-  functions::flinksql::detail::checkFixedOffsetHasNoMinutes(zoneName);
   const auto* commitTimeZone = tz::locateZone(zoneName);
   // atZone() semantics: a DST-gap wall clock lands after the transition, an
   // ambiguous one takes the earlier offset.

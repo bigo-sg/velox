@@ -133,7 +133,8 @@ struct DateFormatFlinkFunction {
 
  private:
   void updateFormatter(std::string_view pattern) {
-    auto formatter = buildJodaDateTimeFormatter(pattern);
+    auto formatter =
+        buildJodaDateTimeFormatter(pattern, /*nanosFraction=*/true);
     VELOX_USER_CHECK(!formatter.hasError(), "Invalid date format pattern");
     formatter_ = std::move(formatter.value());
     maxResultSize_ = formatter_->maxResultSize(zone_);

@@ -274,6 +274,8 @@ class DateTimeFormatterBuilder {
 
   DateTimeFormatterBuilder& setType(DateTimeFormatterType type);
 
+  DateTimeFormatterBuilder& setNanosFraction(bool nanosFraction);
+
   std::shared_ptr<DateTimeFormatter> build();
 
  private:
@@ -281,6 +283,7 @@ class DateTimeFormatterBuilder {
   size_t bufEnd_{0};
   std::vector<DateTimeToken> tokens_;
   DateTimeFormatterType type_{DateTimeFormatterType::UNKNOWN};
+  bool nanosFraction_{false};
 };
 
 } // namespace facebook::velox::functions

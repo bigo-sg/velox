@@ -165,6 +165,23 @@ TEST_F(DateFormatFlinkTest, PatternDialectWiderDeviations) {
   EXPECT_EQ("12", evalDateFormat(ts, "hh"));
 }
 
+// Flink's 'S' count is the number of fraction-of-second digits printed, taken
+// from the value's nanos (java.time NANO_OF_SECOND), not millis padded with
+// zeros.
+TEST_F(DateFormatFlinkTest, FractionDigitsComeFromNanos) {
+  setSessionTimezone("Asia/Shanghai");
+  const auto ts = Timestamp{1704170096, 123456789};
+  EXPECT_EQ("1", evalDateFormat(ts, "S"));
+  EXPECT_EQ("12", evalDateFormat(ts, "SS"));
+  EXPECT_EQ("123", evalDateFormat(ts, "SSS"));
+  EXPECT_EQ("1234", evalDateFormat(ts, "SSSS"));
+  EXPECT_EQ("123456", evalDateFormat(ts, "SSSSSS"));
+  EXPECT_EQ("123456789", evalDateFormat(ts, "SSSSSSSSS"));
+  EXPECT_EQ(
+      "2024-01-02 04:34:56.123456",
+      evalDateFormat(ts, "yyyy-MM-dd HH:mm:ss.SSSSSS"));
+}
+
 // An empty pattern is valid Flink (DateTimeFormatter.ofPattern("")) and
 // yields the empty string. Both the constant and the non-constant form,
 // on both entries.

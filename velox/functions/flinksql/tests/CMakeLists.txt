@@ -26,6 +26,7 @@ add_executable(
   ToDateTest.cpp
   ToTimestampTest.cpp
   ToTimestampLtzTest.cpp
+  TimestampCastFunctionsTest.cpp
   JsonFunctionsTest.cpp)
 
 add_test(velox_functions_flinksql_test velox_functions_flinksql_test)

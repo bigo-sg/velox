@@ -233,7 +233,7 @@ struct Timestamp {
       return Timestamp(millis / 1'000, (millis % 1'000) * 1'000'000);
     }
     auto second = millis / 1'000 - 1;
-    auto nano = ((millis - second * 1'000) % 1'000) * 1'000'000;
+    auto nano = (millis % 1'000 + 1'000) * 1'000'000;
     return Timestamp(second, nano);
   }
 
@@ -248,7 +248,7 @@ struct Timestamp {
       return Timestamp(millis / 1'000, (millis % 1'000) * 1'000'000);
     }
     auto second = millis / 1'000 - 1;
-    auto nano = ((millis - second * 1'000) % 1'000) * 1'000'000;
+    auto nano = (millis % 1'000 + 1'000) * 1'000'000;
     return Timestamp(second, nano);
   }
 

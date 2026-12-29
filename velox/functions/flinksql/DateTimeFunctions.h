@@ -24,10 +24,12 @@
 #include <memory>
 #include <optional>
 #include <string_view>
+#include <tuple>
 #include <vector>
 
 #include "velox/common/base/Exceptions.h"
 #include "velox/core/QueryConfig.h"
+#include "velox/external/tzdb/tzdb_list.h"
 #include "velox/functions/Macros.h"
 #include "velox/functions/flinksql/SessionTimeZone.h"
 #include "velox/functions/lib/DateTimeFormatter.h"
@@ -364,8 +366,9 @@ inline bool extractFields(
         return false;
     }
   }
-  // All tokens consumed successfully.
-  return cur == end || std::isspace(static_cast<unsigned char>(*cur));
+  // All tokens consumed successfully; SimpleDateFormat.parse(String) ignores
+  // the text left after the pattern.
+  return true;
 }
 
 // Computes the wall-clock epoch seconds from raw field values using
@@ -421,15 +424,11 @@ inline folly::Expected<DateTimeResult, Status> parseLenient(
     return result;
   }
 
-  // 2. Trailing-text tolerance: try longest whitespace-delimited prefix.
-  for (size_t end = input.size(); end > 0; --end) {
-    if (end < input.size() &&
-        std::isspace(static_cast<unsigned char>(input[end]))) {
-      auto prefixResult = formatter->parse(input.substr(0, end));
-      if (!prefixResult.hasError()) {
-        return prefixResult;
-      }
-    }
+  // 2. Trailing-text tolerance: SimpleDateFormat.parse(String) stops at the
+  // end of the pattern and ignores the text left in the string.
+  auto prefix = formatter->parse(input, /*ignoreTrailingText=*/true);
+  if (!prefix.hasError()) {
+    return prefix;
   }
 
   // 3. Calendar leniency: extract raw fields and apply carry rules.
@@ -532,6 +531,7 @@ struct FromUnixtimeFunction {
     sessionTimeZone_ = detail::getSessionTimeZone(config);
     formatter_ = detail::getJodaFormatterOrThrow(kDefaultFormat_);
     maxResultSize_ = formatter_->maxResultSize(sessionTimeZone_);
+    standardOffsetSeconds_ = standardOffsetSeconds(sessionTimeZone_);
   }
 
   FOLLY_ALWAYS_INLINE bool call(
@@ -543,7 +543,18 @@ struct FromUnixtimeFunction {
 
  protected:
   void formatSeconds(out_type<Varchar>& result, const int64_t second) {
-    const Timestamp timestamp{second, 0};
+    // Flink computes `unixtime * 1000` in a long before formatting: an input
+    // beyond the millisecond range wraps around instead of failing.
+    const int64_t millis =
+        static_cast<int64_t>(static_cast<uint64_t>(second) * 1000ULL);
+    if (usesDefaultPattern_ &&
+        (millis < kGregorianCutoverMillis_ + kOffsetMarginMillis_ ||
+         millis > kLibraryRangeEndMillis_ + kOffsetMarginMillis_)) {
+      formatJulianOrFarMillis(result, millis);
+      return;
+    }
+    // fromMillis floors, as the wrapped java.util.Date does.
+    const Timestamp timestamp = Timestamp::fromMillis(millis);
     result.reserve(maxResultSize_);
     const int32_t resultSize = formatter_->format(
         timestamp, sessionTimeZone_, maxResultSize_, result.data(), true);
@@ -554,6 +565,85 @@ struct FromUnixtimeFunction {
   const tz::TimeZone* sessionTimeZone_{nullptr};
   std::shared_ptr<DateTimeFormatter> formatter_;
   uint32_t maxResultSize_{0};
+  bool usesDefaultPattern_{true};
+  int64_t standardOffsetSeconds_{0};
+
+ private:
+  // Flink formats with Java's calendar, which renders instants before the
+  // Gregorian cutover (1582-10-15) in the Julian calendar and keeps
+  // formatting years beyond the date library's range with the zone's
+  // standard offset. Only the default pattern is rendered here.
+  void formatJulianOrFarMillis(out_type<Varchar>& result, int64_t millis) {
+    const __int128 wallMillis =
+        static_cast<__int128>(millis) + standardOffsetSeconds_ * 1'000;
+    const auto days = static_cast<int64_t>(
+        wallMillis / kMillisPerDay_ - (wallMillis % kMillisPerDay_ < 0));
+    const auto millisOfDay = static_cast<int64_t>(
+        wallMillis - static_cast<__int128>(days) * kMillisPerDay_);
+    int64_t year;
+    int64_t month;
+    int64_t day;
+    if (wallMillis < kGregorianCutoverMillis_) {
+      std::tie(year, month, day) = julianFromDays(days);
+    } else {
+      const date::year_month_day calendar(date::sys_days{date::days{days}});
+      year = static_cast<int64_t>(calendar.year());
+      month = static_cast<unsigned>(calendar.month());
+      day = static_cast<unsigned>(calendar.day());
+    }
+    const auto time = date::make_time(std::chrono::milliseconds(millisOfDay));
+    result.append(fmt::format(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+        year <= 0 ? 1 - year : year,
+        month,
+        day,
+        time.hours().count(),
+        time.minutes().count(),
+        time.seconds().count()));
+  }
+
+  // Meeus' Julian calendar algorithm; the floored divisions keep it valid for
+  // the negative years.
+  static std::tuple<int64_t, int64_t, int64_t> julianFromDays(int64_t days) {
+    const auto floorDiv = [](int64_t a, int64_t b) {
+      return a / b - (a % b != 0 && (a < 0) != (b < 0));
+    };
+    const int64_t c = days + 2'440'588 + 32'082;
+    const int64_t d = floorDiv(4 * c + 3, 1'461);
+    const int64_t e = c - floorDiv(1'461 * d, 4);
+    const int64_t m = floorDiv(5 * e + 2, 153);
+    return {
+        d - 4'800 + m / 10, m + 3 - 12 * (m / 10), e - (153 * m + 2) / 5 + 1};
+  }
+
+  // Daylight saving never lasts 8 months, so one of the probes below falls
+  // into standard time.
+  static int64_t standardOffsetSeconds(const tz::TimeZone* zone) {
+    if (zone == nullptr) {
+      return 0;
+    }
+    if (zone->tz() == nullptr) {
+      return zone->to_local(std::chrono::seconds{0}).count();
+    }
+    const auto now = std::chrono::system_clock::now();
+    for (auto daysAgo : {0, 120, 240}) {
+      const auto info = zone->tz()->get_info(now - date::days{daysAgo});
+      if (info.save == std::chrono::minutes{0}) {
+        return info.offset.count();
+      }
+    }
+    return zone->tz()->get_info(now).offset.count();
+  }
+
+  static constexpr __int128 kMillisPerDay_{86'400'000};
+  static constexpr int64_t kOffsetMarginMillis_{16 * 60 * 60 * 1'000};
+  static constexpr int64_t kGregorianCutoverMillis_{-12'219'292'800'000};
+  static constexpr int64_t kLibraryRangeEndMillis_ =
+      (date::sys_days{date::year{32767} / date::December / date::day{31}} -
+       date::sys_days{})
+              .count() *
+          86'400'000 +
+      86'400'000 - 1;
 };
 
 // FROM_UNIXTIME(unixtime, format)
@@ -567,6 +657,7 @@ struct FromUnixtimeWithFormatFunction : public FromUnixtimeFunction<T> {
       const arg_type<int64_t>* /*unixtime*/,
       const arg_type<Varchar>* format) {
     this->sessionTimeZone_ = detail::getSessionTimeZone(config);
+    this->usesDefaultPattern_ = false;
     if (format != nullptr) {
       this->formatter_ = detail::tryGetJodaFormatter(std::string_view(*format));
       isConstantFormat_ = true;
@@ -836,7 +927,29 @@ struct ToDateWithFormatFunction {
 // flinkParseTimestampWithFormat: LENIENT_SIMPLE engine wrapper with the three
 // to_timestamp deltas (no toGMT / build failure -> NULL / full Timestamp at
 // millisecond precision); every failure path -> NULL (no job failure).
-std::optional<Timestamp> flinkParseTimestamp(std::string_view s);
+std::optional<Timestamp> flinkParseTimestamp(
+    std::string_view s,
+    int precision = 3);
+
+// Floors the fraction to `precision` digits (Flink's
+// DateTimeUtils.truncate / fromTemporalAccessor precision handling).
+inline uint64_t truncateNanos(uint64_t nanos, int precision) {
+  static constexpr uint64_t kPow10[10] = {
+      1,
+      10,
+      100,
+      1'000,
+      10'000,
+      100'000,
+      1'000'000,
+      10'000'000,
+      100'000'000,
+      1'000'000'000};
+  VELOX_USER_CHECK_GE(precision, 0);
+  VELOX_USER_CHECK_LE(precision, 9);
+  const uint64_t divisor = kPow10[9 - precision];
+  return nanos / divisor * divisor;
+}
 std::optional<Timestamp> flinkParseTimestampWithFormat(
     std::string_view s,
     std::string_view format);

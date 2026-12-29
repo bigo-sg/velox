@@ -64,30 +64,6 @@ inline int64_t wallClockToInstant(Timestamp wall, const tz::TimeZone& zone) {
   }
 }
 
-// Flink's TimeZone.getTimeZone accepts fixed-offset IDs of the form
-// GMT[+-]HH:mm (and GMT[+-]HH), but velox's zone lookup only reads the hour
-// digits and would silently turn GMT-08:30 into GMT-08:00. Reject the minutes
-// rather than shift the value.
-inline void checkFixedOffsetHasNoMinutes(std::string_view zoneId) {
-  constexpr std::string_view kGmt = "GMT";
-  if (zoneId.size() < 3 || zoneId.substr(0, 3) != kGmt) {
-    return;
-  }
-  std::string_view rest = zoneId.substr(3);
-  if (rest.empty() || (rest[0] != '+' && rest[0] != '-')) {
-    return;
-  }
-  std::string_view digits = rest.substr(1);
-  const bool hasColon = digits.find(':') != std::string_view::npos;
-  const std::string_view minutes =
-      hasColon ? digits.substr(digits.find(':') + 1) : std::string_view();
-  if (!minutes.empty() && minutes != "00") {
-    VELOX_USER_FAIL(
-        "Unsupported fixed-offset zone '{}': non-zero-minute offsets are not supported; use a region zone id instead.",
-        std::string(zoneId));
-  }
-}
-
 // A Flink TIMESTAMP(n) precision runs from 0 to 9. The planner only ever
 // passes those, but the entries taking a precision are callable directly, and
 // the formatting/scaling below assumes the range.

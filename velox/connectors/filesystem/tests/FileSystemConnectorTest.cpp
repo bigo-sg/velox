@@ -1051,12 +1051,10 @@ TEST_F(FileSystemConnectorTest, testPartitionTimeCommitDstOverlap) {
   }
 }
 
-// Flink's fixed-offset id grammar allows minutes (GMT-08:30), but velox's zone
-// lookup reads only the hour digits: such a commit zone is rejected instead of
-// silently committing half an hour early.
-TEST_F(
-    FileSystemConnectorTest,
-    testPartitionTimeCommitRejectsMinuteOffsetZone) {
+// Flink's fixed-offset id grammar allows minutes: a commit zone of GMT-08:30
+// resolves the partition wall clock with the 30 minutes, not as the whole
+// hour.
+TEST_F(FileSystemConnectorTest, testPartitionTimeCommitMinuteOffsetZone) {
   std::shared_ptr<connector::Connector> fsConnector =
       getConnector(fileSystemConnectorId);
   std::unordered_map<std::string, std::string> tableParams;
@@ -1079,15 +1077,18 @@ TEST_F(
   ASSERT_TRUE(fsDataSink != nullptr);
   fsDataSink->appendData(row);
 
-  try {
-    fsDataSink->setWatermark(0);
-    fsDataSink->snapshot(0);
-    fsDataSink->commit(0);
-    FAIL() << "expected the minute-offset commit zone to be rejected";
-  } catch (const VeloxUserError& err) {
-    ASSERT_NE(
-        std::string(err.what()).find("non-zero-minute"), std::string::npos);
-  }
+  // 14:30 at GMT-08:30 is 23:00Z = 1752274800000 ms, not 22:00Z (the whole
+  // hour) nor 14:30Z (no offset).
+  constexpr int64_t kCutoff = 1'752'274'800'000L;
+  fsDataSink->setWatermark(kCutoff - 1);
+  fsDataSink->snapshot(0);
+  std::vector<std::string> committed = fsDataSink->commit(0);
+  ASSERT_TRUE(committed.empty());
+
+  fsDataSink->setWatermark(kCutoff + 1);
+  committed = fsDataSink->commit(1);
+  ASSERT_EQ(committed.size(), 1);
+  ASSERT_EQ(committed[0], "dt=2025-07-11/hm=14");
 
   auto fs =
       filesystems::getFileSystem(dataPath, fsConnector->connectorConfig());

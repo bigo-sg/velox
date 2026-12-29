@@ -22,7 +22,8 @@ velox_add_library(
   LogicalFunctionsRegistration.cpp
   RegistrationFunctions.cpp
   StringFunctionsRegistration.cpp
-  TemporalFunctionsRegistration.cpp)
+  TemporalFunctionsRegistration.cpp
+  TimestampCastRegistration.cpp)
 
 # The flinksql "not" registration reuses the prestosql udf_not implementation
 # (velox/functions/prestosql/Not.cpp), the way sparksql does.

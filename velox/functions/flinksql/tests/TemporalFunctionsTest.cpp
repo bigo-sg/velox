@@ -308,15 +308,15 @@ TEST_F(FlinkLtzStringCastTest, stringToLtzOverlapTakesEarlierOffset) {
       (Timestamp{1730622600, 0}) == (stringToLtz("2024-11-03 01:30:00")));
 }
 
-// Flink accepts fixed-offset IDs of the form GMT[+-]HH:mm, but velox's zone
-// lookup only reads the hour digits; a non-zero-minute offset is rejected
-// rather than silently changed to the whole hour.
-TEST_F(FlinkLtzStringCastTest, rejectsNonZeroMinuteFixedOffsetZone) {
+// Flink accepts fixed-offset IDs of the form GMT[+-]HH:mm: the zone lookup
+// keeps the minutes, so GMT-08:30 is 08:30Z and not the whole hour.
+TEST_F(FlinkLtzStringCastTest, fixedOffsetZoneWithMinutes) {
   queryCtx_->testingOverrideConfigUnsafe({
       {core::QueryConfig::kSessionTimezone, "GMT-08:30"},
       {core::QueryConfig::kAdjustTimestampToTimezone, "false"},
   });
-  ASSERT_ANY_THROW(stringToLtz("1970-01-01 00:00:00"));
+  ASSERT_TRUE((Timestamp{30600, 0}) == (stringToLtz("1970-01-01 00:00:00")));
+  EXPECT_EQ("1970-01-01 00:00:00.000", ltzToString(Timestamp{30600, 0}, 3));
   // Whole-hour fixed offsets keep working: GMT-08:00 is 08:00Z.
   queryCtx_->testingOverrideConfigUnsafe({
       {core::QueryConfig::kSessionTimezone, "GMT-08:00"},
