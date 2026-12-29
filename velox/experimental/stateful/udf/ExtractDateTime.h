@@ -20,22 +20,28 @@
 #include "velox/functions/Macros.h"
 #include "velox/functions/flinksql/SessionTimeZone.h"
 #include "velox/functions/lib/TimeUtils.h"
+#include "velox/type/Type.h"
 
 #include <algorithm>
 #include <ctime>
 
 namespace facebook::velox::stateful::udf {
 
-template <typename T, bool LocalZoned>
-struct ExtractFunctionImpl {
+template <typename T>
+struct ExtractFunction {
   VELOX_DEFINE_FUNCTION_TYPES(T);
 
   FOLLY_ALWAYS_INLINE void initialize(
-      const std::vector<TypePtr>& /*inputTypes*/,
+      const std::vector<TypePtr>& inputTypes,
       const core::QueryConfig& config,
       const arg_type<Varchar>* /*field*/,
       const arg_type<Timestamp>* /*timestamp*/) {
-    if constexpr (LocalZoned) {
+    // A TIMESTAMP WITH LOCAL TIME ZONE carries a genuine instant: Flink
+    // reads the fields of its session-timezone wall clock. The Flink type
+    // tells it apart from a TIMESTAMP, which is a wall clock already.
+    const auto* type =
+        dynamic_cast<const FlinkTimestampType*>(inputTypes[1].get());
+    if (type != nullptr && type->localZoned()) {
       timeZone_ = functions::flinksql::detail::getSessionTimeZone(config);
     }
   }
@@ -49,10 +55,8 @@ struct ExtractFunctionImpl {
         fieldLower.begin(), fieldLower.end(), fieldLower.begin(), ::tolower);
 
     Timestamp value(timestamp);
-    if constexpr (LocalZoned) {
-      if (timeZone_ != nullptr) {
-        value.toTimezone(*timeZone_);
-      }
+    if (timeZone_ != nullptr) {
+      value.toTimezone(*timeZone_);
     }
     const uint64_t nanos = value.getNanos();
     // Flink's EXTRACT of the sub-second fields starts from the signed
@@ -113,11 +117,5 @@ struct ExtractFunctionImpl {
  private:
   const tz::TimeZone* timeZone_{nullptr};
 };
-
-template <typename T>
-using ExtractFunction = ExtractFunctionImpl<T, false>;
-
-template <typename T>
-using ExtractLtzFunction = ExtractFunctionImpl<T, true>;
 
 } // namespace facebook::velox::stateful::udf

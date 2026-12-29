@@ -26,11 +26,9 @@ void registerFunctions(const std::string& prefix) {
   registerFunction<CountCharFunction, int64_t, Varchar, Varchar>(
       {prefix + "count_char"});
   registerFunction<ExtractFunction, int64_t, Varchar, Timestamp>(
-      {prefix + "extract"});
+      {prefix + "extract", prefix + "extract_ltz"});
   registerFunction<ExtractFunction, int64_t, Varchar, Date>(
       {prefix + "extract"});
-  registerFunction<ExtractLtzFunction, int64_t, Varchar, Timestamp>(
-      {prefix + "extract_ltz"});
   registerFunction<SplitIndexFunction, Varchar, Varchar, Varchar, int64_t>(
       {prefix + "split_index"});
 }
