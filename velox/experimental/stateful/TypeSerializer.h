@@ -156,6 +156,14 @@ class TypeBaseSerializer {
     VELOX_NYI("This serializer does not support type-erased deserialization");
   }
 
+  /// Decodes bytes produced by serializeCanonicalKey(). Serializers whose
+  /// canonical encoding differs from serializeTypeErased() must override this
+  /// method so MapState iteration returns the same keys that point lookups use.
+  virtual std::shared_ptr<const void> deserializeCanonicalKey(
+      std::string_view bytes) {
+    return deserializeTypeErased(bytes);
+  }
+
   virtual bool lessTypeErased(
       const std::shared_ptr<const void>& a,
       const std::shared_ptr<const void>& b) {

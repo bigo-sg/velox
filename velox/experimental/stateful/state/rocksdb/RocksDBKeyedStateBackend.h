@@ -29,6 +29,7 @@ namespace facebook::velox::stateful {
 class RocksDBEntries;
 class RocksDBKeyedStateBackendParameters;
 class RocksDBStateKeySpace;
+struct RocksDBOperatorIdRegistry;
 
 /// Stores serialized state entries by operator, state name and key group.
 /// The task's RocksDB instance and column-family handles are borrowed.
@@ -42,7 +43,12 @@ class RocksDBKeyedStateBackend : public KeyedStateBackend {
       const std::vector<TypePtr>& keyTypes,
       const RocksDBKeyedStateBackendParameters& parameters,
       memory::MemoryPool* pool,
-      std::string_view operatorId);
+      std::string_view operatorId,
+      std::shared_ptr<RocksDBOperatorIdRegistry> operatorIds);
+
+  ~RocksDBKeyedStateBackend() override {
+    close();
+  }
 
   std::shared_ptr<MapState<uint32_t, int, RowVectorPtr, int>>
   getOrCreateMapState(StateDescriptor& stateDescriptor) override;
@@ -126,6 +132,7 @@ class RocksDBKeyedStateBackend : public KeyedStateBackend {
   StateRegistry registry_;
   const std::string flinkOperatorId_;
   const std::string operatorId_;
+  std::shared_ptr<RocksDBOperatorIdRegistry> operatorIds_;
   const uint32_t maxParallelism_;
   const uint32_t startKeyGroup_;
   const uint32_t numKeyGroups_;

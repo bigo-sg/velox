@@ -50,13 +50,16 @@ RocksDBKeyedStateBackend::RocksDBKeyedStateBackend(
     const std::vector<TypePtr>& keyTypes,
     const RocksDBKeyedStateBackendParameters& parameters,
     memory::MemoryPool* pool,
-    std::string_view operatorId)
-    : keySpace_(std::make_shared<RocksDBStateKeySpace>(
-          keyTypes,
-          parameters.getMaxParallelism(),
-          pool)),
+    std::string_view operatorId,
+    std::shared_ptr<RocksDBOperatorIdRegistry> operatorIds)
+    : keySpace_(
+          std::make_shared<RocksDBStateKeySpace>(
+              keyTypes,
+              parameters.getMaxParallelism(),
+              pool)),
       flinkOperatorId_(parameters.getOperatorIdentifier()),
       operatorId_(operatorId),
+      operatorIds_(std::move(operatorIds)),
       maxParallelism_(parameters.getMaxParallelism()),
       startKeyGroup_(parameters.getStartKeyGroup()),
       numKeyGroups_(parameters.getNumKeyGroups()),
@@ -157,6 +160,11 @@ void RocksDBKeyedStateBackend::onRestore(CheckpointSource& /*source*/) {
 }
 
 void RocksDBKeyedStateBackend::onClose() {
+  if (operatorIds_) {
+    const std::lock_guard<std::mutex> lock(operatorIds_->mutex);
+    operatorIds_->ids.erase(operatorId_);
+    operatorIds_.reset();
+  }
   registry_.clear();
   keySpace_.reset();
 }

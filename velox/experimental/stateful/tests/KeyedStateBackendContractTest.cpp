@@ -1355,8 +1355,8 @@ TEST_F(RocksDBStateContractTest, mergesIntoMissingNamespace) {
   const TagNamespace first(1);
   const TagNamespace second(2);
   const TagNamespace target(3);
-  auto state = backend->getOrCreateAggregatingState<TagNamespace>(
-      sum.descriptor(pool()));
+  auto state =
+      backend->getOrCreateAggregatingState<TagNamespace>(sum.descriptor(pool()));
   state->add(key, first, [&](char* row) { sum.add(row, one(7)); });
   state->add(key, second, [&](char* row) { sum.add(row, one(5)); });
   state->mergeNamespaces(key, target, {first, second, target, second});
@@ -1549,8 +1549,8 @@ TEST_F(RocksDBStateContractTest, rejectsNamespaceKeySchemaChange) {
 TEST_F(RocksDBStateContractTest, mergesEquivalentNamespacesOnce) {
   SumAggregate sum;
   auto backend = makeRocksDBBackend(openRocksDB(), "op");
-  auto state =
-      backend->getOrCreateAggregatingState<TagNamespace>(sum.descriptor(pool()));
+  auto state = backend->getOrCreateAggregatingState<TagNamespace>(
+      sum.descriptor(pool()));
   KeySelector selector(backend->keySpace(), {0});
   const auto key = probeKeys(selector, {kCollisionKeyA}).front();
   const TagNamespace first(7, 1);
@@ -1831,6 +1831,57 @@ TEST_F(RocksDBStateContractTest, mapEntriesUseCustomKeyEquality) {
   ASSERT_EQ(2, entries.size());
   EXPECT_EQ(10, entries.at(-0.0));
   EXPECT_EQ(20, entries.at(0.0));
+}
+
+TEST_F(RocksDBStateContractTest, mapEntriesDecodeCanonicalKeyEncoding) {
+  class BigEndianCanonicalSerializer final : public ValueSerializer<int64_t> {
+   public:
+    bool hasCanonicalKeyEncoding() const override {
+      return true;
+    }
+
+    std::string keyEqualitySchemaId() const override {
+      return "big-endian-value-order-v1";
+    }
+
+    std::string serializeCanonicalKey(
+        const std::shared_ptr<const void>& key) override {
+      const auto value = static_cast<uint64_t>(restoreTypeRef<int64_t>(key));
+      std::string bytes;
+      bytes.reserve(sizeof(value));
+      for (int shift = 56; shift >= 0; shift -= 8) {
+        bytes.push_back(static_cast<char>(value >> shift));
+      }
+      return bytes;
+    }
+
+    std::shared_ptr<const void> deserializeCanonicalKey(
+        std::string_view bytes) override {
+      VELOX_CHECK_EQ(bytes.size(), sizeof(uint64_t));
+      uint64_t value = 0;
+      for (const auto byte : bytes) {
+        value = (value << 8) | static_cast<uint8_t>(byte);
+      }
+      return eraseType<int64_t>(static_cast<int64_t>(value));
+    }
+  };
+
+  auto backend = makeRocksDBBackend(openRocksDB(), "op");
+  auto state = backend->getOrCreateMapState<VoidNamespace>(
+      MapStateDescriptor<int64_t, int64_t>(
+          "map",
+          std::make_shared<BigEndianCanonicalSerializer>(),
+          int64Serializer(),
+          pool()));
+  KeySelector selector(backend->keySpace(), {0});
+  const auto key = probeKeys(selector, {kCollisionKeyA}).front();
+  const int64_t userKey = 0x0102030405060708LL;
+  state->put(key, ns, userKey, 42);
+
+  EXPECT_EQ(42, state->get(key, ns, userKey));
+  EXPECT_EQ(
+      (std::vector<std::pair<int64_t, int64_t>>{{userKey, 42}}),
+      entriesInOrder(state->entries(key, ns)));
 }
 
 TEST_F(RocksDBStateContractTest, rejectsKeyTypesWithCustomComparison) {

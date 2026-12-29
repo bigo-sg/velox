@@ -47,18 +47,18 @@ RocksDBStateBackend::doCreateKeyedStateBackend(
   VELOX_CHECK_NOT_NULL(
       parameters, "RocksDB backend requires RocksDB parameters");
   VELOX_CHECK_NOT_NULL(pool);
-  const std::lock_guard<std::mutex> lock(operatorIdsMutex_);
+  const std::lock_guard<std::mutex> lock(operatorIds_->mutex);
   VELOX_CHECK(
-      operatorIds_.empty() ||
-          (!operatorId.empty() && !operatorIds_.count(std::string())),
+      operatorIds_->ids.empty() ||
+          (!operatorId.empty() && !operatorIds_->ids.count(std::string())),
       "Multiple RocksDB keyed backends in one task require stable operator IDs");
   VELOX_CHECK(
-      !operatorIds_.count(std::string(operatorId)),
+      !operatorIds_->ids.count(std::string(operatorId)),
       "A RocksDB keyed backend already owns operator '{}'",
       operatorId);
   auto backend = std::make_unique<RocksDBKeyedStateBackend>(
-      spec.keyTypes(), *parameters, pool, operatorId);
-  operatorIds_.emplace(operatorId);
+      spec.keyTypes(), *parameters, pool, operatorId, operatorIds_);
+  operatorIds_->ids.emplace(operatorId);
   return backend;
 }
 

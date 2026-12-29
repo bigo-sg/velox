@@ -460,6 +460,39 @@ TEST_F(StatefulOperatorCheckpointTest, sharedRocksDBOmitsKeyedRecord) {
   EXPECT_EQ(7, restored->read(keyedInput()));
 }
 
+TEST_F(StatefulOperatorCheckpointTest, rocksDBOperatorIdCanBeReusedAfterClose) {
+  const auto directory = exec::test::TempDirectoryPath::create();
+  rocksdb::Options options;
+  options.create_if_missing = true;
+  rocksdb::DB* rawDB = nullptr;
+  const auto status = rocksdb::DB::Open(options, directory->getPath(), &rawDB);
+  ASSERT_TRUE(status.ok()) << status.ToString();
+  std::unique_ptr<rocksdb::DB> db(rawDB);
+  const rocksdb::ReadOptions readOptions;
+  const rocksdb::WriteOptions writeOptions;
+  auto parameters = std::make_shared<RocksDBKeyedStateBackendParameters>(
+      StateBackendType::ROCKSDB,
+      "job",
+      "operator",
+      reinterpret_cast<int64_t>(db.get()),
+      reinterpret_cast<int64_t>(&readOptions),
+      reinterpret_cast<int64_t>(&writeOptions),
+      std::unordered_map<std::string, int64_t>{
+          {"value", reinterpret_cast<int64_t>(db->DefaultColumnFamily())}});
+  RocksDBStateBackend stateBackend(parameters);
+  const StateKeySpec spec({0}, {BIGINT()});
+
+  auto first = stateBackend.createKeyedStateBackend(spec, pool(), "keyed");
+  VELOX_ASSERT_THROW(
+      stateBackend.createKeyedStateBackend(spec, pool(), "keyed"),
+      "A RocksDB keyed backend already owns operator 'keyed'");
+  first->close();
+  auto second = stateBackend.createKeyedStateBackend(spec, pool(), "keyed");
+  second.reset();
+  auto third = stateBackend.createKeyedStateBackend(spec, pool(), "keyed");
+  third->close();
+}
+
 // Restore routes by the envelope: records without the magic - other legs'
 // strings, another operator's framed stream - are skipped, never parsed; a
 // record with the magic is ours, and a corrupt one fails loud.

@@ -28,6 +28,11 @@ namespace facebook::velox::stateful {
 
 class RocksDBKeyedStateBackendParameters;
 
+struct RocksDBOperatorIdRegistry {
+  std::mutex mutex;
+  std::set<std::string> ids;
+};
+
 class RocksDBStateBackend : public StateBackend {
  public:
   RocksDBStateBackend(
@@ -47,8 +52,8 @@ class RocksDBStateBackend : public StateBackend {
       std::string_view operatorId) const override;
 
  private:
-  mutable std::mutex operatorIdsMutex_;
-  mutable std::set<std::string> operatorIds_;
+  std::shared_ptr<RocksDBOperatorIdRegistry> operatorIds_ =
+      std::make_shared<RocksDBOperatorIdRegistry>();
 };
 
 class RocksDBKeyedStateBackendParameters : public KeyedStateBackendParameters {

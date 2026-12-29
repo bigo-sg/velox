@@ -573,8 +573,10 @@ class RocksDBMapStateStorage : public RocksDBStorage<MapStateStorage> {
     entries_.forEachWithPrefix(
         prefix, [&](std::string_view id, std::string_view value) {
           result.emplace_back(
-              userKeySerializer_->deserializeTypeErased(
-                  id.substr(prefix.size())),
+              canonicalUserKeys_ ? userKeySerializer_->deserializeCanonicalKey(
+                                       id.substr(prefix.size()))
+                                 : userKeySerializer_->deserializeTypeErased(
+                                       id.substr(prefix.size())),
               userValueSerializer_->deserializeTypeErased(value));
           return true;
         });
