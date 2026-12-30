@@ -91,6 +91,12 @@ class StatefulTask : public exec::Task {
   // The task is finished, close all operators and reset driver
   void finish();
 
+  // Releases a task whose caller is done with it, typically from a
+  // destructor: unconsumed outputs are logged and discarded, the task is
+  // finished and the driver released. Never throws; finish() keeps its
+  // checks for callers that still drive the task
+  void teardown() noexcept;
+
   // get stats for stateful task.
   exec::TaskStats statefulTaskStats();
 
