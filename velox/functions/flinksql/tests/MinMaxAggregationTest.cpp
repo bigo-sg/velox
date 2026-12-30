@@ -14,6 +14,11 @@
  * limitations under the License.
  */
 
+#include <cmath>
+#include <limits>
+
+#include "velox/exec/tests/utils/AssertQueryBuilder.h"
+#include "velox/exec/tests/utils/PlanBuilder.h"
 #include "velox/functions/flinksql/aggregates/RegisterAggregateFunctions.h"
 #include "velox/functions/lib/aggregates/tests/utils/AggregationTestBase.h"
 #include "velox/functions/prestosql/aggregates/RegisterAggregateFunctions.h"
@@ -31,6 +36,36 @@ class MinMaxAggregationTest : public AggregationTestBase {
     aggregate::flinksql::registerAggregateFunctions();
   }
 };
+
+TEST_F(MinMaxAggregationTest, ordinaryFloatingPointOrderBy) {
+  // The sort key places NaN and negative zero first, reversing input order.
+  auto data = makeRowVector({
+      makeFlatVector<int32_t>({1, 0}),
+      makeFlatVector<double>({1.0, std::numeric_limits<double>::quiet_NaN()}),
+      makeFlatVector<float>({0.0f, -0.0f}),
+  });
+  auto plan = exec::test::PlanBuilder()
+                  .values({data})
+                  .singleAggregation(
+                      {},
+                      {"min(c1 order by c0)",
+                       "max(c1 order by c0)",
+                       "min(c2 order by c0)",
+                       "max(c2 order by c0)"})
+                  .planNode();
+  auto result = exec::test::AssertQueryBuilder(plan).copyResults(pool());
+  ASSERT_EQ(result->size(), 1);
+  for (auto i : {0, 1}) {
+    ASSERT_FALSE(result->childAt(i)->isNullAt(0));
+    EXPECT_TRUE(
+        std::isnan(result->childAt(i)->asFlatVector<double>()->valueAt(0)))
+        << i;
+    ASSERT_FALSE(result->childAt(i + 2)->isNullAt(0));
+    const auto zero = result->childAt(i + 2)->asFlatVector<float>()->valueAt(0);
+    EXPECT_EQ(zero, 0.0f) << i;
+    EXPECT_TRUE(std::signbit(zero)) << i;
+  }
+}
 
 TEST_F(MinMaxAggregationTest, ordinaryGlobalGroupedAndFilter) {
   auto data = makeRowVector({

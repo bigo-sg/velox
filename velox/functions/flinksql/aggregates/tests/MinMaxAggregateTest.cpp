@@ -401,6 +401,65 @@ TEST_F(MinMaxAggregateTest, ordinaryFloatingPointUsesJavaOperators) {
   testType(double{}, DOUBLE());
 }
 
+TEST_F(MinMaxAggregateTest, ordinaryOrderSensitiveRegistration) {
+  for (const auto& name : {"min", "max"}) {
+    EXPECT_TRUE(exec::getAggregateFunctionMetadata(name).orderSensitive)
+        << name;
+  }
+}
+
+TEST_F(MinMaxAggregateTest, ordinaryFloatingPointPartialOrder) {
+  const auto testType = [&](auto tag, const TypePtr& type) {
+    using T = decltype(tag);
+    const T nan = std::numeric_limits<T>::quiet_NaN();
+    for (const auto& name : {"min", "max"}) {
+      SCOPED_TRACE(fmt::format("{} {}", name, type->toString()));
+      auto partial = [&](const std::vector<T>& values) {
+        AggregateLab lab(pool(), name, Step::kPartial, type, type);
+        lab.addRaw(makeFlatVector<T>(values, type), true);
+        return lab.extractAccumulators(type);
+      };
+      auto merge = [&](const VectorPtr& first, const VectorPtr& second) {
+        AggregateLab lab(pool(), name, Step::kFinal, type, type);
+        lab.addIntermediate(first, true);
+        lab.addIntermediate(second, true);
+        return lab.extractValues(type);
+      };
+
+      auto one = partial({T{1}});
+      auto nanState = partial({nan});
+      expectValue<T>(merge(one, nanState), T{1});
+      VectorPtr result = merge(nanState, one);
+      ASSERT_FALSE(result->isNullAt(0));
+      EXPECT_TRUE(std::isnan(result->asFlatVector<T>()->valueAt(0)));
+
+      auto positive = partial({T{0}});
+      auto negative = partial({-T{0}});
+      result = merge(positive, negative);
+      expectValue<T>(result, T{0});
+      EXPECT_FALSE(std::signbit(result->asFlatVector<T>()->valueAt(0)));
+      result = merge(negative, positive);
+      expectValue<T>(result, T{0});
+      EXPECT_TRUE(std::signbit(result->asFlatVector<T>()->valueAt(0)));
+
+      // A leading NaN hides the next value inside the second partial.
+      const T candidate = std::string(name) == "min" ? T{1} : T{9};
+      AggregateLab single(pool(), name, Step::kSingle, type, type);
+      single.addRaw(
+          makeFlatVector<T>(std::vector<T>{T{5}, nan, candidate}, type), true);
+      expectValue<T>(single.extractValues(type), candidate);
+      auto prefix = partial({T{5}});
+      auto suffix = partial({nan, candidate});
+      expectValue<T>(merge(prefix, suffix), T{5});
+      result = merge(suffix, prefix);
+      ASSERT_FALSE(result->isNullAt(0));
+      EXPECT_TRUE(std::isnan(result->asFlatVector<T>()->valueAt(0)));
+    }
+  };
+  testType(float{}, REAL());
+  testType(double{}, DOUBLE());
+}
+
 TEST_F(MinMaxAggregateTest, retractFloatingPointUsesJavaCompareTo) {
   const auto testType = [&](auto tag, const TypePtr& type) {
     using T = decltype(tag);

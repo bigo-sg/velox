@@ -832,6 +832,8 @@ void registerOrdinaryMinMax(
             CompareFlags::NullHandlingMode::kNullAsIndeterminate,
             TimestampPrecision::kNanoseconds);
 
+  // All overloads share this flag. For REAL and DOUBLE, NaNs and signed
+  // zeros make the result depend on input order.
   exec::registerAggregateFunction(
       name,
       ordinarySignatures(),
@@ -859,7 +861,7 @@ void registerOrdinaryMinMax(
         }
         return flinkFactory(step, argTypes, resultType, config);
       },
-      {false /*orderSensitive*/, false /*companionFunction*/},
+      {true /*orderSensitive*/, false /*companionFunction*/},
       withCompanionFunctions,
       overwrite);
 }
