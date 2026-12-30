@@ -177,9 +177,11 @@ target_link_libraries(
   GTest::gtest
   GTest::gtest_main)
 
-add_executable(velox_stateful_state_key_serializer_test StateKeySerializerTest.cpp)
+add_executable(velox_stateful_state_key_serializer_test
+               StateKeySerializerTest.cpp)
 
-add_test(velox_stateful_state_key_serializer_test velox_stateful_state_key_serializer_test)
+add_test(velox_stateful_state_key_serializer_test
+         velox_stateful_state_key_serializer_test)
 
 target_link_libraries(
   velox_stateful_state_key_serializer_test
@@ -223,6 +225,29 @@ add_test(velox_stateful_state_backend_test velox_stateful_state_backend_test)
 
 target_link_libraries(
   velox_stateful_state_backend_test
+  velox_stateful_exec
+  velox_stateful_agg
+  velox_stateful_join
+  velox_stateful_rank
+  velox_stateful_state
+  velox_stateful_window
+  velox_stateful_udf
+  velox_vector_test_lib
+  velox_exec_test_lib
+  velox_exec
+  velox_aggregates
+  velox_core
+  velox_common_base
+  GTest::gtest
+  GTest::gtest_main)
+
+add_executable(velox_stateful_compact_row_value_test CompactRowValueTest.cpp)
+
+add_test(velox_stateful_compact_row_value_test
+         velox_stateful_compact_row_value_test)
+
+target_link_libraries(
+  velox_stateful_compact_row_value_test
   velox_stateful_exec
   velox_stateful_agg
   velox_stateful_join
@@ -289,6 +314,28 @@ add_executable(velox_stateful_operator_checkpoint_test
 
 add_test(velox_stateful_operator_checkpoint_test
          velox_stateful_operator_checkpoint_test)
+
+add_executable(velox_stateful_append_only_topn_ranker_test
+               AppendOnlyTopNRankerTest.cpp)
+
+add_test(velox_stateful_append_only_topn_ranker_test
+         velox_stateful_append_only_topn_ranker_test)
+
+target_link_libraries(
+  velox_stateful_append_only_topn_ranker_test
+  velox_stateful_exec
+  velox_stateful_agg
+  velox_stateful_join
+  velox_stateful_rank
+  velox_stateful_state
+  velox_stateful_window
+  velox_stateful_udf
+  velox_vector_test_lib
+  velox_exec_test_lib
+  velox_exec
+  velox_common_base
+  GTest::gtest
+  GTest::gtest_main)
 
 target_link_libraries(
   velox_stateful_operator_checkpoint_test
