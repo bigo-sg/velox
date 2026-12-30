@@ -14,7 +14,8 @@
 
 add_executable(
   velox_functions_flink_aggregates_test
-  AverageAggregateTest.cpp CountAggregateTest.cpp SumAggregateTest.cpp)
+  AverageAggregateTest.cpp CountAggregateTest.cpp MinMaxAggregateTest.cpp
+  SumAggregateTest.cpp)
 
 add_test(NAME velox_functions_flink_aggregates_test
          COMMAND velox_functions_flink_aggregates_test)

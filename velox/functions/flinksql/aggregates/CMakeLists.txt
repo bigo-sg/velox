@@ -15,6 +15,7 @@ velox_add_library(
   velox_functions_flink_aggregates
   AverageAggregate.cpp
   CountAggregate.cpp
+  MinMaxAggregate.cpp
   SumAggregate.cpp
   RegisterAggregateFunctions.cpp)
 
