@@ -12,5 +12,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-velox_add_library(velox_stateful_rank OBJECT AppendOnlyTopNRanker.cpp
-                  RowTimeDeduplicateRanker.cpp)
+velox_add_library(
+  velox_stateful_rank
+  OBJECT
+  AbstractTopNRanker.cpp
+  AppendOnlyFirstNRanker.cpp
+  AppendOnlyTopNRanker.cpp
+  CompactRowValue.cpp
+  FastTop1Ranker.cpp
+  RowTimeDeduplicateRanker.cpp)
+
+# The row values are the upstream CompactRow encoding (velox_row_fast).
+velox_link_libraries(velox_stateful_rank PRIVATE velox_row_fast)
