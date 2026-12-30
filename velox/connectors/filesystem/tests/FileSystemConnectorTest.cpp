@@ -365,6 +365,28 @@ TEST_F(FileSystemConnectorTest, testWriteConfigInt96HiveVersion) {
 }
 
 #ifdef VELOX_ENABLE_PARQUET
+TEST_F(
+    FileSystemConnectorTest,
+    testParquetTimestampSettingsOnlyForTimestampSchema) {
+  const auto tableParams = std::unordered_map<std::string, std::string>{
+      {FileSystemWriteConfig::kPath, dataPath},
+      {FileSystemWriteConfig::kFormat, "parquet"},
+      {FileSystemWriteConfig::kConnector, "hive"},
+  };
+
+  const auto nonTimestampSchema = ROW({"id"}, {BIGINT()});
+  const auto nonTimestampInput = makeRowVector({makeFlatVector<int64_t>({1})});
+  EXPECT_NO_THROW(writeParquetViaDataSink(
+      nonTimestampSchema, nonTimestampInput, tableParams));
+
+  const auto timestampSchema = ROW({"event_time"}, {TIMESTAMP()});
+  const auto timestampInput =
+      makeRowVector({makeFlatVector<Timestamp>({Timestamp(1'709'251'200, 0)})});
+  VELOX_ASSERT_THROW(
+      writeParquetViaDataSink(timestampSchema, timestampInput, tableParams),
+      "Hive INT96 writes require 'hive-version'");
+}
+
 TEST_F(FileSystemConnectorTest, testParquetTimestampInt96WriteReadRoundTrip) {
   const RowTypePtr schema = ROW({"event_time"}, {TIMESTAMP()});
   const Timestamp kTs(1'709'251'200, 123'000);
