@@ -142,8 +142,10 @@ const std::unique_ptr<dwio::common::Writer> FileSystemDataSink::createWriter(
     // surface as LongWritable and fail Hive reads with ClassCastException.
     parquetOptions->writeInt96AsTimestamp =
         writeConfig_->writeInt96AsTimestamp();
-    if (parquetOptions->writeInt96AsTimestamp ||
-        containsTimestamp(*options->schema)) {
+    // Timestamp-specific validation is only relevant when the schema contains
+    // a timestamp. A timestamp-free Hive Parquet table should not require
+    // Hive version or JVM time-zone settings just to create its writer.
+    if (containsTimestamp(*options->schema)) {
       const auto timezone = writeConfig_->parquetTimestampInputTimezone(
           *connectorSessionProperties, parquetOptions->writeInt96AsTimestamp);
       if (!timezone.empty()) {
