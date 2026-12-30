@@ -62,6 +62,9 @@ class StatefulPlanner {
       const StatefulPlanNode& planNode);
   StatefulOperatorPtr transformGroupWindowAggregationOperator(
       const StatefulPlanNode& planNode);
+  StatefulOperatorPtr transformDeduplicateOperator(
+      const StatefulPlanNode& planNode,
+      const std::shared_ptr<const DeduplicateNode>& dedupNode);
   StatefulOperatorPtr transformStreamRankOperator(
       const StatefulPlanNode& planNode);
   StatefulOperatorPtr transformGroupAggregationOperator(
