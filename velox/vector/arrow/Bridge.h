@@ -25,6 +25,10 @@
 struct ArrowArray;
 struct ArrowSchema;
 
+namespace facebook::velox::tz {
+class TimeZone;
+}
+
 enum class TimestampUnit : uint8_t {
   kSecond = 0 /*10^0 second is equal to 1 second*/,
   kMilli = 3 /*10^3 milliseconds are equal to 1 second*/,
@@ -40,6 +44,8 @@ struct ArrowOptions {
   std::optional<std::string> timestampTimeZone{std::nullopt};
   // Export VARCHAR and VARBINARY to Arrow 15 StringView format
   bool exportToStringView = false;
+  // When set, interpret timestamp values as local wall time and export UTC.
+  const facebook::velox::tz::TimeZone* timestampInputTimezone = nullptr;
 };
 
 namespace facebook::velox {

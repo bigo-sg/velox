@@ -263,6 +263,7 @@ TEST(TimeZoneMapTest, invalid) {
 
   VELOX_ASSERT_THROW(getTimeZoneID("ETC/05:00"), "Unknown time zone");
   VELOX_ASSERT_THROW(getTimeZoneID("ETC+05:00"), "Unknown time zone");
+  VELOX_ASSERT_THROW(getTimeZoneID("GMT+05:60"), "Unknown time zone");
 
   VELOX_ASSERT_THROW(getTimeZoneID("etc/GMT-15"), "Unknown time zone");
   VELOX_ASSERT_THROW(getTimeZoneID("etc/GMT+ab"), "Unknown time zone");

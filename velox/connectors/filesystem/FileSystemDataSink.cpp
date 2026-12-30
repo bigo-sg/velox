@@ -35,6 +35,22 @@ namespace facebook::velox::connector::filesystem {
   memory::NonReclaimableSectionGuard nonReclaimableGuard( \
       writerInfo_[(index)]->nonReclaimableSectionHolder.get())
 
+namespace {
+
+bool containsTimestamp(const Type& type) {
+  if (type.isTimestamp()) {
+    return true;
+  }
+  for (auto i = 0; i < type.size(); ++i) {
+    if (containsTimestamp(*type.childAt(i))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+} // namespace
+
 // Returns the type of non-partition data columns.
 RowTypePtr getNonPartitionTypes(
     const std::vector<column_index_t>& dataCols,
@@ -120,13 +136,33 @@ const std::unique_ptr<dwio::common::Writer> FileSystemDataSink::createWriter(
     options->compressionKind = writeConfig_->getFileCompressionType();
   }
 
-  if (options->compressionKind == common::CompressionKind_ZSTD) {
-    if (auto* parquetOptions =
-            dynamic_cast<parquet::WriterOptions*>(options.get())) {
-      if (!parquetOptions->codecOptions) {
-        parquetOptions->codecOptions = std::make_shared<parquet::CodecOptions>(
-            writeConfig_->getZstdCompressionLevel());
+  if (auto* parquetOptions =
+          dynamic_cast<parquet::WriterOptions*>(options.get())) {
+    // Hive ParquetHiveSerDe expects INT96 timestamps; INT64 logical timestamps
+    // surface as LongWritable and fail Hive reads with ClassCastException.
+    parquetOptions->writeInt96AsTimestamp =
+        writeConfig_->writeInt96AsTimestamp();
+    // Timestamp-specific validation is only relevant when the schema contains
+    // a timestamp. A timestamp-free Hive Parquet table should not require
+    // Hive version or JVM time-zone settings just to create its writer.
+    if (containsTimestamp(*options->schema)) {
+      const auto timezone = writeConfig_->parquetTimestampInputTimezone(
+          *connectorSessionProperties, parquetOptions->writeInt96AsTimestamp);
+      if (!timezone.empty()) {
+        const auto* zone = tz::locateZone(timezone);
+        if (zone->id() != 0) {
+          parquetOptions->timestampInputTimezone = zone;
+        }
+        if (!parquetOptions->writeInt96AsTimestamp) {
+          // The Arrow timezone marks the Parquet INT64 values as UTC instants.
+          parquetOptions->parquetWriteTimestampTimeZone = "UTC";
+        }
       }
+    }
+    if (options->compressionKind == common::CompressionKind_ZSTD &&
+        !parquetOptions->codecOptions) {
+      parquetOptions->codecOptions = std::make_shared<parquet::CodecOptions>(
+          writeConfig_->getZstdCompressionLevel());
     }
   }
 

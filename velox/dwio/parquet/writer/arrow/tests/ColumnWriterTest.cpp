@@ -49,6 +49,25 @@ using util::Codec;
 
 namespace test {
 
+TEST(ColumnWriterTest, Int96NanosOfDayBeforeEpoch) {
+  Int96 timestamp{};
+
+  internal::NanosecondsToImpalaTimestamp(-1, &timestamp);
+  EXPECT_EQ(timestamp.value[2], kJulianToUnixEpochDays - 1);
+  EXPECT_EQ(
+      DecodeInt96Timestamp(timestamp).nanoseconds, kNanosecondsPerDay - 1);
+
+  internal::NanosecondsToImpalaTimestamp(-kNanosecondsPerDay, &timestamp);
+  EXPECT_EQ(timestamp.value[2], kJulianToUnixEpochDays - 1);
+  EXPECT_EQ(DecodeInt96Timestamp(timestamp).nanoseconds, 0);
+
+  internal::MillisecondsToImpalaTimestamp(-500, &timestamp);
+  EXPECT_EQ(timestamp.value[2], kJulianToUnixEpochDays - 1);
+  EXPECT_EQ(
+      DecodeInt96Timestamp(timestamp).nanoseconds,
+      kNanosecondsPerDay - 500'000'000);
+}
+
 // The default size used in most tests.
 const int SMALL_SIZE = 100;
 #ifdef PARQUET_VALGRIND

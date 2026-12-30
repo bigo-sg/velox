@@ -20,6 +20,7 @@
 #include "velox/common/base/BitUtil.h"
 #include "velox/common/base/CheckedArithmetic.h"
 #include "velox/common/base/Exceptions.h"
+#include "velox/type/tz/TimeZoneMap.h"
 #include "velox/vector/ComplexVector.h"
 #include "velox/vector/DictionaryVector.h"
 #include "velox/vector/FlatVector.h"
@@ -389,11 +390,38 @@ struct Selection {
 void gatherFromTimestampBuffer(
     const BaseVector& vec,
     const Selection& rows,
-    TimestampUnit unit,
+    const ArrowOptions& options,
     Buffer& out) {
   auto src = (*vec.values()).as<Timestamp>();
   auto dst = out.asMutable<int64_t>();
   vector_size_t j = 0; // index into dst
+  const auto unit = options.timestampUnit;
+  if (const auto* zone = options.timestampInputTimezone) {
+    const auto gatherUtc = [&](auto toUnit) {
+      rows.apply([&](vector_size_t i) {
+        if (!vec.isNullAt(i)) {
+          const auto local = std::chrono::seconds(src[i].getSeconds());
+          // Match Java Calendar's gap and overlap resolution for Hive writes.
+          const auto utc = zone->to_sys(
+              zone->correct_nonexistent_time(local),
+              tz::TimeZone::TChoose::kLatest);
+          dst[j] = (Timestamp(utc.count(), src[i].getNanos()).*toUnit)();
+        }
+        ++j;
+      });
+    };
+    switch (unit) {
+      case TimestampUnit::kSecond:
+        return gatherUtc(&Timestamp::getSeconds);
+      case TimestampUnit::kMilli:
+        return gatherUtc(&Timestamp::toMillis);
+      case TimestampUnit::kMicro:
+        return gatherUtc(&Timestamp::toMicros);
+      case TimestampUnit::kNano:
+        return gatherUtc(&Timestamp::toNanos);
+    }
+    VELOX_UNREACHABLE();
+  }
   if (!vec.mayHaveNulls() || vec.getNullCount() == 0) {
     switch (unit) {
       case TimestampUnit::kSecond:
@@ -719,7 +747,7 @@ void exportValues(
       : AlignedBuffer::allocate<uint8_t>(
             checkedMultiply<size_t>(out.length, size), pool);
   if (type->kind() == TypeKind::TIMESTAMP) {
-    gatherFromTimestampBuffer(vec, rows, options.timestampUnit, *values);
+    gatherFromTimestampBuffer(vec, rows, options, *values);
   } else {
     gatherFromBuffer(*type, *vec.values(), rows, options, *values);
   }

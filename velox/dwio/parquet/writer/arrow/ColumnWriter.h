@@ -293,9 +293,13 @@ inline void ArrowTimestampToImpalaTimestamp(
     const int64_t time,
     Int96* impala_timestamp) {
   int64_t julian_days = (time / UnitPerDay) + kJulianEpochOffsetDays;
-  (*impala_timestamp).value[2] = (uint32_t)julian_days;
-
   int64_t last_day_units = time % UnitPerDay;
+  // The day must start before the timestamp even when time is negative.
+  if (last_day_units < 0) {
+    --julian_days;
+    last_day_units += UnitPerDay;
+  }
+  (*impala_timestamp).value[2] = static_cast<uint32_t>(julian_days);
   auto last_day_nanos = last_day_units * NanosecondsPerUnit;
   // impala_timestamp will be unaligned every other entry so do memcpy instead
   // of assign and reinterpret cast to avoid undefined behavior.

@@ -122,14 +122,15 @@ class FileSystemConnectorTestBase : public exec::test::OperatorTestBase {
 
   const std::shared_ptr<connector::ConnectorQueryCtx> createQueryCtx(
       const std::string& sessionTimezone = "UTC",
-      bool adjustTimestampToTimezone = false) {
+      bool adjustTimestampToTimezone = false,
+      const config::ConfigBase* sessionProperties = nullptr) {
     const auto filesystemConnector = getConnector(fileSystemConnectorId);
     const auto connectorConfig = filesystemConnector->connectorConfig();
     std::shared_ptr<connector::ConnectorQueryCtx> connectorQueryCtx =
         std::make_shared<connector::ConnectorQueryCtx>(
             memoryPool.get(),
             &rootPool,
-            connectorConfig.get(),
+            sessionProperties ? sessionProperties : connectorConfig.get(),
             nullptr,
             common::PrefixSortConfig(),
             nullptr,

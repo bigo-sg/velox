@@ -152,6 +152,8 @@ template <typename TExec>
 struct CurrentDateFunction {
   VELOX_DEFINE_FUNCTION_TYPES(TExec);
 
+  static constexpr bool is_deterministic = false;
+
   FOLLY_ALWAYS_INLINE void initialize(
       const std::vector<TypePtr>& /*inputTypes*/,
       const core::QueryConfig& config) {
@@ -162,7 +164,7 @@ struct CurrentDateFunction {
   }
 
   FOLLY_ALWAYS_INLINE void call(out_type<Date>& result) {
-    auto now = Timestamp::now();
+    auto now = RecordClock::current();
     if (timeZone_ != nullptr) {
       now.toTimezone(*timeZone_);
     }
