@@ -121,7 +121,8 @@ std::optional<int64_t> WatermarkGenerator::generate(const RowVectorPtr& input) {
 
 void WatermarkGenerator::generate(
     const RowVectorPtr& input,
-    const EmitCallback& emit) {
+    const EmitCallback& emit,
+    bool emitEager) {
   op_->addInput(input);
   RowVectorPtr timestampVector =
       watermark::getTimestampVector(op_.get(), input);
@@ -140,8 +141,10 @@ void WatermarkGenerator::generate(
       eagerBaseline,
       watermarkInterval_,
       [&](int64_t watermark, vector_size_t index) {
-        lastWatermark_ = watermark;
-        emit(watermark, index);
+        if (emitEager) {
+          lastWatermark_ = watermark;
+          emit(watermark, index);
+        }
       });
 }
 

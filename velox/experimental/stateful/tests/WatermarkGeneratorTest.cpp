@@ -1424,7 +1424,7 @@ TEST_F(WatermarkGeneratorTest, yieldsAfterDrainingEachSourceBatch) {
   EXPECT_EQ(1, code);
 }
 
-TEST_F(WatermarkGeneratorTest, watermarkSourceInterleavesBatchWatermarks) {
+TEST_F(WatermarkGeneratorTest, watermarkSourceEmitsBatchBeforePeriodicWatermark) {
   auto spy = std::make_unique<SpyStatefulOperator>(driverCtx_.get());
   auto* capture = spy.get();
   std::vector<StatefulOperatorPtr> targets;
@@ -1438,11 +1438,12 @@ TEST_F(WatermarkGeneratorTest, watermarkSourceInterleavesBatchWatermarks) {
 
   source.advance();
   EXPECT_EQ(
-      (std::vector<std::string>{
-          "record", "watermark", "record", "watermark", "record"}),
+      (std::vector<std::string>{"record"}),
       capture->events());
-  EXPECT_EQ((std::vector<vector_size_t>{1, 1, 1}), capture->recordSizes());
-  EXPECT_EQ((std::vector<int64_t>{1001, 2202}), capture->watermarks());
+  EXPECT_EQ((std::vector<vector_size_t>{3}), capture->recordSizes());
+  EXPECT_TRUE(capture->watermarks().empty());
+  source.notifyProcessingTime(2'000);
+  EXPECT_EQ((std::vector<int64_t>{2'202}), capture->watermarks());
   source.close();
 }
 
@@ -1459,9 +1460,10 @@ TEST_F(WatermarkGeneratorTest, watermarkSourcePreservesNullRowtime) {
       std::make_unique<WatermarkGenerator>(makeGenerator(1'000)));
 
   source.advance();
-  EXPECT_EQ(
-      (std::vector<std::string>{"record", "watermark"}), capture->events());
+  EXPECT_EQ((std::vector<std::string>{"record"}), capture->events());
   EXPECT_EQ((std::vector<vector_size_t>{3}), capture->recordSizes());
+  EXPECT_TRUE(capture->watermarks().empty());
+  source.notifyProcessingTime(2'000);
   EXPECT_EQ((std::vector<int64_t>{2'000}), capture->watermarks());
   source.close();
 }

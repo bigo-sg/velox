@@ -52,30 +52,38 @@ void WatermarkSource::advance() {
   }
 
   startPeriodicTimer(TimeWindowUtil::getCurrentProcessingTime());
-  vector_size_t nextRow = 0;
-  const auto batchSize = intermediateResult->size();
-  const auto outputRows = [&](vector_size_t end) {
-    auto rows = nextRow == 0 && end == batchSize
-        ? intermediateResult
-        : std::static_pointer_cast<RowVector>(
-              intermediateResult->slice(nextRow, end - nextRow));
-    pushOutput(StreamRecord::create(getPlanNodeId(), std::move(rows)));
-    if (nextRow == 0) {
-      // Flink's source output delivers the record before notifying its
-      // watermark generator of the event and reactivating the output.
-      markInputActive();
+  const bool emitEager = watermarkGenerator_->watermarkInterval() <= 0;
+  if (emitEager) {
+    vector_size_t nextRow = 0;
+    const auto batchSize = intermediateResult->size();
+    const auto outputRows = [&](vector_size_t end) {
+      auto rows = nextRow == 0 && end == batchSize
+          ? intermediateResult
+          : std::static_pointer_cast<RowVector>(
+                intermediateResult->slice(nextRow, end - nextRow));
+      pushOutput(StreamRecord::create(getPlanNodeId(), std::move(rows)));
+      if (nextRow == 0) {
+        markInputActive();
+      }
+      nextRow = end;
+    };
+    watermarkGenerator_->generate(
+        intermediateResult, [&](int64_t watermark, vector_size_t index) {
+          outputRows(index + 1);
+          emitDownstreamWatermark(watermark);
+        });
+    if (nextRow < batchSize) {
+      outputRows(batchSize);
     }
-    nextRow = end;
-  };
+    return;
+  }
 
   watermarkGenerator_->generate(
-      intermediateResult, [&](int64_t watermark, vector_size_t index) {
-        outputRows(index + 1);
-        emitDownstreamWatermark(watermark);
-      });
-  if (nextRow < batchSize) {
-    outputRows(batchSize);
-  }
+      intermediateResult, [](int64_t, vector_size_t) {}, false);
+  // Flink's ON_PERIODIC source generator emits all records from a source
+  // batch before the watermark produced by the next processing-time tick.
+  pushOutput(StreamRecord::create(getPlanNodeId(), intermediateResult));
+  markInputActive();
 }
 
 void WatermarkSource::advancePendingWatermark() {

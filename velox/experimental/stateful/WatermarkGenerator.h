@@ -76,9 +76,13 @@ class WatermarkGenerator {
   /// Returns a watermark only when the eager interval threshold is crossed.
   std::optional<int64_t> generate(const RowVectorPtr& input);
 
-  /// Reports each watermark with its row index. A null projection emits no
-  /// watermark for that row.
-  void generate(const RowVectorPtr& input, const EmitCallback& emit);
+  /// Reports each eager watermark with its row index. A null projection emits
+  /// no watermark for that row. When emitEager is false, this only updates the
+  /// maximum timestamp so the caller can emit it from a periodic callback.
+  void generate(
+      const RowVectorPtr& input,
+      const EmitCallback& emit,
+      bool emitEager = true);
 
   /// Periodic path (Flink onProcessingTime): emit current if it advanced past
   /// lastWatermark, even when the interval threshold was not crossed on the
