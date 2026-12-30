@@ -198,6 +198,9 @@ class StatefulOperator {
     return !isSource();
   }
 
+  void drainForFinish();
+  void finishTargets();
+
   virtual int numInputs() const {
     return 1;
   }

@@ -17,6 +17,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -24,6 +25,7 @@
 #include "velox/exec/Operator.h"
 #include "velox/experimental/stateful/WatermarkIdleTracker.h"
 #include "velox/vector/ComplexVector.h"
+#include "velox/vector/DecodedVector.h"
 
 namespace facebook::velox::stateful {
 
@@ -31,38 +33,61 @@ namespace facebook::velox::stateful {
 /// WatermarkAssigner).
 namespace watermark {
 
-void validateRowtimeNoNulls(const RowVectorPtr& input, int rowtimeFieldIndex);
+/// Flink Watermark.MAX_WATERMARK / Long.MAX_VALUE — end-of-event-time signal.
+constexpr int64_t kMaxWatermark = std::numeric_limits<int64_t>::max();
+constexpr int64_t kInitialSourceWatermark = std::numeric_limits<int64_t>::min();
 
 RowVectorPtr getTimestampVector(exec::Operator* op, const RowVectorPtr& input);
 
-/// Iterates over timestamps to compute the current watermark.
-/// When the watermark crosses the next threshold (lastWatermark +
-/// watermarkInterval), the optional emitFn is invoked with
-/// (watermark, index) so the caller can handle emission logic
-/// (e.g., slicing rows, pushing output, advancing lastWatermark).
+/// New plans project BIGINT epoch milliseconds. Older plans may project
+/// TIMESTAMP, which extractWatermark converts to milliseconds.
+DecodedVector decodeWatermarkProjection(const RowVectorPtr& timestampVector);
+
+/// Fail-fast when the rowtime column contains NULL, matching Flink
+/// WatermarkAssignerOperator.processElement.
+void validateRowtimeNoNulls(const RowVectorPtr& input, int rowtimeFieldIndex);
+
+/// Eager data-path watermark update, matching Flink's processElement after the
+/// rowtime null check: current = max(current, ts); emit when
+/// current - last > watermarkInterval. Rows with null projected watermark
+/// (generator returned null) skip watermark update only. emitFn is invoked with
+/// (watermark, index) so the caller can slice/output and advance lastWatermark.
 /// Returns the updated currentWatermark.
 int64_t extractWatermark(
-    const int64_t* timestamps,
-    vector_size_t timestampSize,
+    const DecodedVector& timestamps,
     int64_t currentWatermark,
     int64_t lastWatermark,
     int64_t watermarkInterval,
-    const std::function<void(int64_t watermark, vector_size_t index)>& emitFn =
-        nullptr);
+    const std::function<void(int64_t watermark, vector_size_t index)>& emitFn);
 
 } // namespace watermark
 
 class WatermarkGenerator {
  public:
+  using EmitCallback = std::function<void(int64_t, vector_size_t)>;
+
   WatermarkGenerator(
       std::unique_ptr<exec::Operator> op,
       const int64_t idleTimeout,
-      const int rowtimeFieldIndex,
       const int64_t watermarkInterval);
 
   /// Feeds one batch through the wrapped operator and updates watermark state.
   /// Do not call addInput on the same operator before this; generate() does it.
+  /// Returns a watermark only when the eager interval threshold is crossed.
   std::optional<int64_t> generate(const RowVectorPtr& input);
+
+  /// Reports each eager watermark with its row index. A null projection emits
+  /// no watermark for that row. When emitEager is false, this only updates the
+  /// maximum timestamp so the caller can emit it from a periodic callback.
+  void generate(
+      const RowVectorPtr& input,
+      const EmitCallback& emit,
+      bool emitEager = true);
+
+  /// Periodic path (Flink onProcessingTime): emit current if it advanced past
+  /// lastWatermark, even when the interval threshold was not crossed on the
+  /// data path.
+  std::optional<int64_t> advancePending();
 
   std::string name() const {
     return "WatermarkGenerator";
@@ -76,6 +101,14 @@ class WatermarkGenerator {
 
   int64_t lastWatermark() const {
     return lastWatermark_;
+  }
+
+  int64_t watermarkInterval() const {
+    return watermarkInterval_;
+  }
+
+  WatermarkIdleTracker& idleTracker() {
+    return idleTracker_;
   }
 
   /// Notifies the tracker that input data has arrived. Returns true if the
@@ -93,6 +126,10 @@ class WatermarkGenerator {
 
   bool isIdle() const {
     return idleTracker_.isIdle();
+  }
+
+  void setIdle(bool idle) {
+    idleTracker_.setIdle(idle);
   }
 
   int64_t idleDeadline() const {
@@ -114,10 +151,9 @@ class WatermarkGenerator {
  private:
   std::unique_ptr<exec::Operator> op_;
   const int64_t idleTimeout_;
-  const int rowtimeFieldIndex_;
   const int64_t watermarkInterval_;
-  int64_t currentWatermark_ = 0;
-  int64_t lastWatermark_ = 0;
+  int64_t currentWatermark_ = watermark::kInitialSourceWatermark;
+  int64_t lastWatermark_ = watermark::kInitialSourceWatermark;
   WatermarkIdleTracker idleTracker_;
 };
 } // namespace facebook::velox::stateful

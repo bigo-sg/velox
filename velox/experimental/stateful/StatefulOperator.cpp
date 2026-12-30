@@ -169,6 +169,11 @@ void StatefulOperator::close() {
 }
 
 void StatefulOperator::finish() {
+  drainForFinish();
+  finishTargets();
+}
+
+void StatefulOperator::drainForFinish() {
   if (needsFinishDrain()) {
     operator_->noMoreInput();
     do {
@@ -184,6 +189,9 @@ void StatefulOperator::finish() {
       }
     } while (!operator_->isFinished());
   }
+}
+
+void StatefulOperator::finishTargets() {
   for (auto& target : targets_) {
     target->finish();
   }

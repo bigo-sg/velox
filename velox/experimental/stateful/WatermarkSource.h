@@ -14,28 +14,26 @@
  * limitations under the License.
  */
 #pragma once
+#include <atomic>
 #include <cstdint>
 #include <memory>
 
-#include "velox/experimental/stateful/IdleTimerManager.h"
-#include "velox/experimental/stateful/StatefulOperator.h"
 #include "velox/experimental/stateful/WatermarkGenerator.h"
+#include "velox/experimental/stateful/WatermarkOperator.h"
 
 namespace facebook::velox::stateful {
 
 /// WatermarkSource wraps a source operator and generates watermarks from the
-/// source output using WatermarkGenerator. When an idle timeout is configured
-/// on the generator, the source also detects idle input (no source output for
-/// the idle timeout duration) and emits WatermarkStatus.IDLE / ACTIVE
-/// downstream, mirroring Flink's source-level idleness semantics.
-class WatermarkSource : public StatefulOperator {
+/// source output using WatermarkGenerator. Emission follows Flink's two paths:
+/// eager interval crossing on data, and periodic pending advance on a
+/// processing-time timer. When an idle timeout is configured on the generator,
+/// the source also detects idle input and emits WatermarkStatus.IDLE / ACTIVE.
+class WatermarkSource : public WatermarkOperator {
  public:
   WatermarkSource(
       std::unique_ptr<exec::Operator> op,
       std::vector<StatefulOperatorPtr> targets,
       std::unique_ptr<WatermarkGenerator> watermarkGenerator);
-
-  ~WatermarkSource() override;
 
   void initialize() override;
 
@@ -43,26 +41,18 @@ class WatermarkSource : public StatefulOperator {
 
   void close() override;
 
-  /// Invoked by the driver thread (via StatefulTask::next) after each drain
-  /// attempt. Performs the idle check and emits WatermarkStatus if the source
-  /// has just transitioned to idle.
-  void checkWatermarkStatus(int64_t now) override;
-
   std::string name() const override {
     return "WatermarkSource";
   }
 
  private:
-  /// Schedules a one-shot idle-detection timer on the background
-  /// processing-time scheduler. When the timer fires it wakes the Java mailbox
-  /// via the native callback bridge so the driver thread can drain any emitted
-  /// WatermarkStatus event.
-  void scheduleIdleTimer(int64_t now);
+  WatermarkIdleTracker& idleTracker() override {
+    return watermarkGenerator_->idleTracker();
+  }
 
-  void shutdownScheduler();
+  void advancePendingWatermark() override;
 
   std::unique_ptr<WatermarkGenerator> watermarkGenerator_;
-  IdleTimerManager idleTimerManager_;
 };
 
 } // namespace facebook::velox::stateful

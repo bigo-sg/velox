@@ -38,8 +38,11 @@ velox_add_library(
   WindowAggregator.cpp
   GroupWindowAggregator.cpp
   WatermarkGenerator.cpp
+  WatermarkOperator.cpp
   WatermarkSource.cpp
   WatermarkAssigner.cpp
+  IdleTimerManager.cpp
+  WatermarkPeriodicTimer.cpp
   StreamRecordTimestampInserter.cpp
   WatermarkIdleTracker.cpp
   StreamElement.cpp)

@@ -236,7 +236,8 @@ TEST_F(StreamRecordTimestampInserterTest, rejectsNullRowtime) {
   inserter->addInput(std::make_shared<StreamRecord>(
       "input", nullableTsBatch({100, std::nullopt, 2000})));
   VELOX_ASSERT_THROW(
-      inserter->advance(), "RowTime field should not have nulls");
+      inserter->advance(),
+      "RowTime field should not be null, please convert it to a non-null long value.");
 }
 
 TEST_F(StreamRecordTimestampInserterTest, handlesSingleRowBatch) {

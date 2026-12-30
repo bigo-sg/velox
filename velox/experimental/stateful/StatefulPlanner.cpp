@@ -453,7 +453,6 @@ StatefulOperatorPtr StatefulPlanner::transformGenericOperator(
         std::make_unique<WatermarkGenerator>(
             std::move(watermarkProjectOp),
             watermarkPushDownSpec->idleTimeout(),
-            watermarkPushDownSpec->rowtimeFieldIndex(),
             watermarkPushDownSpec->watermarkInterval());
     return std::make_unique<WatermarkSource>(
         std::move(op), std::move(targets), std::move(watermarkGenerator));

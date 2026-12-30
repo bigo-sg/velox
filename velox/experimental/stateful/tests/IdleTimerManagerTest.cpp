@@ -17,18 +17,42 @@
 #include "velox/experimental/stateful/IdleTimerManager.h"
 
 #include <gtest/gtest.h>
+#include <set>
 
 namespace facebook::velox::stateful::test {
 namespace {
 
 class FakeProcessingTimeScheduler : public ProcessingTimeScheduler {
  public:
+  explicit FakeProcessingTimeScheduler(
+      std::set<std::string>* cancelledOnShutdown = nullptr)
+      : cancelledOnShutdown_(cancelledOnShutdown) {}
+
   std::optional<std::string> registerTimer(
       int64_t timestamp,
       ProcessingTimerTask task) override {
+    return registerTimerAsync(timestamp, std::move(task));
+  }
+
+  std::optional<std::string> registerTimerAsync(
+      int64_t timestamp,
+      ProcessingTimerTask task) override {
     timestamps_.push_back(timestamp);
+    const auto id = std::to_string(timestamps_.size());
     tasks_.push_back(std::move(task));
-    return std::to_string(timestamps_.size());
+    activeTaskIds_.insert(id);
+    return id;
+  }
+
+  void cancel(const std::string& task) override {
+    activeTaskIds_.erase(task);
+    cancelledTaskIds_.insert(task);
+  }
+
+  void close() override {
+    if (cancelledOnShutdown_) {
+      *cancelledOnShutdown_ = cancelledTaskIds_;
+    }
   }
 
   void fireLast() {
@@ -39,9 +63,20 @@ class FakeProcessingTimeScheduler : public ProcessingTimeScheduler {
     return timestamps_;
   }
 
+  size_t activeTaskCount() const {
+    return activeTaskIds_.size();
+  }
+
+  size_t cancelledTaskCount() const {
+    return cancelledTaskIds_.size();
+  }
+
  private:
   std::vector<int64_t> timestamps_;
   std::vector<ProcessingTimerTask> tasks_;
+  std::set<std::string> activeTaskIds_;
+  std::set<std::string> cancelledTaskIds_;
+  std::set<std::string>* cancelledOnShutdown_;
 };
 
 TEST(IdleTimerManagerTest, schedulesAtIdleDeadline) {
@@ -55,8 +90,11 @@ TEST(IdleTimerManagerTest, schedulesAtIdleDeadline) {
   });
 
   EXPECT_EQ((std::vector<int64_t>{1'100}), schedulerPtr->timestamps());
+  EXPECT_EQ(1, schedulerPtr->activeTaskCount());
   schedulerPtr->fireLast();
   EXPECT_EQ((std::vector<int64_t>{1'100}), fired);
+  EXPECT_EQ(0, schedulerPtr->activeTaskCount());
+  EXPECT_EQ(1, schedulerPtr->cancelledTaskCount());
 }
 
 TEST(IdleTimerManagerTest, doesNotRearmWhileTimerIsPending) {
@@ -90,6 +128,16 @@ TEST(IdleTimerManagerTest, alreadyIdleDoesNotArmTimer) {
   manager.schedule(1'000, true, true, 1'100, [](int64_t) {});
 
   EXPECT_TRUE(schedulerPtr->timestamps().empty());
+}
+
+TEST(IdleTimerManagerTest, shutdownCancelsPendingTimer) {
+  std::set<std::string> cancelled;
+  auto scheduler = std::make_unique<FakeProcessingTimeScheduler>(&cancelled);
+  IdleTimerManager manager(std::move(scheduler));
+
+  manager.schedule(1'000, true, false, 1'100, [](int64_t) {});
+  manager.shutdown();
+  EXPECT_EQ((std::set<std::string>{"1"}), cancelled);
 }
 
 } // namespace
