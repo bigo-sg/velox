@@ -12,8 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-add_executable(velox_functions_flink_aggregates_test AverageAggregateTest.cpp
-                                                     CountAggregateTest.cpp)
+add_executable(
+  velox_functions_flink_aggregates_test
+  AverageAggregateTest.cpp CountAggregateTest.cpp SumAggregateTest.cpp)
 
 add_test(NAME velox_functions_flink_aggregates_test
          COMMAND velox_functions_flink_aggregates_test)
