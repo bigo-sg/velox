@@ -320,6 +320,16 @@ class TypedAggregatingState : public State {
     storage_->remove(key, ns);
   }
 
+  /// Visits every live (key, namespace) entry read-only (see
+  /// AggregatingState::forEachEntry). The namespace arrives as N: the
+  /// storage was checked to hold this kind at construction.
+  void forEachEntry(
+      const std::function<void(const StateKeyHandle&, const N&)>& fn) {
+    storage_->forEachEntry([&](const StateKeyHandle& key, const Namespace& ns) {
+      fn(key, static_cast<const N&>(ns));
+    });
+  }
+
   void clear() override {
     storage_->clear();
   }
