@@ -49,6 +49,13 @@ class TimeWindowUtil {
   static int64_t
   cleanupTime(int64_t maxTimestamp, int64_t allowedLateness_, bool isEventTime);
 
+  /// The time from which a window counts as late: maxTimestamp plus
+  /// allowedLateness for event time, maxTimestamp for processing time.
+  /// Unlike cleanupTime(), the value is not clamped at 0, so a window that
+  /// ends before the epoch is late once the watermark has passed it.
+  static int64_t
+  lateTime(int64_t maxTimestamp, int64_t allowedLateness, bool isEventTime);
+
   static int64_t getCurrentProcessingTime();
 };
 
