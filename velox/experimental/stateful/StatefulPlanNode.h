@@ -17,6 +17,7 @@
 #include <cstdint>
 
 #include "velox/core/PlanNode.h"
+#include "velox/experimental/stateful/StateKeySpec.h"
 
 namespace facebook::velox::stateful {
 
@@ -233,20 +234,18 @@ class StreamJoinNode : public core::PlanNode {
   StreamJoinNode(
       const core::PlanNodeId& id,
       const std::vector<core::PlanNodePtr>& sources,
-      const std::shared_ptr<const core::PartitionFunctionSpec>&
-          leftPartFuncSpec,
-      const std::shared_ptr<const core::PartitionFunctionSpec>&
-          rightPartFuncSpec,
       const std::shared_ptr<const core::NestedLoopJoinNode>& probe,
       RowTypePtr outputType,
-      int numPartitions)
+      const std::shared_ptr<const StateKeySpec>& leftKeyedStateSpec,
+      const std::shared_ptr<const StateKeySpec>& rightKeyedStateSpec,
+      const std::vector<bool>& filterNullKeys)
       : core::PlanNode(id),
         sources_(std::move(sources)),
-        leftPartFuncSpec_(std::move(leftPartFuncSpec)),
-        rightPartFuncSpec_(std::move(rightPartFuncSpec)),
         probe_(std::move(probe)),
         outputType_(std::move(outputType)),
-        numPartitions_(numPartitions) {}
+        leftKeyedStateSpec_(std::move(leftKeyedStateSpec)),
+        rightKeyedStateSpec_(std::move(rightKeyedStateSpec)),
+        filterNullKeys_(filterNullKeys) {}
 
   const RowTypePtr& outputType() const override {
     return outputType_;
@@ -260,22 +259,20 @@ class StreamJoinNode : public core::PlanNode {
     return "StreamJoin";
   }
 
-  const std::shared_ptr<const core::PartitionFunctionSpec>& leftPartFuncSpec()
-      const {
-    return leftPartFuncSpec_;
-  }
-
-  const std::shared_ptr<const core::PartitionFunctionSpec>& rightPartFuncSpec()
-      const {
-    return rightPartFuncSpec_;
-  }
-
   const std::shared_ptr<const core::NestedLoopJoinNode>& probe() const {
     return probe_;
   }
 
-  const int numPartitions() const {
-    return numPartitions_;
+  const std::shared_ptr<const StateKeySpec>& leftKeyedStateSpec() const {
+    return leftKeyedStateSpec_;
+  }
+
+  const std::shared_ptr<const StateKeySpec>& rightKeyedStateSpec() const {
+    return rightKeyedStateSpec_;
+  }
+
+  const std::vector<bool>& filterNullKeys() const {
+    return filterNullKeys_;
   }
 
   folly::dynamic serialize() const override;
@@ -286,11 +283,11 @@ class StreamJoinNode : public core::PlanNode {
   void addDetails(std::stringstream& stream) const override;
 
   const std::vector<core::PlanNodePtr> sources_;
-  const std::shared_ptr<const core::PartitionFunctionSpec> leftPartFuncSpec_;
-  const std::shared_ptr<const core::PartitionFunctionSpec> rightPartFuncSpec_;
   const std::shared_ptr<const core::NestedLoopJoinNode> probe_;
   const RowTypePtr outputType_;
-  const int numPartitions_;
+  const std::shared_ptr<const StateKeySpec> leftKeyedStateSpec_;
+  const std::shared_ptr<const StateKeySpec> rightKeyedStateSpec_;
+  const std::vector<bool> filterNullKeys_;
 };
 
 // Generate hash for RowVector to exchange by key.

@@ -161,18 +161,25 @@ core::PlanNodePtr StreamRecordTimestampInserterNode::create(
 }
 
 void StreamJoinNode::addDetails(std::stringstream& stream) const {
-  stream << "leftPartFuncSpec: " << leftPartFuncSpec_->toString();
-  stream << ", rightPartFuncSpec: " << rightPartFuncSpec_->toString();
-  stream << ", probe: " << probe_->toString();
+  stream << "probe: " << probe_->toString();
+  stream << ", leftKeyedStateSpec: keyChannels "
+         << leftKeyedStateSpec_->keyChannels().size();
+  stream << ", rightKeyedStateSpec: keyChannels "
+         << rightKeyedStateSpec_->keyChannels().size();
+  stream << ", filterNullKeys: " << filterNullKeys_.size() << " keys";
 }
 
 folly::dynamic StreamJoinNode::serialize() const {
   auto obj = core::PlanNode::serialize();
-  obj["leftPartFuncSpec"] = leftPartFuncSpec_->serialize();
-  obj["rightPartFuncSpec"] = rightPartFuncSpec_->serialize();
   obj["probe"] = probe_->serialize();
   obj["outputType"] = outputType_->serialize();
-  obj["numPartitions"] = numPartitions_;
+  obj["leftKeyedStateSpec"] = leftKeyedStateSpec_->serialize();
+  obj["rightKeyedStateSpec"] = rightKeyedStateSpec_->serialize();
+  folly::dynamic filterNullKeys = folly::dynamic::array;
+  for (bool filterNull : filterNullKeys_) {
+    filterNullKeys.push_back(filterNull);
+  }
+  obj["filterNullKeys"] = std::move(filterNullKeys);
   return obj;
 }
 
@@ -185,25 +192,30 @@ core::PlanNodePtr StreamJoinNode::create(
       obj["sources"], context);
   VELOX_CHECK_EQ(2, sources.size());
 
-  auto leftPartFuncSpec =
-      ISerializable::deserialize<core::PartitionFunctionSpec>(
-          obj["leftPartFuncSpec"], context);
-  auto rightPartFuncSpec =
-      ISerializable::deserialize<core::PartitionFunctionSpec>(
-          obj["rightPartFuncSpec"], context);
   auto probe = ISerializable::deserialize<core::NestedLoopJoinNode>(
       obj["probe"], context);
 
   auto outputType = ISerializable::deserialize<RowType>(obj["outputType"]);
 
+  auto leftKeyedStateSpec = ISerializable::deserialize<StateKeySpec>(
+      obj["leftKeyedStateSpec"], context);
+  auto rightKeyedStateSpec = ISerializable::deserialize<StateKeySpec>(
+      obj["rightKeyedStateSpec"], context);
+
+  std::vector<bool> filterNullKeys;
+  filterNullKeys.reserve(obj["filterNullKeys"].size());
+  for (const auto& filterNull : obj["filterNullKeys"]) {
+    filterNullKeys.push_back(filterNull.asBool());
+  }
+
   return std::make_shared<StreamJoinNode>(
       planNodeId,
       std::move(sources),
-      std::move(leftPartFuncSpec),
-      std::move(rightPartFuncSpec),
       std::move(probe),
       outputType,
-      obj["numPartitions"].asInt());
+      std::move(leftKeyedStateSpec),
+      std::move(rightKeyedStateSpec),
+      std::move(filterNullKeys));
 }
 
 const std::vector<core::PlanNodePtr>& StreamPartitionNode::sources() const {
