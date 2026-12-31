@@ -353,7 +353,10 @@ class TypedAggregatingState : public State {
       namespaces.push_back(&source);
     }
     storage_->mergeNamespaces(
-        key, target, {namespaces.data(), namespaces.size()}, mergeOperatorColumn);
+        key,
+        target,
+        {namespaces.data(), namespaces.size()},
+        mergeOperatorColumn);
   }
 
   /// Batch lookup of value row handles under namespace 'ns' (see

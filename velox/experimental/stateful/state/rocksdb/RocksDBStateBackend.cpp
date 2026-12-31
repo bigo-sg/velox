@@ -56,10 +56,15 @@ RocksDBStateBackend::doCreateKeyedStateBackend(
       !operatorIds_->ids.count(std::string(operatorId)),
       "A RocksDB keyed backend already owns operator '{}'",
       operatorId);
-  auto backend = std::make_unique<RocksDBKeyedStateBackend>(
-      spec.keyTypes(), *parameters, pool, operatorId, operatorIds_);
-  operatorIds_->ids.emplace(operatorId);
-  return backend;
+  const auto [reserved, inserted] = operatorIds_->ids.emplace(operatorId);
+  VELOX_CHECK(inserted, "Failed to reserve operator '{}'", operatorId);
+  try {
+    return std::make_unique<RocksDBKeyedStateBackend>(
+        spec.keyTypes(), *parameters, pool, operatorId, operatorIds_);
+  } catch (...) {
+    operatorIds_->ids.erase(reserved);
+    throw;
+  }
 }
 
 RocksDBKeyedStateBackendParameters::RocksDBKeyedStateBackendParameters(

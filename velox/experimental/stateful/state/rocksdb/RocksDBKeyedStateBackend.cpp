@@ -160,10 +160,12 @@ void RocksDBKeyedStateBackend::onRestore(CheckpointSource& /*source*/) {
 }
 
 void RocksDBKeyedStateBackend::onClose() {
-  if (operatorIds_) {
-    const std::lock_guard<std::mutex> lock(operatorIds_->mutex);
-    operatorIds_->ids.erase(operatorId_);
-    operatorIds_.reset();
+  auto operatorIds = std::move(operatorIds_);
+  if (operatorIds) {
+    {
+      const std::lock_guard<std::mutex> lock(operatorIds->mutex);
+      operatorIds->ids.erase(operatorId_);
+    }
   }
   registry_.clear();
   keySpace_.reset();

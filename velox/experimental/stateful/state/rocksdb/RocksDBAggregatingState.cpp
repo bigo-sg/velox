@@ -35,18 +35,19 @@ RocksDBAggregatingState::RocksDBAggregatingState(
     std::shared_ptr<NamespaceSerializer> nsSerializer)
     : RocksDBStorage<AggregatingState>(std::move(nsSerializer)),
       entries_(std::move(entries)),
-      staging_(std::make_unique<exec::RowContainer>(
-          // No key columns: keys live in RocksDB and the staging
-          // rows host the accumulators and the operator columns.
-          std::vector<TypePtr>{},
-          true,
-          descriptor.accumulators(),
-          descriptor.operatorColumnTypes(),
-          false,
-          false,
-          false,
-          false,
-          descriptor.memoryPool())),
+      staging_(
+          std::make_unique<exec::RowContainer>(
+              // No key columns: keys live in RocksDB and the staging
+              // rows host the accumulators and the operator columns.
+              std::vector<TypePtr>{},
+              true,
+              descriptor.accumulators(),
+              descriptor.operatorColumnTypes(),
+              false,
+              false,
+              false,
+              false,
+              descriptor.memoryPool())),
       initializeRows_(descriptor.initializeRows()),
       mergeRow_(descriptor.mergeRow()),
       pool_(descriptor.memoryPool()),
@@ -227,14 +228,16 @@ void RocksDBAggregatingState::rows(
 }
 
 char* RocksDBAggregatingState::row(
-    const StateKeyHandle& key, const Namespace& ns) {
+    const StateKeyHandle& key,
+    const Namespace& ns) {
   char* result;
   rows(folly::Range<const StateKeyHandle*>(&key, 1), ns, &result, nullptr);
   return result;
 }
 
 void RocksDBAggregatingState::remove(
-    const StateKeyHandle& key, const Namespace& ns) {
+    const StateKeyHandle& key,
+    const Namespace& ns) {
   checkNamespace(ns);
   entries_.erase(ns, key);
   dropStaged(entries_.id(ns, key));
@@ -250,13 +253,16 @@ int32_t RocksDBAggregatingState::numOperatorColumns() const {
 }
 
 int64_t RocksDBAggregatingState::readOperatorColumn(
-    const char* row, int32_t column) const {
+    const char* row,
+    int32_t column) const {
   checkOperatorColumn(column);
   return loadOperatorColumn(row, operatorColumnOffsets_[column]);
 }
 
 void RocksDBAggregatingState::writeOperatorColumn(
-    char* row, int32_t column, int64_t value) {
+    char* row,
+    int32_t column,
+    int64_t value) {
   checkOperatorColumn(column);
   storeOperatorColumn(
       row,
@@ -327,8 +333,8 @@ void RocksDBAggregatingState::eraseRow(char* row) {
   staging_->eraseRows(folly::Range<char**>(&row, 1));
 }
 
-RocksDBAggregatingState::AccumulatorPayload
-RocksDBAggregatingState::decodeRow(std::string_view payload) {
+RocksDBAggregatingState::AccumulatorPayload RocksDBAggregatingState::decodeRow(
+    std::string_view payload) {
   AccumulatorPayload decoded;
   StateByteReader reader(payload.data(), payload.size());
   decoded.columns.reserve(staging_->accumulators().size());

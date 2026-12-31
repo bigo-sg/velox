@@ -1615,12 +1615,12 @@ TEST_F(StateBackendTest, createRocksDBBackendRejectsMissingDB) {
   EXPECT_EQ(256, restored->getMaxParallelism());
   EXPECT_EQ(128, restored->getStartKeyGroup());
   EXPECT_EQ(128, restored->getNumKeyGroups());
-  for (const auto* field : {
-           "states",
-           "stateOperators",
-           "stateKeys",
-           "stateNamespaces",
-           "stateValues"}) {
+  for (const auto* field :
+       {"states",
+        "stateOperators",
+        "stateKeys",
+        "stateNamespaces",
+        "stateValues"}) {
     EXPECT_FALSE(json.count(field));
   }
   json["states"] = folly::dynamic::array("value");

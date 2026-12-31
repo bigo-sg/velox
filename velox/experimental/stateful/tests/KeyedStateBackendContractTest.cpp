@@ -1355,8 +1355,8 @@ TEST_F(RocksDBStateContractTest, mergesIntoMissingNamespace) {
   const TagNamespace first(1);
   const TagNamespace second(2);
   const TagNamespace target(3);
-  auto state =
-      backend->getOrCreateAggregatingState<TagNamespace>(sum.descriptor(pool()));
+  auto state = backend->getOrCreateAggregatingState<TagNamespace>(
+      sum.descriptor(pool()));
   state->add(key, first, [&](char* row) { sum.add(row, one(7)); });
   state->add(key, second, [&](char* row) { sum.add(row, one(5)); });
   state->mergeNamespaces(key, target, {first, second, target, second});
@@ -1594,10 +1594,12 @@ TEST_F(RocksDBStateContractTest, aggregatingMergeNamespacesWritesAndDeletes) {
       state->mergeNamespaces(key, target, sources), "column merge function");
   EXPECT_TRUE(state->get(
       key, first, [&](char* row) { EXPECT_EQ(10, sum.valueOf(row, pool())); }));
-  EXPECT_TRUE(state->get(
-      key, second, [&](char* row) { EXPECT_EQ(20, sum.valueOf(row, pool())); }));
-  EXPECT_TRUE(state->get(
-      key, target, [&](char* row) { EXPECT_EQ(30, sum.valueOf(row, pool())); }));
+  EXPECT_TRUE(state->get(key, second, [&](char* row) {
+    EXPECT_EQ(20, sum.valueOf(row, pool()));
+  }));
+  EXPECT_TRUE(state->get(key, target, [&](char* row) {
+    EXPECT_EQ(30, sum.valueOf(row, pool()));
+  }));
   state->mergeNamespaces(
       key, target, sources, [](int32_t, int64_t left, int64_t right) {
         return left * 10 + right;
@@ -1713,8 +1715,8 @@ TEST_F(RocksDBStateContractTest, mapPointOperationsTouchOnlyOneEntry) {
   auto values = std::make_shared<CountingSerializer>();
   const MapStateDescriptor<int64_t, int64_t> descriptor(
       "map", int64Serializer(), values, pool());
-  auto state = backend->getOrCreateMapState<TagNamespace, int64_t, int64_t>(
-      descriptor);
+  auto state =
+      backend->getOrCreateMapState<TagNamespace, int64_t, int64_t>(descriptor);
   KeySelector selector(backend->keySpace(), {0});
   const auto keys = probeKeys(selector, {kCollisionKeyA, kCollisionKeyB});
   const TagNamespace first(1);

@@ -263,7 +263,7 @@ class KeyColumnCodec {
       VELOX_CHECK_EQ(
           bytes.size() - 1,
           width,
-        "Invalid state key: key column of type {} must carry a payload of {} bytes, got {}",
+          "Invalid state key: key column of type {} must carry a payload of {} bytes, got {}",
           keyTypes_[column]->kindName(),
           width,
           bytes.size() - 1);

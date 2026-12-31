@@ -67,9 +67,10 @@ RocksDBStateKeySpace::RocksDBStateKeySpace(
     : pool_(pool),
       maxParallelism_(maxParallelism),
       codec_(keyTypes, pool),
-      serializer_(std::make_shared<StateKeySerializer>(
-          ops(),
-          "rocksdb-key" + codec_.logicalSchemaId())) {
+      serializer_(
+          std::make_shared<StateKeySerializer>(
+              ops(),
+              "rocksdb-key" + codec_.logicalSchemaId())) {
   VELOX_CHECK_GT(maxParallelism_, 0, "maxParallelism must be positive");
   for (const auto& type : keyTypes) {
     VELOX_CHECK(

@@ -75,18 +75,20 @@ class HeapAggregatingState : public AggregatingState {
       std::shared_ptr<NamespaceSerializer> nsSerializer)
       : AggregatingState(std::move(nsSerializer)),
         stateTable_(std::move(stateTable)),
-        valueRows_(std::make_unique<exec::RowContainer>(
-            // No key columns: keys live in the backend's heap key space and the
-            // value rows host the accumulators and the operator columns.
-            std::vector<TypePtr>{},
-            true,
-            descriptor.accumulators(),
-            descriptor.operatorColumnTypes(),
-            false,
-            false,
-            false,
-            false,
-            descriptor.memoryPool())),
+        valueRows_(
+            std::make_unique<exec::RowContainer>(
+                // No key columns: keys live in the backend's heap key space and
+                // the value rows host the accumulators and the operator
+                // columns.
+                std::vector<TypePtr>{},
+                true,
+                descriptor.accumulators(),
+                descriptor.operatorColumnTypes(),
+                false,
+                false,
+                false,
+                false,
+                descriptor.memoryPool())),
         initializeRows_(descriptor.initializeRows()),
         mergeRow_(descriptor.mergeRow()),
         pool_(descriptor.memoryPool()),
