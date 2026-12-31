@@ -692,5 +692,38 @@ TEST_F(ComparisonsTest, notSupportedTypes) {
     }
   }
 }
+// A timestamp of one Flink precision compares with one of another precision or
+// time-zone kind: the two share the physical representation, only the metadata
+// differs.
+TEST_F(ComparisonsTest, timestampsOfDifferentFlinkPrecisions) {
+  auto data = makeRowVector({
+      makeNullableFlatVector<Timestamp>(
+          {Timestamp(2, 0), Timestamp(2, 0), std::nullopt, Timestamp(3, 0)},
+          FLINK_TIMESTAMP(6)),
+      makeNullableFlatVector<Timestamp>(
+          {Timestamp(2, 0),
+           Timestamp(2, 500'000'000),
+           Timestamp(1, 0),
+           Timestamp(3, 0)},
+          FLINK_TIMESTAMP_LTZ(3)),
+  });
+  auto check = [&](const std::string& function,
+                   const std::vector<std::optional<bool>>& expected) {
+    auto result =
+        evaluate<SimpleVector<bool>>(fmt::format("{}(c0, c1)", function), data);
+    for (auto i = 0; i < data->size(); ++i) {
+      ASSERT_EQ(expected[i].has_value(), !result->isNullAt(i))
+          << function << " at " << i;
+      if (expected[i].has_value()) {
+        ASSERT_EQ(expected[i].value(), result->valueAt(i))
+            << function << " at " << i;
+      }
+    }
+  };
+  check("equalto", {true, false, std::nullopt, true});
+  check("lessthan", {false, true, std::nullopt, false});
+  check("greaterthan", {false, false, std::nullopt, false});
+}
+
 } // namespace
 } // namespace facebook::velox::functions::sparksql::test

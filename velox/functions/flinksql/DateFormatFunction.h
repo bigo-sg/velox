@@ -34,16 +34,34 @@
 
 namespace facebook::velox::functions::flinksql::detail {
 
-// Zone policy: which zone the Joda formatter renders in.
+// Zone policy: which zone the Joda formatter renders in, decided from the
+// type of the timestamp argument.
 struct WallClockZone {
-  static const tz::TimeZone* zone(const core::QueryConfig& /*config*/) {
+  static const tz::TimeZone* zone(
+      const TypePtr& /*inputType*/,
+      const core::QueryConfig& /*config*/) {
     return nullptr;
   }
 };
 
 struct SessionZone {
-  static const tz::TimeZone* zone(const core::QueryConfig& config) {
+  static const tz::TimeZone* zone(
+      const TypePtr& /*inputType*/,
+      const core::QueryConfig& config) {
     return getSessionTimeZone(config);
+  }
+};
+
+// A TIMESTAMP WITH LOCAL TIME ZONE carries a genuine instant, which Flink
+// renders in the session timezone; the FlinkTimestampType tells the two
+// kinds apart.
+struct InstantZone {
+  static const tz::TimeZone* zone(
+      const TypePtr& inputType,
+      const core::QueryConfig& config) {
+    const auto* type = dynamic_cast<const FlinkTimestampType*>(inputType.get());
+    return type != nullptr && type->localZoned() ? getSessionTimeZone(config)
+                                                 : nullptr;
   }
 };
 
@@ -79,13 +97,13 @@ FOLLY_ALWAYS_INLINE std::string_view toStringView(const VarcharView& value) {
 namespace facebook::velox::functions::flinksql {
 
 // Flink's DATE_FORMAT(timestamp, format). One implementation, two
-// orthogonal policies: ZonePolicy picks the rendering zone (wall clock
-// for the no-timezone type — the session timezone does NOT apply; session
-// timezone for a genuine instant, the FROM_UNIXTIME policy), InputPolicy
-// picks the timestamp argument's type and its conversion. The Joda-style
-// pattern is rebuilt only when it changes, so a non-constant format
-// column with repeated values costs a string compare per row instead of
-// a parse.
+// orthogonal policies: ZonePolicy picks the rendering zone from the type of
+// the timestamp argument (wall clock for the no-timezone type — the session
+// timezone does NOT apply; session timezone for a genuine instant, the
+// FROM_UNIXTIME policy), InputPolicy picks the timestamp argument's velox
+// type and its conversion. The Joda-style pattern is rebuilt only when it
+// changes, so a non-constant format column with repeated values costs a
+// string compare per row instead of a parse.
 template <typename T, typename ZonePolicy, typename InputPolicy>
 struct DateFormatFlinkFunction {
   VELOX_DEFINE_FUNCTION_TYPES(T);
@@ -93,11 +111,11 @@ struct DateFormatFlinkFunction {
   using TimestampType = typename InputPolicy::Type;
 
   FOLLY_ALWAYS_INLINE void initialize(
-      const std::vector<TypePtr>& /*inputTypes*/,
+      const std::vector<TypePtr>& inputTypes,
       const core::QueryConfig& config,
       const arg_type<TimestampType>* /*timestamp*/,
       const arg_type<Varchar>* formatString) {
-    zone_ = ZonePolicy::zone(config);
+    zone_ = ZonePolicy::zone(inputTypes[0], config);
     if (formatString != nullptr) {
       const auto pattern = detail::toStringView(*formatString);
       // An empty pattern needs no formatter; call() returns "" for it.
@@ -151,12 +169,12 @@ struct DateFormatFlinkFunction {
 // implementation; registration needs a class with a nested udf<Exec>, so
 // they are thin structs rather than type aliases.
 
-// DATE_FORMAT over TIMESTAMP (no timezone): renders the wall clock.
+// DATE_FORMAT over TIMESTAMP: renders the wall clock, or the
+// session-timezone wall clock of a TIMESTAMP WITH LOCAL TIME ZONE.
 template <typename T>
-struct DateFormatFlinkEntry : DateFormatFlinkFunction<
-                                  T,
-                                  detail::WallClockZone,
-                                  detail::TimestampInput> {};
+struct DateFormatFlinkEntry
+    : DateFormatFlinkFunction<T, detail::InstantZone, detail::TimestampInput> {
+};
 
 // DATE_FORMAT over TIMESTAMP WITH TIME ZONE: renders the real moment in the
 // session timezone. The sparksql layer registers date_format only for
@@ -172,15 +190,9 @@ struct DateFormatWithTzFlinkFunction : DateFormatFlinkFunction<
                                            detail::TimestampWithTimezoneInput> {
 };
 
-// date_format_ltz: DATE_FORMAT over a TIMESTAMP carrying a genuine instant.
-// The gluten planner maps Timestamp_LTZ columns to velox TIMESTAMP (the
-// type is erased at the boundary, the value stays the true-UTC instant) and
-// routes DATE_FORMAT calls whose Flink operand type is TIMESTAMP_LTZ to
-// this entry by name, so the session-zone rendering Flink defines for the
-// LTZ type still applies.
+// date_format_ltz: the former entry for a TIMESTAMP WITH LOCAL TIME ZONE,
+// kept as an alias of date_format for the planners that route by name.
 template <typename T>
-struct DateFormatLtzFlinkFunction
-    : DateFormatFlinkFunction<T, detail::SessionZone, detail::TimestampInput> {
-};
+struct DateFormatLtzFlinkFunction : DateFormatFlinkEntry<T> {};
 
 } // namespace facebook::velox::functions::flinksql

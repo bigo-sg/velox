@@ -25,10 +25,11 @@ void registerDateFormatFunctions(const std::string& prefix) {
   // Required before the TIMESTAMP WITH TIME ZONE signature is validated.
   registerTimestampWithTimeZoneType();
 
-  // Wall-clock rendering; overrides the inherited sparksql
-  // FormatDateTimeFunction.
+  // The wall clock of a TIMESTAMP, or the session-timezone wall clock of a
+  // TIMESTAMP WITH LOCAL TIME ZONE (the type carries the kind); overrides
+  // the inherited sparksql FormatDateTimeFunction.
   registerFunction<DateFormatFlinkEntry, Varchar, Timestamp, Varchar>(
-      {prefix + "date_format"});
+      {prefix + "date_format", prefix + "date_format_ltz"});
 
   // TIMESTAMP WITH TIME ZONE: render the real moment in the session
   // timezone (same policy as FROM_UNIXTIME). The sparksql layer registers
@@ -39,13 +40,6 @@ void registerDateFormatFunctions(const std::string& prefix) {
       Varchar,
       TimestampWithTimezone,
       Varchar>({prefix + "date_format"});
-
-  // TIMESTAMP carrying a genuine instant (the gluten planner's erased
-  // representation of a Timestamp_LTZ column): same session-timezone
-  // rendering, reached by name from the planner's DATE_FORMAT mapping
-  // when the Flink operand type is TIMESTAMP_LTZ.
-  registerFunction<DateFormatLtzFlinkFunction, Varchar, Timestamp, Varchar>(
-      {prefix + "date_format_ltz"});
 }
 
 } // namespace facebook::velox::functions::flinksql

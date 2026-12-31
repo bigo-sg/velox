@@ -159,7 +159,13 @@ std::shared_ptr<exec::VectorFunction> makeImpl(
     const std::vector<exec::VectorFunctionArg>& args) {
   VELOX_CHECK_EQ(args.size(), 2);
   for (size_t i = 1; i < args.size(); i++) {
-    VELOX_CHECK(*args[i].type == *args[0].type);
+    // Timestamps of different Flink precisions and time-zone kinds share the
+    // physical representation and compare with each other.
+    if (args[0].type->kind() == TypeKind::TIMESTAMP) {
+      VELOX_CHECK(args[i].type->kind() == TypeKind::TIMESTAMP);
+    } else {
+      VELOX_CHECK(*args[i].type == *args[0].type);
+    }
   }
   switch (args[0].type->kind()) {
 #define SCALAR_CASE(kind)                            \

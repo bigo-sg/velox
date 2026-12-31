@@ -282,42 +282,54 @@ TEST_F(DateFormatFlinkTest, LtzNonConstFormatColumn) {
   EXPECT_EQ("18:15:30", result->valueAt(1).str());
 }
 
-// date_format_ltz: a TIMESTAMP carrying a genuine instant (the planner's
-// erased representation of a Timestamp_LTZ column) renders in the session
-// timezone.
-TEST_F(DateFormatFlinkTest, LtzInstantCarrierRendersInSessionTimezone) {
+// A TIMESTAMP WITH LOCAL TIME ZONE carries a genuine instant: date_format
+// renders it in the session timezone, and so does the date_format_ltz alias
+// the planners that route by name still use. The type tells the two kinds
+// apart: the same value typed TIMESTAMP stays a wall clock.
+TEST_F(DateFormatFlinkTest, LocalZonedTimestampRendersInSessionTimezone) {
   setSessionTimezone("Asia/Shanghai");
+  auto input = makeRowVector({makeFlatVector<Timestamp>(
+      {Timestamp{1710497730, 0}}, FLINK_TIMESTAMP_LTZ(3))});
+  for (const auto* name : {"date_format", "date_format_ltz"}) {
+    auto result = evaluate<SimpleVector<StringView>>(
+        fmt::format("{}(c0, 'yyyy-MM-dd HH:mm:ss')", name), input);
+    EXPECT_EQ("2024-03-15 18:15:30", result->valueAt(0).str());
+  }
+  auto wallClock =
+      makeRowVector({makeFlatVector<Timestamp>({Timestamp{1710497730, 0}})});
   auto result = evaluate<SimpleVector<StringView>>(
-      "date_format_ltz(c0, 'yyyy-MM-dd HH:mm:ss')",
-      makeRowVector({makeFlatVector<Timestamp>({Timestamp{1710497730, 0}})}));
-  EXPECT_EQ("2024-03-15 18:15:30", result->valueAt(0).str());
-}
-
-TEST_F(DateFormatFlinkTest, LtzInstantCarrierUnderUtcSessionTimezone) {
-  setSessionTimezone("UTC");
-  auto result = evaluate<SimpleVector<StringView>>(
-      "date_format_ltz(c0, 'yyyy-MM-dd HH:mm:ss')",
-      makeRowVector({makeFlatVector<Timestamp>({Timestamp{1710497730, 0}})}));
+      "date_format_ltz(c0, 'yyyy-MM-dd HH:mm:ss')", wallClock);
   EXPECT_EQ("2024-03-15 10:15:30", result->valueAt(0).str());
 }
 
-// NULL timestamp and a per-row format column propagate through the
-// date_format_ltz entry the same way as through date_format.
-TEST_F(DateFormatFlinkTest, LtzInstantCarrierNullAndNonConstFormat) {
+TEST_F(DateFormatFlinkTest, LocalZonedTimestampUnderUtcSessionTimezone) {
+  setSessionTimezone("UTC");
+  auto result = evaluate<SimpleVector<StringView>>(
+      "date_format(c0, 'yyyy-MM-dd HH:mm:ss')",
+      makeRowVector({makeFlatVector<Timestamp>(
+          {Timestamp{1710497730, 0}}, FLINK_TIMESTAMP_LTZ(3))}));
+  EXPECT_EQ("2024-03-15 10:15:30", result->valueAt(0).str());
+}
+
+// NULL timestamp and a per-row format column propagate through a
+// TIMESTAMP WITH LOCAL TIME ZONE the same way as through TIMESTAMP.
+TEST_F(DateFormatFlinkTest, LocalZonedTimestampNullAndNonConstFormat) {
   auto nullInput = makeRowVector({makeNullableFlatVector<Timestamp>(
       {std::optional<Timestamp>(Timestamp{1710497730, 0}),
-       std::optional<Timestamp>()})});
-  auto nullResult = evaluate<SimpleVector<StringView>>(
-      "date_format_ltz(c0, 'yyyy')", nullInput);
+       std::optional<Timestamp>()},
+      FLINK_TIMESTAMP_LTZ(3))});
+  auto nullResult =
+      evaluate<SimpleVector<StringView>>("date_format(c0, 'yyyy')", nullInput);
   ASSERT_FALSE(nullResult->isNullAt(0));
   ASSERT_TRUE(nullResult->isNullAt(1));
 
   auto fmtInput = makeRowVector(
       {makeFlatVector<Timestamp>(
-           {Timestamp{1710497730, 0}, Timestamp{1710497730, 0}}),
+           {Timestamp{1710497730, 0}, Timestamp{1710497730, 0}},
+           FLINK_TIMESTAMP_LTZ(3)),
        makeFlatVector<std::string>({"yyyy-MM-dd", "HH:mm:ss"})});
   auto fmtResult =
-      evaluate<SimpleVector<StringView>>("date_format_ltz(c0, c1)", fmtInput);
+      evaluate<SimpleVector<StringView>>("date_format(c0, c1)", fmtInput);
   EXPECT_EQ("2024-03-15", fmtResult->valueAt(0).str());
   EXPECT_EQ("10:15:30", fmtResult->valueAt(1).str());
 }

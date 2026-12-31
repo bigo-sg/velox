@@ -51,11 +51,12 @@ class UDFTest : public functions::test::FunctionBaseTest {
   std::optional<int64_t> extractField(
       const std::string& field,
       std::optional<Timestamp> timestamp,
-      const std::string& functionName = "extract") {
+      const std::string& functionName = "extract",
+      const TypePtr& timestampType = TIMESTAMP()) {
     auto rowVector = makeRowVector({
-        makeNullableFlatVector<Timestamp>({timestamp}, TIMESTAMP()),
+        makeNullableFlatVector<Timestamp>({timestamp}, timestampType),
     });
-    auto expr = makeExtractExpr(field, TIMESTAMP(), functionName);
+    auto expr = makeExtractExpr(field, timestampType, functionName);
     auto result = evaluate(expr, rowVector);
     auto* flatResult = result->asFlatVector<int64_t>();
     if (flatResult->isNullAt(0)) {
@@ -142,15 +143,22 @@ TEST_F(UDFTest, extractSubSecondFields) {
   EXPECT_EQ(-808000000, extractField("nanosecond", smallest).value());
 }
 
-TEST_F(UDFTest, extractLtzUsesSessionTimezone) {
+TEST_F(UDFTest, extractReadsTheTimezoneKindFromTheType) {
   stateful::udf::registerFunctions("");
   queryCtx_->testingOverrideConfigUnsafe(
       {{core::QueryConfig::kSessionTimezone, "Asia/Shanghai"}});
   auto ts = Timestamp(kMondayTs, 0);
 
-  // 2026-06-08 09:40:30 UTC is 17:40:30 in Asia/Shanghai.
-  EXPECT_EQ(17, extractField("hour", ts, "extract_ltz").value());
-  EXPECT_EQ(9, extractField("hour", ts).value());
+  // 2026-06-08 09:40:30 UTC is 17:40:30 in Asia/Shanghai. The fields of a
+  // TIMESTAMP WITH LOCAL TIME ZONE are read from its session-timezone wall
+  // clock, through extract and through the extract_ltz alias; the same value
+  // typed TIMESTAMP is a wall clock itself.
+  EXPECT_EQ(
+      17, extractField("hour", ts, "extract", FLINK_TIMESTAMP_LTZ(3)).value());
+  EXPECT_EQ(
+      17,
+      extractField("hour", ts, "extract_ltz", FLINK_TIMESTAMP_LTZ(3)).value());
+  EXPECT_EQ(9, extractField("hour", ts, "extract_ltz", TIMESTAMP()).value());
 }
 
 TEST_F(UDFTest, extractUnknownFieldReturnsNull) {
