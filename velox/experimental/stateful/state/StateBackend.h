@@ -15,6 +15,8 @@
  */
 #pragma once
 
+#include <string_view>
+
 #include "velox/common/base/Exceptions.h"
 #include "velox/common/memory/MemoryPool.h"
 #include "velox/common/serialization/Serializable.h"
@@ -42,18 +44,20 @@ class StateBackend : public ISerializable {
     return parameters_;
   }
 
-  /// Creates an operator's keyed state backend (defined below the
-  /// parameter class it reads).
+  /// Creates an operator's keyed state backend. Pass a stable operator ID
+  /// when multiple native operators share the task backend.
   std::unique_ptr<KeyedStateBackend> createKeyedStateBackend(
       const StateKeySpec& spec,
-      memory::MemoryPool* pool) const;
+      memory::MemoryPool* pool,
+      std::string_view operatorId = {}) const;
 
  protected:
   /// Builds the engine's keyed state backend; each task backend knows its
   /// own engine only.
   virtual std::unique_ptr<KeyedStateBackend> doCreateKeyedStateBackend(
       const StateKeySpec& spec,
-      memory::MemoryPool* pool) const = 0;
+      memory::MemoryPool* pool,
+      std::string_view operatorId) const = 0;
 
   const std::shared_ptr<const KeyedStateBackendParameters> parameters_;
 };
@@ -170,7 +174,8 @@ class KeyedStateBackendParameters : public ISerializable {
 /// type is fixed (StateKeyHandle), so this is a virtual, not a template.
 inline std::unique_ptr<KeyedStateBackend> StateBackend::createKeyedStateBackend(
     const StateKeySpec& spec,
-    memory::MemoryPool* pool) const {
+    memory::MemoryPool* pool,
+    std::string_view operatorId) const {
   VELOX_CHECK_NOT_NULL(
       parameters_,
       "A state backend without parameters cannot create a keyed state backend");
@@ -183,7 +188,7 @@ inline std::unique_ptr<KeyedStateBackend> StateBackend::createKeyedStateBackend(
       !spec.keyTypes().empty() || parameters_->getStartKeyGroup() == 0,
       "Global keyed state (an empty key set) must run on the subtask owning key group 0; this subtask starts at key group {}",
       parameters_->getStartKeyGroup());
-  return doCreateKeyedStateBackend(spec, pool);
+  return doCreateKeyedStateBackend(spec, pool, operatorId);
 }
 
 } // namespace facebook::velox::stateful

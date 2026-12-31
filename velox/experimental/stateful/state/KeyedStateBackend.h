@@ -169,7 +169,9 @@ class KeyedStateBackend : public CheckpointListener {
   /// the stream reflects every state entry and no dead key row sits across
   /// the barrier. Allowed while registering or running; refused while
   /// restoring or after close. Implementations must write through the sink
-  /// and must not require the stream to be buffered in full.
+  /// and must not require the stream to be buffered in full. A backend whose
+  /// storage is checkpointed by the embedding runtime commits its changes
+  /// here and emits no stream.
   virtual void snapshot(CheckpointSink& sink) {
     VELOX_CHECK(
         phase_ == BackendPhase::kRegistering ||

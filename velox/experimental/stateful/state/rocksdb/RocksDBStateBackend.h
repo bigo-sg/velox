@@ -19,12 +19,19 @@
 #include <rocksdb/db.h>
 #include <rocksdb/options.h>
 #include <memory>
+#include <mutex>
 #include <set>
+#include <unordered_map>
 #include "velox/experimental/stateful/state/StateBackend.h"
 
 namespace facebook::velox::stateful {
 
 class RocksDBKeyedStateBackendParameters;
+
+struct RocksDBOperatorIdRegistry {
+  std::mutex mutex;
+  std::set<std::string> ids;
+};
 
 class RocksDBStateBackend : public StateBackend {
  public:
@@ -39,10 +46,14 @@ class RocksDBStateBackend : public StateBackend {
   folly::dynamic serialize() const override;
 
  protected:
-  /// Fails loud until the RocksDB engine lands (see the .cpp).
   std::unique_ptr<KeyedStateBackend> doCreateKeyedStateBackend(
       const StateKeySpec& spec,
-      memory::MemoryPool* pool) const override;
+      memory::MemoryPool* pool,
+      std::string_view operatorId) const override;
+
+ private:
+  std::shared_ptr<RocksDBOperatorIdRegistry> operatorIds_ =
+      std::make_shared<RocksDBOperatorIdRegistry>();
 };
 
 class RocksDBKeyedStateBackendParameters : public KeyedStateBackendParameters {
@@ -54,12 +65,10 @@ class RocksDBKeyedStateBackendParameters : public KeyedStateBackendParameters {
       const int64_t dbHandle,
       const int64_t readOptionHandle,
       const int64_t writeOptionHandle,
-      const std::set<std::string>& states,
       const std::unordered_map<std::string, int64_t>& columnFamilies,
-      const std::unordered_map<std::string, std::string>& stateOperators,
-      const std::unordered_map<std::string, TypePtr>& stateKeys,
-      const std::unordered_map<std::string, TypePtr>& stateNamespaces,
-      const std::unordered_map<std::string, TypePtr>& stateValues);
+      uint32_t maxParallelism = kDefaultMaxParallelism,
+      uint32_t startKeyGroup = 0,
+      uint32_t numKeyGroups = kDefaultMaxParallelism);
 
   rocksdb::DB* getDB() const;
 
@@ -69,16 +78,6 @@ class RocksDBKeyedStateBackendParameters : public KeyedStateBackendParameters {
 
   std::unordered_map<std::string, rocksdb::ColumnFamilyHandle*>
   getColumnFamilies() const;
-
-  const std::set<std::string>& getStates() const;
-
-  const std::unordered_map<std::string, std::string>& getStateOperators() const;
-
-  const std::unordered_map<std::string, TypePtr>& getStateKeys() const;
-
-  const std::unordered_map<std::string, TypePtr>& getStateNamespaces() const;
-
-  const std::unordered_map<std::string, TypePtr>& getStateValues() const;
 
   folly::dynamic serialize() const override;
 
@@ -92,18 +91,7 @@ class RocksDBKeyedStateBackendParameters : public KeyedStateBackendParameters {
   int64_t dbHandle_;
   int64_t readOptionHandle_;
   int64_t writeOptionHandle_;
-  /// The list of state names, related to the states have been registered in
-  /// rocksdb state backend. It's used to justify the given state name is valid
-  /// or not.
-  std::set<std::string> states_;
-  /// The map between state and operators, it's used to justify the relationship
-  /// between the state and the operator. In Flink, the state is bound to
-  /// operator one-to-one.
-  std::unordered_map<std::string, std::string> stateOperators_;
   std::unordered_map<std::string, int64_t> columnFamilyHandles_;
-  std::unordered_map<std::string, TypePtr> stateKeys_;
-  std::unordered_map<std::string, TypePtr> stateValues_;
-  std::unordered_map<std::string, TypePtr> stateNamespaces_;
 };
 
 } // namespace facebook::velox::stateful

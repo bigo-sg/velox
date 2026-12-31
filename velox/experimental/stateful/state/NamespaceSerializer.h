@@ -32,6 +32,14 @@ class VoidNamespaceSerializer : public TypeSerializer<VoidNamespace> {
     return "void";
   }
 
+  bool hasCanonicalKeyEncoding() const override {
+    return true;
+  }
+
+  std::string keyEqualitySchemaId() const override {
+    return "void-v1";
+  }
+
   std::string serialize(const VoidNamespace& /* ns */) override {
     return "";
   }
@@ -52,6 +60,10 @@ class NamespaceSerializer : public TypeBaseSerializer {
   /// Serializes 'ns'; all namespaces stored in one state share the type
   /// this serializer was created for.
   virtual std::string serialize(const Namespace& ns) = 0;
+
+  /// Encodes identity for a storage that compares key bytes. Identical
+  /// keys must correspond exactly to Namespace::equals().
+  virtual std::string serializeKey(const Namespace& ns) = 0;
 
   /// Returns an owning namespace; implementations must not keep the view
   /// (or pointers into it) beyond the returned value's own construction.
@@ -91,6 +103,14 @@ class TypedNamespaceSerializer : public NamespaceSerializer {
     return serializer_->schemaId();
   }
 
+  bool hasCanonicalKeyEncoding() const override {
+    return serializer_->hasCanonicalKeyEncoding();
+  }
+
+  std::string keyEqualitySchemaId() const override {
+    return serializer_->keyEqualitySchemaId();
+  }
+
   // The C++ type behind the namespaces this serializer serves: N itself,
   // so a registry can tell two namespace types with one serialized layout
   // apart.
@@ -113,14 +133,11 @@ class TypedNamespaceSerializer : public NamespaceSerializer {
   // same one the states run, and the checked narrow behind it catches a
   // namespace whose type claims this kind without being N.
   std::string serialize(const Namespace& ns) override {
-    check(ns);
-    const auto* typed = dynamic_cast<const N*>(&ns);
-    VELOX_CHECK_NOT_NULL(
-        typed,
-        "Namespace kind {} does not belong to namespace type {}",
-        N::kKind,
-        typeid(N).name());
-    return serializer_->serialize(*typed);
+    return serializer_->serialize(checkedNamespace(ns));
+  }
+
+  std::string serializeKey(const Namespace& ns) override {
+    return serializer_->serializeCanonicalKey(viewType(checkedNamespace(ns)));
   }
 
   std::shared_ptr<const Namespace> deserialize(
@@ -129,6 +146,17 @@ class TypedNamespaceSerializer : public NamespaceSerializer {
   }
 
  private:
+  const N& checkedNamespace(const Namespace& ns) const {
+    check(ns);
+    const auto* typed = dynamic_cast<const N*>(&ns);
+    VELOX_CHECK_NOT_NULL(
+        typed,
+        "Namespace kind {} does not belong to namespace type {}",
+        N::kKind,
+        typeid(N).name());
+    return *typed;
+  }
+
   std::shared_ptr<TypeSerializer<N>> serializer_;
 };
 

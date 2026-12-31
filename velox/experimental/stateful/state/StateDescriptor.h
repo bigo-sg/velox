@@ -174,6 +174,24 @@ class AggregatingStateDescriptor : public StateDescriptor {
     return operatorColumnInitialValues_;
   }
 
+  /// Identifies the Velox accumulator layout across storage backends.
+  std::string valueSchemaId() const {
+    return "velox-agg:" + valueLayoutSchema();
+  }
+
+  /// Accumulator spill types and operator columns, both in descriptor order.
+  /// Backends combine this layout with their persisted encoding identifier.
+  std::string valueLayoutSchema() const {
+    std::string spillSchema;
+    for (const auto& spillType : spillTypes()) {
+      if (!spillSchema.empty()) {
+        spillSchema += ",";
+      }
+      spillSchema += spillType->toString();
+    }
+    return "(" + spillSchema + ")" + operatorColumnsSchemaId();
+  }
+
   /// The operator columns' part of the state's value schema id: empty when
   /// none are declared, else "+dependent:" and the column types in order,
   /// so a stream written without them (or with another layout) is rejected
