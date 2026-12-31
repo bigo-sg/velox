@@ -177,9 +177,11 @@ target_link_libraries(
   GTest::gtest
   GTest::gtest_main)
 
-add_executable(velox_stateful_state_key_serializer_test StateKeySerializerTest.cpp)
+add_executable(velox_stateful_state_key_serializer_test
+               StateKeySerializerTest.cpp)
 
-add_test(velox_stateful_state_key_serializer_test velox_stateful_state_key_serializer_test)
+add_test(velox_stateful_state_key_serializer_test
+         velox_stateful_state_key_serializer_test)
 
 target_link_libraries(
   velox_stateful_state_key_serializer_test
@@ -296,6 +298,22 @@ target_link_libraries(
   velox_vector_test_lib
   velox_exec_test_lib
   velox_exec
+  velox_common_base
+  GTest::gtest
+  GTest::gtest_main)
+
+add_executable(velox_stateful_lookup_join_test LookupJoinTest.cpp)
+
+add_test(velox_stateful_lookup_join_test velox_stateful_lookup_join_test)
+
+target_link_libraries(
+  velox_stateful_lookup_join_test
+  velox_stateful_exec
+  velox_stateful_lookup
+  velox_vector_test_lib
+  velox_exec_test_lib
+  velox_exec
+  velox_core
   velox_common_base
   GTest::gtest
   GTest::gtest_main)
